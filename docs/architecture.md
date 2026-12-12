@@ -390,6 +390,28 @@ The invariants below spell out how.
 - **One directory per answer.** `RelativeFileName` is a single name: the API
   rejects names containing path separators, so each `TRANSFER_PLACEHOLDERS`
   answer holds the entries of the one directory that was opened.
+- **One placeholder per call.** `CfCreatePlaceholders` and each
+  `TRANSFER_PLACEHOLDERS` call get one entry, the last call of an answer
+  carrying its flags. Given several, Windows reports every one created, yet
+  writes some unreadable ("The cloud file metadata is corrupt and unreadable",
+  363): once one has a long identity (133 bytes or more for a file, 148 for a
+  folder; the identity is the remote path), every later one with a shorter
+  identity. Seen on Windows 11 26300, and reported on Windows 10 19044
+  ([Microsoft Q&A](https://learn.microsoft.com/en-us/answers/questions/6057324/cfapi-cfcreateplaceholders-returns-s-ok-but-create)).
+  Nextcloud also makes one per call. It costs little: on a test PC, for
+  10,000 items, a folder listing for Windows took about 1.5 s (Windows waits
+  60 s), and `CfCreatePlaceholders` took 9.6 s one per call against 5.5 s in
+  slices of 64.
+  - Temporary: the items earlier versions left unreadable are removed at
+    each start (`UnreadableItemsCleanup`), before the file watcher starts.
+    It looks up each database row's path, so nothing is listed; the
+    lookups run in parallel (10,000 rows: 0.2 s, 50,000: 5 s, against
+    2 s and 17 s one at a time, on 12 cores). An
+    unreadable item can be neither opened, renamed nor deleted the usual
+    way; opened for delete with delete-on-close, it goes (undocumented, so
+    best effort: what is left is a problem). One whose data is on this PC
+    is left. The folder's next listing makes it again, readable. Remove it
+    once users have moved past those versions.
 - **Registered with Explorer, not only the driver.** `SyncRootRegistrar`
   registers through `StorageProviderSyncRootManager.Register`. That does the
   Cloud Files driver registration (what `CfRegisterSyncRoot` does) and also

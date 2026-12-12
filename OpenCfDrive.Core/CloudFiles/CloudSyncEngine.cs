@@ -642,6 +642,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     }
                 };
                 connected = _connection.Connect(_syncRootPath);
+
+                // Temporary: see UnreadableItemsCleanup. Before the watcher
+                // starts, which would take its removals for deletes made here.
+                if (connected)
+                {
+                    UnreadableItemsCleanup.Run(_store.GetAll().Select(row => row.LocalPath), _log, ReportProblem);
+                }
             }
         }
         else

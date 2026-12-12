@@ -19,8 +19,8 @@ public sealed record PlaceholderEntry(
     string FileIdentity);
 
 /// <summary>
-/// Entries that all live in the same directory, so they can be created in one
-/// CfCreatePlaceholders call. <see cref="ParentRelativePath"/> is empty for the
+/// Entries that all live in the same directory: CfCreatePlaceholders takes
+/// names relative to one. <see cref="ParentRelativePath"/> is empty for the
 /// sync root itself.
 /// </summary>
 public sealed record PlaceholderBatch(string ParentRelativePath, IReadOnlyList<PlaceholderEntry> Entries);
@@ -56,6 +56,12 @@ public sealed class CloudPlaceholderService
     /// are created inside their parent.
     /// CfCreatePlaceholders takes names relative to one directory, so entries
     /// are grouped by parent instead of passing full relative paths.
+    /// One entry per call: given several, Windows reports every one created,
+    /// yet can write some of them unreadable ("The cloud file metadata is
+    /// corrupt and unreadable"). Once one has a long identity (the remote
+    /// path: 133 bytes or more for a file, 148 for a folder), every later one
+    /// with a shorter identity comes out so. One per call never does (pinned
+    /// by CorruptPlaceholdersContractTest).
     /// </summary>
     public PlaceholderCreationResult CreatePlaceholders(
         string syncRootPath,
@@ -85,15 +91,18 @@ public sealed class CloudPlaceholderService
                 Directory.CreateDirectory(directoryPath);
             }
 
-            // Bound the native array size; large directories are common.
-            const int batchSize = 64;
-            for (var start = 0; start < batch.Entries.Count; start += batchSize)
+            foreach (var entry in batch.Entries)
             {
-                var slice = batch.Entries.Skip(start).Take(batchSize).ToList();
-                var (batchCreated, batchFailed, batchErrors) = CreateBatch(directoryPath, slice);
-                created += batchCreated;
-                failed += batchFailed;
-                errors.AddRange(batchErrors);
+                var error = CreateOne(directoryPath, entry);
+                if (error is null)
+                {
+                    created++;
+                }
+                else
+                {
+                    failed++;
+                    errors.Add(error);
+                }
             }
         }
 
@@ -499,83 +508,54 @@ public sealed class CloudPlaceholderService
             IntPtr.Zero)));
     }
 
-    private (int Created, int Failed, List<string> Errors) CreateBatch(
-        string directoryPath,
-        IReadOnlyList<PlaceholderEntry> batch)
+    /// <summary>
+    /// Creates one placeholder in one CfCreatePlaceholders call (see
+    /// <see cref="CreatePlaceholders"/>): null, or what went wrong.
+    /// </summary>
+    private static string? CreateOne(string directoryPath, PlaceholderEntry entry)
     {
-        var infos = new CF_PLACEHOLDER_CREATE_INFO[batch.Count];
-        var allocations = new List<IntPtr>(batch.Count);
-        var created = 0;
-        var failed = 0;
-        var errors = new List<string>();
+        var identity = BuildFileIdentity(entry.FileIdentity);
+        var identityPtr = Marshal.AllocHGlobal(identity.Length == 0 ? 1 : identity.Length);
 
         try
         {
-            for (var i = 0; i < batch.Count; i++)
-            {
-                var entry = batch[i];
-                var identity = BuildFileIdentity(entry.FileIdentity);
-                var identityPtr = Marshal.AllocHGlobal(identity.Length == 0 ? 1 : identity.Length);
-                Marshal.Copy(identity, 0, identityPtr, identity.Length);
-                allocations.Add(identityPtr);
-
-                infos[i] = BuildCreateInfo(entry, identityPtr, (uint)identity.Length);
-            }
+            Marshal.Copy(identity, 0, identityPtr, identity.Length);
+            var infos = new[] { BuildCreateInfo(entry, identityPtr, (uint)identity.Length) };
 
             var hr = CfApi.CfCreatePlaceholders(
                 directoryPath,
                 infos,
-                (uint)infos.Length,
+                1,
                 CF_CREATE_FLAGS.CF_CREATE_FLAG_NONE,
-                out var processed);
+                out _);
 
-            // ERROR_ALREADY_EXISTS from the batch call is not fatal: the API
-            // reports that at least one entry already existed, but it still
-            // processes the batch and records a per-entry result. Only a call
-            // that reports a different failure is a real batch failure.
+            // ERROR_ALREADY_EXISTS from the call is not fatal: the entry
+            // already existed, and its own result says so. Only a call that
+            // reports a different failure is a real failure.
             if (!CfApi.Succeeded(hr) && hr != HRESULT_ALREADY_EXISTS)
             {
-                errors.Add($"CfCreatePlaceholders failed in '{directoryPath}' with {HResult.Describe(hr)} ({processed}/{infos.Length} processed).");
-                return (0, batch.Count, errors);
+                return $"{entry.RelativeName}: CfCreatePlaceholders failed in '{directoryPath}' with {HResult.Describe(hr)}.";
             }
 
-            for (var i = 0; i < infos.Length; i++)
+            var itemResult = infos[0].Result;
+            var localPath = Path.Combine(directoryPath, entry.RelativeName);
+            var present = entry.IsDirectory ? Directory.Exists(localPath) : File.Exists(localPath);
+
+            if (CfApi.Succeeded(itemResult) || itemResult == HRESULT_ALREADY_EXISTS)
             {
-                var itemResult = infos[i].Result;
-                var localPath = Path.Combine(directoryPath, infos[i].RelativeFileName);
-                var isDirectory = batch[i].IsDirectory;
-                var present = isDirectory ? Directory.Exists(localPath) : File.Exists(localPath);
-
-                if (CfApi.Succeeded(itemResult) || itemResult == HRESULT_ALREADY_EXISTS)
-                {
-                    if (present)
-                    {
-                        // Already present means a previous run created the
-                        // placeholder; the namespace is already in the desired
-                        // state, so treat it as created.
-                        created++;
-                    }
-                    else
-                    {
-                        failed++;
-                        errors.Add($"{infos[i].RelativeFileName}: placeholder missing after creation ({HResult.Describe(itemResult)}).");
-                    }
-                }
-                else
-                {
-                    failed++;
-                    errors.Add($"{infos[i].RelativeFileName}: {HResult.Describe(itemResult)}");
-                }
+                // Already present means a previous run created the
+                // placeholder; the namespace is already in the desired
+                // state, so treat it as created.
+                return present
+                    ? null
+                    : $"{entry.RelativeName}: placeholder missing after creation ({HResult.Describe(itemResult)}).";
             }
 
-            return (created, failed, errors);
+            return $"{entry.RelativeName}: {HResult.Describe(itemResult)}";
         }
         finally
         {
-            foreach (var ptr in allocations)
-            {
-                Marshal.FreeHGlobal(ptr);
-            }
+            Marshal.FreeHGlobal(identityPtr);
         }
     }
 
