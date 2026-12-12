@@ -404,7 +404,9 @@ The invariants below spell out how.
   slices of 64.
   - Temporary: the items earlier versions left unreadable are removed at
     each start (`UnreadableItemsCleanup`), before the file watcher starts.
-    It looks up each database row's path, so nothing is listed. An
+    It looks up each database row's path, so nothing is listed; the
+    lookups run in parallel (10,000 rows: 0.2 s, 50,000: 5 s, against
+    2 s and 17 s one at a time, on 12 cores). An
     unreadable item can be neither opened, renamed nor deleted the usual
     way; opened for delete with delete-on-close, it goes (undocumented, so
     best effort: what is left is a problem). One whose data is on this PC
