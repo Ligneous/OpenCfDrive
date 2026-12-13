@@ -11,7 +11,9 @@
 param(
     [Parameter(Mandatory = $true)][string]$Setup,
     [Parameter(Mandatory = $true)][ValidateSet("x64", "arm64")][string]$Architecture,
-    [string]$LogFolder = (Join-Path ([System.IO.Path]::GetTempPath()) "opencfdrive-installer-test")
+    [string]$LogFolder = (Join-Path ([System.IO.Path]::GetTempPath()) "opencfdrive-installer-test"),
+    # Each program takes seconds; one that runs this long hangs.
+    [int]$StepSeconds = 180
 )
 
 Set-StrictMode -Version Latest
@@ -25,14 +27,105 @@ New-Item -ItemType Directory -Path $LogFolder -Force | Out-Null
 if (Test-Path -LiteralPath $folder) { throw "OpenCfDrive is installed here already ($folder)." }
 
 # Waits for the program itself, not for what it starts (Start-Process -Wait
-# would), and gives its exit code.
+# would), and gives its exit code. One that hangs ends the test after
+# $StepSeconds, saying what still ran (Write-HangReport): left to the CI job's
+# own time limit, the job would end without its log.
 function Invoke-Program([string]$FilePath, [string[]]$Arguments, [string]$Output = "") {
     $start = @{ FilePath = $FilePath; ArgumentList = $Arguments; PassThru = $true; WindowStyle = "Hidden" }
     if ($Output) { $start.RedirectStandardOutput = $Output }
     $process = Start-Process @start
     $null = $process.Handle # kept, or the exit code is lost once it ends
-    $process.WaitForExit()
+    if (-not $process.WaitForExit($StepSeconds * 1000)) {
+        Write-HangReport $process
+        throw "$(Split-Path -Leaf $FilePath) $($Arguments -join ' ') did not end within $StepSeconds s. What still ran is listed above; its dumps and the setup's logs are in $LogFolder."
+    }
     return $process.ExitCode
+}
+
+# What a hung program leaves, then it ends it and what it started:
+#  - the processes it started, and the OpenCfDrive and Windows Installer
+#    processes anywhere (the MSI's custom actions run under msiexec, not under
+#    the setup), each with its command line;
+#  - a dump of each of its processes and of each OpenCfDrive one, with their
+#    threads' stacks, into $LogFolder\dumps;
+#  - the end of each log in $LogFolder (the setup's, the service's output).
+function Write-HangReport([System.Diagnostics.Process]$Process) {
+    $all = @(Get-CimInstance Win32_Process)
+    # Its own: the processes whose parent is one of them, started after it
+    # (a process id is reused once its process has ended).
+    $own = @{ $Process.Id = $true }
+    do {
+        $added = $false
+        foreach ($candidate in $all) {
+            if (-not $own.ContainsKey([int]$candidate.ProcessId) -and $own.ContainsKey([int]$candidate.ParentProcessId) -and
+                $candidate.CreationDate -ge $Process.StartTime) {
+                $own[[int]$candidate.ProcessId] = $true
+                $added = $true
+            }
+        }
+    } while ($added)
+
+    $shown = @($all | Where-Object { $own.ContainsKey([int]$_.ProcessId) -or $_.Name -like "OpenCfDrive*" -or $_.Name -eq "msiexec.exe" } |
+        Sort-Object CreationDate)
+    Write-Host "Still running:"
+    Write-Host ($shown | Format-Table -AutoSize -Wrap ProcessId, ParentProcessId,
+        @{ Name = "Started"; Expression = { if ($_.CreationDate) { $_.CreationDate.ToString("HH:mm:ss") } } },
+        Name, CommandLine | Out-String -Width 400)
+
+    if (-not ("HangDump" -as [type])) {
+        Add-Type -TypeDefinition @'
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public static class HangDump
+{
+    [DllImport("dbghelp.dll", SetLastError = true)]
+    private static extern bool MiniDumpWriteDump(System.IntPtr process, int processId, SafeFileHandle file, int type,
+        System.IntPtr exception, System.IntPtr userStream, System.IntPtr callback);
+
+    // Its whole memory (managed stacks need it), handles and thread times.
+    private const int FullMemory = 0x2, HandleData = 0x4, ThreadInfo = 0x1000;
+
+    public static void Write(System.Diagnostics.Process process, string path)
+    {
+        using (var file = File.Create(path))
+        {
+            if (!MiniDumpWriteDump(process.Handle, process.Id, file.SafeFileHandle, FullMemory | HandleData | ThreadInfo,
+                    System.IntPtr.Zero, System.IntPtr.Zero, System.IntPtr.Zero))
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+        }
+    }
+}
+'@
+    }
+    $dumps = Join-Path $LogFolder "dumps"
+    New-Item -ItemType Directory -Path $dumps -Force | Out-Null
+    foreach ($candidate in @($shown | Where-Object { $own.ContainsKey([int]$_.ProcessId) -or $_.Name -like "OpenCfDrive*" })) {
+        $path = Join-Path $dumps "$($candidate.Name)-$($candidate.ProcessId).dmp"
+        try {
+            $running = Get-Process -Id $candidate.ProcessId -ErrorAction Stop
+            [HangDump]::Write($running, $path)
+            Write-Host ("Dump of {0} ({1}): {2:N0} MB" -f $candidate.Name, $candidate.ProcessId, ((Get-Item -LiteralPath $path).Length / 1MB))
+        } catch {
+            Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+            Write-Host "No dump of $($candidate.Name) ($($candidate.ProcessId)): $($_.Exception.Message)"
+        }
+    }
+
+    foreach ($log in @(Get-ChildItem -LiteralPath $LogFolder -File | Where-Object { $_.Extension -in ".log", ".txt" })) {
+        Write-Host "--- The end of $($log.Name):"
+        try {
+            Get-Content -LiteralPath $log.FullName -Tail 30 -ErrorAction Stop | ForEach-Object { Write-Host $_ }
+        } catch {
+            Write-Host "(unreadable: $($_.Exception.Message))"
+        }
+    }
+
+    foreach ($id in @($own.Keys)) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
 }
 
 # The machine a program is built for, from its PE header.
