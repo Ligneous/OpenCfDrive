@@ -26,6 +26,11 @@ Read the [roadmap](ROADMAP.md), [baseline](docs/custom/baseline.md) and [design 
 ## Git and GitHub
 
 - Push only to the verified fork (`origin`). Fetch from [upstream](https://github.com/dkgs2000/OpenCfDrive) only. Specify PR targets explicitly.
-- Keep main stable. Use focused `codex/feature-*`, `codex/fix-*` or `codex/docs-*` branches. Stage by path. Run `git diff --cached --check` and inspect the full staged patch. Exclude credentials, local configuration, databases, logs, dumps, test output and binaries.
+- Keep main stable. Start focused `feature/*` branches from current main. Use `integration/*` for upstream updates. Stage by path. Run `git diff --cached --check` and inspect the full staged patch. Exclude credentials, local configuration, databases, logs, dumps, test output and binaries.
 - Fork PRs should start as drafts and explain purpose, AI assistance, tests and limits. Get explicit approval before upstream issues or PRs, merging main, rewriting remote history, deleting branches or repositories, changing permissions, tagging or publishing releases.
-- Fetch upstream at the start of each cycle and before release. Assess conflicts and retest on an integration branch. Never push all tags or dispatch Release as a test.
+- Fetch upstream at the start of each cycle and before release. Assess conflicts and retest on an integration branch. Never push all tags or dispatch Release as a test. For approved merges prepare a normal merge locally with both dates in UTC, verify its parents, identity, offset and tree, then push without force. A hosted merge can record a local time offset.
+
+## Product and lab
+
+- Main is the single product line. Change product code on its feature branch, run the [baseline](docs/custom/baseline.md), review the diff and use a fork PR for the unmodified product CI matrix. Require new approval per merge.
+- Never merge the lab reference branch into the product. See [workflow](docs/custom/workflow.md) for the temporary overlay, integration checks and release gates. A successful lab build does not authorize launching the client.
