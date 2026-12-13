@@ -4,11 +4,11 @@ The fork retains general cloud support. Work proceeds in order of data risk. See
 
 ## Baseline
 
-The v0.7.0 build, isolated test entry point and initial results are documented. Two high-DPI layout failures remain open. Verify the fork's own CI independently of upstream runs.
+The v0.7.0 build and guarded test entry point are documented. The fork's [initialization PR](https://github.com/Ligneous/OpenCfDrive/actions/runs/49129402439) and [merged main](https://github.com/Ligneous/OpenCfDrive/actions/runs/49142481927) passed the 17-job matrix. Keep the known high-DPI failures and intermittent theme-switching failures visible in local regression results.
 
 | Priority | Planned work | Acceptance criteria |
 | --- | --- | --- |
-| P0.1 | Read-only inventory and synthetic fixtures | Detect equal-size, equal-time differences. Report uncertainty and collisions. No remote content reads, writes, deletes or placeholder changes |
+| P0.1 | [Read-only core API](docs/custom/design.md#read-only-preflight) with bounded inventory, offline digest replay, synthetic scale and native zero-recall contracts. Preview UI and live provider validation pending | Detect equal-size, equal-time differences. Report uncertainty and collisions. No remote content reads, writes, deletes or placeholder changes |
 | P0.2 | Pause, confirmation and audit for hazardous operations | Test empty listings, bulk removal or overwrite, replay, truncation and recovery. Block unconfirmed operations |
 | P0.3 | Explicit adoption and restart recovery | Convert only verified, unchanged files. Preserve content without duplicate transfers. Check database consistency, idempotence, pinning, release and recall |
 | P1 | Reversible Unicode names | Research an opt-in rclone backend encoding. Test collisions, lengths, existing names and every path operation |
