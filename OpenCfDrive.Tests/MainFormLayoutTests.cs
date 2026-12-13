@@ -766,9 +766,10 @@ public sealed class MainFormLayoutTests
 
                     var made = DrawnControls(fresh);
                     var followed = DrawnControls(form);
+                    var (madeDraws, followedDraws) = (DrawnInBoth(made, followed), DrawnInBoth(followed, made));
                     Assert.True(
-                        made.SequenceEqual(followed),
-                        $"{where}, {page.Text} page: drawn as {string.Join(", ", followed)}, a window made {(dark ? "dark" : "light")} draws {string.Join(", ", made)}");
+                        madeDraws == followedDraws,
+                        $"{where}, {page.Text} page: drawn as {followedDraws}, a window made {(dark ? "dark" : "light")} draws {madeDraws}");
                 }
 
                 Assert.Equal(LinkColours(fresh), LinkColours(form));
@@ -943,10 +944,10 @@ public sealed class MainFormLayoutTests
     });
 
     /// <summary>
-    /// On the page shown, at a place in each field, button, box and list:
-    /// the colour drawn there.
+    /// On the page shown, at a place in each field, button, box and list
+    /// wholly in view: the control, and the colour drawn there.
     /// </summary>
-    private static List<string> DrawnControls(Form form)
+    private static List<(string Control, string Colour)> DrawnControls(Form form)
     {
         using var drawn = new Bitmap(form.Width, form.Height);
         form.DrawToBitmap(drawn, new Rectangle(Point.Empty, form.Size));
@@ -962,9 +963,20 @@ public sealed class MainFormLayoutTests
                 _ => new Point(c.Width * 3 / 4, c.Height / 2),
             };
             var point = form.PointToClient(c.PointToScreen(inside));
-            return $"{Describe(c)} {drawn.GetPixel(point.X + origin.X, point.Y + origin.Y).ToArgb():X8}";
+            return (Describe(c), $"{drawn.GetPixel(point.X + origin.X, point.Y + origin.Y).ToArgb():X8}");
         }).ToList();
     }
+
+    /// <summary>
+    /// The controls of <paramref name="drawn"/> that <paramref name="other"/>
+    /// shows whole too, with their colours. Two windows on the same page need
+    /// not be laid out alike to the pixel: the one that followed Windows keeps
+    /// its layout, and a remote typed into it is described after a moment (a
+    /// line of text more or fewer). A control under the page's edge in one of
+    /// them says nothing of how it is drawn.
+    /// </summary>
+    private static string DrawnInBoth(List<(string Control, string Colour)> drawn, List<(string Control, string Colour)> other) =>
+        string.Join(", ", drawn.Where(c => other.Any(o => o.Control == c.Control)).Select(c => $"{c.Control} {c.Colour}"));
 
     /// <summary>Whole within what holds it, all the way up: not scrolled out of a page, not under the window's edge.</summary>
     private static bool InView(Control control)
