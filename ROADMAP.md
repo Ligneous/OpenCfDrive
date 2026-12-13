@@ -17,3 +17,10 @@ The v0.7.0 build, isolated test entry point and initial results are documented. 
 | P3 | Research only | Additional backends, encryption and unified management as needs emerge |
 
 Record evidence, outstanding risks and the relevant baseline after each significant change. Keep proposals separate from verified results.
+
+
+## Custom lab
+
+The [initialization PR](https://github.com/Ligneous/OpenCfDrive/pull/1) is the base for `codex/feature-custom-isolation`. Explicit Custom builds, separate package identifiers and a synthetic local backend are implemented. Builds and offline MSI checks passed. Runtime coexistence remains unverified.
+
+Next, verify Test on isolated runners, then perform dual installation, upgrades and both removal orders in a disposable VM. [Read-only preflight](docs/custom/design.md#read-only-preflight) can proceed independently with fixtures. Require approval before real-world installation, integration into main or release. See [isolation and CI](docs/custom/infrastructure.md).

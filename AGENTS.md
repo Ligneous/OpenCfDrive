@@ -29,3 +29,8 @@ Read the [roadmap](ROADMAP.md), [baseline](docs/custom/baseline.md) and [design 
 - Keep main stable. Use focused `codex/feature-*`, `codex/fix-*` or `codex/docs-*` branches. Stage by path. Run `git diff --cached --check` and inspect the full staged patch. Exclude credentials, local configuration, databases, logs, dumps, test output and binaries.
 - Fork PRs should start as drafts and explain purpose, AI assistance, tests and limits. Get explicit approval before upstream issues or PRs, merging main, rewriting remote history, deleting branches or repositories, changing permissions, tagging or publishing releases.
 - Fetch upstream at the start of each cycle and before release. Assess conflicts and retest on an integration branch. Never push all tags or dispatch Release as a test.
+
+
+## Custom builds
+
+Read the [isolation notes](docs/custom/infrastructure.md). Default builds retain upstream identity. Use `-p:OpenCfDriveCustom=true` and the installer switch `-Custom` for the local lab only. Keep both clients off shared machines until coexistence is verified. Retest the default baseline, CustomIdentity and both MSI architectures after changing identity, packaging or process management. Check branch dependencies before integration.

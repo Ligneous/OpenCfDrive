@@ -42,6 +42,15 @@ These findings describe upstream source. See the baseline for observed results. 
 5. **Acceptance.** In isolated Cloud tests verify on-demand directories, pinning, release, recall and restart. Matching items require zero uploads and zero content downloads during adoption. Keep unresolved entries outside sync or pause the entire root. Inject locks, listing errors, failed conversion and crashes.
 
 
+## Read-only preflight
+
+- Define inventory, evidence and failure types with synthetic fixtures first. Expose only directory metadata and hashing of complete local files. Exclude transfer, deletion, rename, registration, database initialization and conversion APIs. Keep results in memory. Explicit export must use a fresh path outside both datasets and state directories.
+- Use a recording RC double to allowlist fsinfo and metadata-only list/stat requests. A backend advertising MD5 does not guarantee a usable hash on every mount or entry. Verify metadata availability only on a separately authorized test mount. Avoid slow, missing, malformed or unknown hashes and any operation that could fetch content. No content GET, range read or remote hash fallback. Check local identity and version before and after hashing. Avoid recall. MD5 alone cannot authorize destructive operations.
+- Track completion, pagination, permissions, cancellation, timeout and concurrent changes for each directory. A successful response alone cannot rule out omissions. A missing entry under an incomplete parent remains unknown. Do not traverse links, escape the root or recall placeholders.
+- Preserve original paths. Detect case, normalization, trailing dot or space, reserved names, length limits, type conflicts, traversal and many-to-one collisions. Report verified matches, different content, local-only, remote-only, path conflicts and unknowns. Different hashes override equal timestamps and sizes. Equal verified content requires no transfer solely due to timestamp differences.
+- Inject partial scans, access denials, incorrect hashes, edits, disconnection, repeated pages and cancellation. Compare before and after snapshots and assert zero writes, content requests, database or CFAPI side effects. Reports are advisory. Conversion requires fresh evidence and restart tests.
+
+
 ## P1 research
 
 **Filenames.** Review the [Koofr backend](https://github.com/rclone/rclone/blob/v1.76.1/backend/koofr/koofr.go), [MultiEncoder](https://github.com/rclone/rclone/blob/v1.76.1/lib/encoder/encoder.go) and [encoding options](https://rclone.org/koofr/#koofr-encoding). Fs.fullPath uses FromStandardPath for combined paths, List uses ToStandardName and moves involve both endpoints. InvalidUtf8 does not cover valid supplementary characters. MD5 availability, timestamp precision, forbidden characters and length limits require provider-specific testing.
