@@ -46,11 +46,9 @@ internal sealed class PreviewForm : Form
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
         ClientSize = new Size(980, 700);
-        MinimumSize = new Size(840, 600);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Theme.Page;
         AutoScroll = true;
-        AutoScrollMinSize = new Size(800, 550);
 
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = Theme.PagePadding, ColumnCount = 1 };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -98,6 +96,8 @@ internal sealed class PreviewForm : Form
         Add(_grid, fill: true);
         Add(Bar((_pageInfo, 100), (_previous, 0), (_next, 0)));
         Controls.Add(layout);
+        Load += (_, _) => FitLayout(layout, initial: true);
+        DpiChanged += (_, _) => BeginInvoke(() => FitLayout(layout, initial: false));
         _cancel.Enabled = false;
         _library.SelectedIndexChanged += (_, _) => ResetResults();
         _folder.SelectedIndexChanged += (_, _) => ResetResults();
@@ -108,6 +108,18 @@ internal sealed class PreviewForm : Form
         _start.Click += async (_, _) => await ScanAsync();
         _cancel.Click += (_, _) => CancelScan();
         ResetResults();
+    }
+
+    private void FitLayout(TableLayoutPanel layout, bool initial)
+    {
+        // Form.MinimumSize is in device pixels. Keep a scrollable content floor
+        // when the desktop cannot fit both the summary and the results grid.
+        var available = Screen.FromControl(this).WorkingArea.Size;
+        Size Fit(Size size) => new(Math.Min(size.Width, available.Width), Math.Min(size.Height, available.Height));
+        var content = LogicalToDeviceUnits(new Size(840, 610));
+        layout.MinimumSize = AutoScrollMinSize = content;
+        MinimumSize = Fit(SizeFromClientSize(content));
+        if (initial) Size = Fit(SizeFromClientSize(LogicalToDeviceUnits(new Size(980, 700))));
     }
 
     private static ComboBox Choice(string label, params string[] entries)

@@ -2,6 +2,7 @@ extern alias preview;
 
 using System.Diagnostics;
 using System.Runtime.ExceptionServices;
+using System.Runtime.InteropServices;
 using OpenCfDrive.Core.Migration;
 using preview::PreflightPreview;
 
@@ -78,7 +79,8 @@ public sealed class PreflightPreviewTests
             form.Font = larger;
             form.Size = form.MinimumSize;
             form.PerformLayout();
-            Assert.True(grid.Height >= 2 * form.Font.Height);
+            Assert.True(grid.Height >= 2 * form.Font.Height,
+                $"Grid {grid.Height}, text {form.Font.Height}, window {form.Size}, DPI {form.DeviceDpi}.");
             Assert.All(controls.OfType<Button>(), b => Assert.True(b.Width >= b.PreferredSize.Width));
             var reuse = labels.Single(l => l.Text.StartsWith("Verified reusable"));
             Assert.True(reuse.Width >= TextRenderer.MeasureText(reuse.Text, reuse.Font).Width);
@@ -118,6 +120,9 @@ public sealed class PreflightPreviewTests
     private static IEnumerable<Control> Descendants(Control parent) =>
         parent.Controls.Cast<Control>().SelectMany(c => Descendants(c).Prepend(c));
 
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+
     private static void RunOnSta(Action run)
     {
         ExceptionDispatchInfo? failure = null;
@@ -125,6 +130,7 @@ public sealed class PreflightPreviewTests
         {
             try
             {
+                Assert.NotEqual(IntPtr.Zero, SetThreadDpiAwarenessContext(-4)); // Match the preview per-monitor V2 setting.
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException, threadScope: true);
                 run();
             }
