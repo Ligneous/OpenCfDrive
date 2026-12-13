@@ -24,22 +24,29 @@ param(
     [string]$Repository = "",
     [string]$OutputDir = "",
     [ValidateSet("x64", "arm64")]
-    [string[]]$Architecture = @("x64")
+    [string[]]$Architecture = @("x64"),
+    [switch]$Custom
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path $PSScriptRoot
+$productKey = if ($Custom) { "OpenCfDriveCustom" } else { "OpenCfDrive" }
+if ($Custom) {
+    if ($Repository) { throw "Custom lab builds do not support automatic updates." }
+    if ([string]::IsNullOrWhiteSpace($OutputDir)) { $OutputDir = Join-Path $repoRoot ("artifacts\custom-" + [guid]::NewGuid().ToString("N")) }
+    if (Test-Path -LiteralPath $OutputDir) { throw "Use a new Custom output directory." }
+}
 if ([string]::IsNullOrWhiteSpace($OutputDir)) { $OutputDir = Join-Path $repoRoot "artifacts" }
 $OutputDir = [System.IO.Path]::GetFullPath($OutputDir)
 
 function Invoke-Dotnet([string[]]$Arguments) {
-    & dotnet @Arguments
+    & dotnet @Arguments "-p:OpenCfDriveCustom=$($Custom.IsPresent)"
     if ($LASTEXITCODE -ne 0) { throw "dotnet $($Arguments[0]) failed (exit $LASTEXITCODE)." }
 }
 
-Remove-Item -LiteralPath $OutputDir -Recurse -Force -ErrorAction SilentlyContinue
+if (!$Custom) { Remove-Item -LiteralPath $OutputDir -Recurse -Force -ErrorAction SilentlyContinue }
 New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 
 foreach ($arch in $Architecture) {
@@ -69,7 +76,7 @@ foreach ($arch in $Architecture) {
         "build", (Join-Path $PSScriptRoot "msi\OpenCfDrive.Msi.wixproj"), "--no-incremental",
         "-c", "Release", "-p:Version=$Version", "-p:InstallerPlatform=$arch", "-p:PublishDir=$publishDir\", "-o", $buildDir, "-nologo"
     )
-    $msi = Join-Path $buildDir "OpenCfDrive-$Version-$arch.msi"
+    $msi = Join-Path $buildDir "$productKey-$Version-$arch.msi"
     if (-not (Test-Path $msi)) { throw "The MSI was not built: $msi" }
 
     Write-Host "Building the $arch .exe installer..." -ForegroundColor Cyan
@@ -77,7 +84,7 @@ foreach ($arch in $Architecture) {
         "build", (Join-Path $PSScriptRoot "bundle\OpenCfDrive.Bundle.wixproj"), "--no-incremental",
         "-c", "Release", "-p:Version=$Version", "-p:InstallerPlatform=$arch", "-p:MsiPath=$msi", "-o", $buildDir, "-nologo"
     )
-    $exe = Join-Path $buildDir "OpenCfDrive-$Version-$arch-setup.exe"
+    $exe = Join-Path $buildDir "$productKey-$Version-$arch-setup.exe"
     if (-not (Test-Path $exe)) { throw "The .exe installer was not built: $exe" }
 
     # Only the installers are the result; the rest (.wixpdb, cab) goes.

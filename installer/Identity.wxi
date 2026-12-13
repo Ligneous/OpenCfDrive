@@ -1,0 +1,22 @@
+<Include xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <!-- Keep these GUIDs stable once assigned. Shortcut component uses the product-specific registry key. -->
+  <?if $(var.ProductKey) = "OpenCfDriveCustom" ?>
+    <?define DisplayName = "OpenCfDrive Custom" ?>
+    <?define MsiGuid = "0F0142A8-FFEF-4AF7-AC01-A7B625322905" ?>
+    <?define BundleGuid = "8DFB2E56-5B9B-405C-B4E1-3583017DE806" ?>
+    <?define ServiceGuid = "900AEF71-524C-4238-875C-29625DECC11F" ?>
+    <?define AppGuid = "B63BFCAE-FED6-40C1-BE9E-C1EC59961CAC" ?>
+    <?define SettingsGuid = "D83AA7B6-1936-402B-88FA-88AC5A0D5996" ?>
+    <?define NoticesGuid = "285AD9D6-6DA0-419C-8CE2-4CFFE3A340C0" ?>
+  <?elseif $(var.ProductKey) = "OpenCfDrive" ?>
+    <?define DisplayName = "OpenCfDrive" ?>
+    <?define MsiGuid = "EDC64FFF-9ECA-4514-8D88-DD813C5083D8" ?>
+    <?define BundleGuid = "A32BF1AF-1BAB-4799-96DA-792F84CD0EDC" ?>
+    <?define ServiceGuid = "5513EE6C-CFF6-4354-8956-168DFC206698" ?>
+    <?define AppGuid = "0104E994-C75C-4AD7-9081-2B3EF74B9E03" ?>
+    <?define SettingsGuid = "781E880C-0B24-494A-BFFF-00B974ABEE8E" ?>
+    <?define NoticesGuid = "82608352-AA2F-4421-BE86-86754ACB1EA9" ?>
+  <?else?>
+    <?error Unknown product identity ?>
+  <?endif?>
+</Include>

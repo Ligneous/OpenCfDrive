@@ -1,10 +1,11 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal">
   <!-- Installs the per-user MSI, so the bundle is per-user too. -->
-  <Bundle Name="OpenCfDrive"
+  <?include $(var.RepoRoot)installer\Identity.wxi ?>
+  <Bundle Name="$(var.DisplayName)"
           Manufacturer="OpenCfDrive contributors"
           Version="$(var.Version)"
-          UpgradeCode="A32BF1AF-1BAB-4799-96DA-792F84CD0EDC"
+          UpgradeCode="$(var.BundleGuid)"
           IconSourceFile="$(var.RepoRoot)assets\opencfdrive.ico">
     <BootstrapperApplication>
       <bal:WixStandardBootstrapperApplication Theme="hyperlinkLicense"
@@ -13,7 +14,7 @@
     </BootstrapperApplication>
 
     <!-- The success page's Launch button opens the app, to set up the drive. -->
-    <Variable Name="LaunchTarget" Value="[LocalAppDataFolder]Programs\OpenCfDrive\OpenCfDrive.exe" />
+    <Variable Name="LaunchTarget" Value="[LocalAppDataFolder]Programs\$(var.ProductKey)\$(var.ProductKey).exe" />
 
     <Chain>
       <MsiPackage SourceFile="$(var.MsiPath)" />

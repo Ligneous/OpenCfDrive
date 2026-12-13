@@ -7,9 +7,11 @@
   <PropertyGroup>
     <Version Condition="'$(Version)' == ''">0.0.0</Version>
     <InstallerPlatform Condition="'$(InstallerPlatform)' == ''">x64</InstallerPlatform>
-    <OutputName>OpenCfDrive-$(Version)-$(InstallerPlatform)</OutputName>
+    <ProductKey>OpenCfDrive</ProductKey>
+    <ProductKey Condition="'$(OpenCfDriveCustom)' == 'true'">OpenCfDriveCustom</ProductKey>
+    <OutputName>$(ProductKey)-$(Version)-$(InstallerPlatform)</OutputName>
     <RepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\'))</RepoRoot>
-    <DefineConstants>Version=$(Version);PublishDir=$(PublishDir);RepoRoot=$(RepoRoot)</DefineConstants>
+    <DefineConstants>ProductKey=$(ProductKey);Version=$(Version);PublishDir=$(PublishDir);RepoRoot=$(RepoRoot)</DefineConstants>
     <!-- ICE91 warns that per-user files are not copied to every profile in a
          per-machine install. This package is per user only. -->
     <SuppressIces>ICE91</SuppressIces>

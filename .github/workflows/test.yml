@@ -222,6 +222,31 @@ jobs:
           name: test-installers
           path: installers/*
 
+  # Build the lab separately. Compare the two MSIs without running either.
+  custom-identity:
+    name: Custom identity and package boundaries
+    needs: installers
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/download-artifact@v8
+        with:
+          name: test-installers
+          path: installers
+      - name: Test isolation and compare installer identities
+        shell: pwsh
+        run: |
+          dotnet test tests/CustomIdentity/CustomIdentity.csproj -p:OpenCfDriveCustom=true -p:UpdateRepository=example/ignored
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\installer\Build-Installer.ps1 -Custom -Version 0.0.2 -Architecture x64, arm64 -OutputDir custom-packages
+          foreach ($arch in 'x64', 'arm64') {
+            .\scripts\custom\Test-PackageIdentity.ps1 -DefaultMsi "installers\OpenCfDrive-0.0.1-$arch.msi" -CustomMsi "custom-packages\OpenCfDriveCustom-0.0.2-$arch.msi"
+          }
+
   # The x64 one installed, its programs started, and removed again.
   install:
     name: Install and remove

@@ -5,13 +5,14 @@
     a user profile need an HKCU registry value as each component's key path,
     and such components need a fixed Guid (never change one once released).
   -->
-  <Package Name="OpenCfDrive"
+  <?include $(var.RepoRoot)installer\Identity.wxi ?>
+  <Package Name="$(var.DisplayName)"
            Manufacturer="OpenCfDrive contributors"
            Version="$(var.Version)"
-           UpgradeCode="EDC64FFF-9ECA-4514-8D88-DD813C5083D8"
+           UpgradeCode="$(var.MsiGuid)"
            Scope="perUser"
            Compressed="yes">
-    <MajorUpgrade DowngradeErrorMessage="A newer version of OpenCfDrive is already installed." />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of $(var.DisplayName) is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <Icon Id="OpenCfDrive.ico" SourceFile="$(var.RepoRoot)assets\opencfdrive.ico" />
@@ -20,45 +21,45 @@
 
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="UserProgramsFolder" Name="Programs">
-        <Directory Id="INSTALLFOLDER" Name="OpenCfDrive" />
+        <Directory Id="INSTALLFOLDER" Name="$(var.ProductKey)" />
       </Directory>
     </StandardDirectory>
 
     <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
-      <Component Id="ServiceExe" Guid="5513EE6C-CFF6-4354-8956-168DFC206698">
-        <File Id="ServiceExe" Source="$(var.PublishDir)OpenCfDrive.Service.exe" KeyPath="no" />
-        <RegistryValue Root="HKCU" Key="Software\OpenCfDrive" Name="InstallFolder" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+      <Component Id="ServiceExe" Guid="$(var.ServiceGuid)">
+        <File Id="ServiceExe" Source="$(var.PublishDir)$(var.ProductKey).Service.exe" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\$(var.ProductKey)" Name="InstallFolder" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
         <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
         <RemoveFolder Id="RemoveUserProgramsFolder" Directory="UserProgramsFolder" On="uninstall" />
       </Component>
-      <Component Id="AppExe" Guid="0104E994-C75C-4AD7-9081-2B3EF74B9E03">
-        <File Id="AppExe" Source="$(var.PublishDir)OpenCfDrive.exe" KeyPath="no" />
-        <RegistryValue Root="HKCU" Key="Software\OpenCfDrive" Name="App" Type="integer" Value="1" KeyPath="yes" />
+      <Component Id="AppExe" Guid="$(var.AppGuid)">
+        <File Id="AppExe" Source="$(var.PublishDir)$(var.ProductKey).exe" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\$(var.ProductKey)" Name="App" Type="integer" Value="1" KeyPath="yes" />
       </Component>
-      <Component Id="AppSettings" Guid="781E880C-0B24-494A-BFFF-00B974ABEE8E">
+      <Component Id="AppSettings" Guid="$(var.SettingsGuid)">
         <File Source="$(var.PublishDir)appsettings.json" KeyPath="no" />
-        <RegistryValue Root="HKCU" Key="Software\OpenCfDrive" Name="AppSettings" Type="integer" Value="1" KeyPath="yes" />
+        <RegistryValue Root="HKCU" Key="Software\$(var.ProductKey)" Name="AppSettings" Type="integer" Value="1" KeyPath="yes" />
       </Component>
-      <Component Id="Notices" Guid="82608352-AA2F-4421-BE86-86754ACB1EA9">
+      <Component Id="Notices" Guid="$(var.NoticesGuid)">
         <File Source="$(var.RepoRoot)LICENSE" Name="LICENSE.txt" KeyPath="no" />
         <File Source="$(var.RepoRoot)installer\THIRD-PARTY-NOTICES.txt" KeyPath="no" />
-        <RegistryValue Root="HKCU" Key="Software\OpenCfDrive" Name="Notices" Type="integer" Value="1" KeyPath="yes" />
+        <RegistryValue Root="HKCU" Key="Software\$(var.ProductKey)" Name="Notices" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </ComponentGroup>
 
     <StandardDirectory Id="ProgramMenuFolder">
       <Component Id="StartMenuShortcut">
         <Shortcut Id="OpenCfDriveShortcut"
-                  Name="OpenCfDrive"
-                  Description="OpenCfDrive settings and status"
-                  Target="[INSTALLFOLDER]OpenCfDrive.exe"
+                  Name="$(var.DisplayName)"
+                  Description="$(var.DisplayName) settings and status"
+                  Target="[INSTALLFOLDER]$(var.ProductKey).exe"
                   WorkingDirectory="INSTALLFOLDER"
                   Icon="OpenCfDrive.ico" />
-        <RegistryValue Root="HKCU" Key="Software\OpenCfDrive" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+        <RegistryValue Root="HKCU" Key="Software\$(var.ProductKey)" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </StandardDirectory>
 
-    <Feature Id="Main" Title="OpenCfDrive">
+    <Feature Id="Main" Title="$(var.DisplayName)">
       <ComponentGroupRef Id="AppFiles" />
       <ComponentRef Id="StartMenuShortcut" />
     </Feature>
@@ -86,10 +87,10 @@
       options. The app goes first, so it does not start the service again.
     -->
     <CustomAction Id="QuitInstalledApp" Directory="INSTALLFOLDER"
-                  ExeCommand="&quot;[INSTALLFOLDER]OpenCfDrive.exe&quot; --quit"
+                  ExeCommand="&quot;[INSTALLFOLDER]$(var.ProductKey).exe&quot; --quit"
                   Execute="immediate" Return="ignore" />
     <CustomAction Id="StopInstalledService" Directory="INSTALLFOLDER"
-                  ExeCommand="&quot;[INSTALLFOLDER]OpenCfDrive.Service.exe&quot; --stop"
+                  ExeCommand="&quot;[INSTALLFOLDER]$(var.ProductKey).Service.exe&quot; --stop"
                   Execute="immediate" Return="ignore" />
     <!-- After an interactive install or upgrade the app opens, to set up the drive. -->
     <CustomAction Id="LaunchApp" FileRef="AppExe" ExeCommand="" Return="asyncNoWait" />
