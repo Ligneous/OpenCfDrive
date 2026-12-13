@@ -426,7 +426,10 @@ The invariants below spell out how.
   - The name is the user's `DriveName`, else `OpenCfDrive` (or
     `OpenCfDrive - <folder name>`). The service registers at every start, so
     a new name takes effect when the app restarts it: the navigation pane
-    entry keeps its CLSID and takes the new name. Windows refuses a name that
+    entry keeps its CLSID and takes the new name. The running Explorer keeps
+    showing the old name, in every window, until told: after registering, the
+    service sends `SHCNE_UPDATEITEM` for `::{NamespaceCLSID}`
+    (`ShellNotify.NavigationEntryChanged`). Windows refuses a name that
     starts with `@` (it reads it as a resource reference, `E_FAIL`), so such a
     name is never used.
   - A failed registration is tried twice more (it failed once on a fresh

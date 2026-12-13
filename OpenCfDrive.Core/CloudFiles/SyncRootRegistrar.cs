@@ -71,6 +71,7 @@ public sealed class SyncRootRegistrar
             try
             {
                 RegisterWithShell(syncRootPath, shellId, displayName, BuildIdentity(syncRootId, providerId));
+                ShowNameInExplorer(shellId);
                 var retried = failures.Count > 0
                     ? $" Attempt {attempt}; earlier ones failed: {string.Join("; ", failures)}."
                     : "";
@@ -169,6 +170,33 @@ public sealed class SyncRootRegistrar
     {
         using var key = Registry.LocalMachine.OpenSubKey($@"{ShellRegistryKey}\{shellId}");
         return key is not null;
+    }
+
+    /// <summary>The CLSID of the drive's navigation pane entry, which Explorer made when it was registered; null if none.</summary>
+    public static string? NavigationPaneClsid(string shellId)
+    {
+        using var key = Registry.LocalMachine.OpenSubKey($@"{ShellRegistryKey}\{shellId}");
+        return key?.GetValue("NamespaceCLSID") as string;
+    }
+
+    /// <summary>
+    /// Has Explorer read the drive's navigation pane entry again, so a new
+    /// name shows at once: without it, the running Explorer keeps the old one.
+    /// Best effort: the name is registered either way.
+    /// </summary>
+    private static void ShowNameInExplorer(string shellId)
+    {
+        try
+        {
+            if (NavigationPaneClsid(shellId) is { } clsid)
+            {
+                ShellNotify.NavigationEntryChanged(clsid);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            // The entry could not be read: Explorer shows the name once it reads it again.
+        }
     }
 
     /// <summary>

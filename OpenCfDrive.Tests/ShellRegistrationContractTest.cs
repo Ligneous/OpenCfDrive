@@ -125,7 +125,7 @@ public class ShellRegistrationContractTest(ITestOutputHelper output)
     {
         using var key = Registry.LocalMachine.OpenSubKey($@"{SyncRootRegistrar.ShellRegistryKey}\{id}");
         Assert.NotNull(key);
-        var clsid = Assert.IsType<string>(key.GetValue("NamespaceCLSID"));
+        var clsid = Assert.IsType<string>(SyncRootRegistrar.NavigationPaneClsid(id));
         using var entry = Registry.CurrentUser.OpenSubKey($@"Software\Classes\CLSID\{clsid}");
         Assert.NotNull(entry);
         return (clsid, key.GetValue("DisplayNameResource") as string, entry.GetValue(null) as string);
