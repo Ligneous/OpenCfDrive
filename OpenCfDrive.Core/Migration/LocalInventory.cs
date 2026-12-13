@@ -44,7 +44,12 @@ internal sealed class LocalInventory : IDisposable
 
     internal static bool Safe(FileAttributes attributes) => (attributes & Unsafe) == 0;
 
-    public bool Unchanged() => Inspect(_parents[^1], directory: true) == _start;
+    public bool Unchanged()
+    {
+        foreach (var ancestor in _parents)
+            Inspect(ancestor, directory: true);
+        return Inspect(_parents[^1], directory: true) == _start;
+    }
 
     public IEnumerable<Item> Children(string relative, CancellationToken token)
     {
@@ -52,23 +57,28 @@ internal sealed class LocalInventory : IDisposable
         foreach (var entry in new DirectoryInfo(_path).EnumerateFileSystemInfos("*", options))
         {
             token.ThrowIfCancellationRequested();
-            var path = relative.Length == 0 ? entry.Name : relative + "/" + entry.Name;
-            var directory = entry is DirectoryInfo;
-            Stamp? snapshot = null;
-            if (Safe(entry.Attributes) && MigrationPreflight.ValidName(entry.Name))
-            {
-                try
-                {
-                    using var handle = Open(entry.FullName, directory);
-                    snapshot = Inspect(handle, directory);
-                }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-                {
-                    // Preserve the name as unknown. Inaccessibility is never absence.
-                }
-            }
-            yield return new Item(path, directory, directory ? null : snapshot?.Size, snapshot);
+            yield return ReadEntry(relative, entry);
         }
+    }
+
+    internal static Item ReadEntry(string relative, FileSystemInfo entry)
+    {
+        var path = relative.Length == 0 ? entry.Name : relative + "/" + entry.Name;
+        var directory = entry is DirectoryInfo;
+        Stamp? snapshot = null;
+        if (Safe(entry.Attributes) && MigrationPreflight.ValidName(entry.Name))
+        {
+            try
+            {
+                using var handle = Open(entry.FullName, directory);
+                snapshot = Inspect(handle, directory);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // Preserve the name as unknown. Inaccessibility is never absence.
+            }
+        }
+        return new Item(path, directory, directory ? null : snapshot?.Size ?? (entry as FileInfo)?.Length, snapshot);
     }
 
     public static bool Current(string root, Item file)
@@ -84,8 +94,14 @@ internal sealed class LocalInventory : IDisposable
     internal static async Task<string> HashAsync(string root, Item file, string algorithm,
         Action<int> onRead, CancellationToken token)
     {
-        using var handle = Open(Path.Combine(root, file.Path), directory: false, data: true);
-        if (Inspect(handle, false) != file.Snapshot)
+        // Reopen the checked object, not a path that could now name something else.
+        using var metadata = Open(Path.Combine(root, file.Path), directory: false);
+        if (Inspect(metadata, false) != file.Snapshot)
+            throw new IOException("File changed.");
+        // ReOpenFile rejects OPEN_NO_RECALL. The initial open uses it and rejects
+        // every offline or reparse object before this same-object reopen.
+        using var handle = ReOpenFile(metadata, 0x80000000u, FileShare.Read, OpenReparsePoint);
+        if (handle.IsInvalid || Inspect(handle, false) != file.Snapshot)
             throw new IOException("File changed.");
         using var digest = IncrementalHash.CreateHash(new HashAlgorithmName(algorithm.ToUpperInvariant()));
         using var stream = new FileStream(handle, FileAccess.Read, 1, isAsync: false);
@@ -110,10 +126,10 @@ internal sealed class LocalInventory : IDisposable
         }
     }
 
-    private static SafeFileHandle Open(string path, bool directory, bool data = false)
+    private static SafeFileHandle Open(string path, bool directory)
     {
         // FILE_READ_ATTRIBUTES for inventory, GENERIC_READ only for a verified hash candidate.
-        var handle = CreateFileW(path, data ? 0x80000000u : 0x80u,
+        var handle = CreateFileW(path, 0x80u,
             directory ? FileShare.ReadWrite : FileShare.Read, IntPtr.Zero, FileMode.Open,
             OpenReparsePoint | OpenNoRecall | BackupSemantics, IntPtr.Zero);
         if (!handle.IsInvalid) return handle;
@@ -124,7 +140,7 @@ internal sealed class LocalInventory : IDisposable
     private static Stamp Inspect(SafeFileHandle handle, bool directory)
     {
         if (!GetFileInformationByHandle(handle, out var info) || !Safe(info.Attributes) ||
-            info.Attributes.HasFlag(FileAttributes.Directory) != directory)
+            info.Attributes.HasFlag(FileAttributes.Directory) != directory || (!directory && info.Links != 1))
             throw new IOException("Unsafe or inaccessible item.");
         static long Time(FILETIME t) => ((long)t.dwHighDateTime << 32) | (uint)t.dwLowDateTime;
         return new Stamp(info.Volume, ((ulong)info.IdHigh << 32) | info.IdLow,
@@ -147,6 +163,9 @@ internal sealed class LocalInventory : IDisposable
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share,
         IntPtr security, FileMode creation, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll")]
+    private static extern SafeFileHandle ReOpenFile(SafeFileHandle original, uint access, FileShare share, uint flags);
 
     [DllImport("kernel32.dll")]
     private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out HandleInfo info);

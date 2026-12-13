@@ -17,7 +17,7 @@ public sealed class RcloneInventoryTests
         {"Name":"sample","String":"koofr:example:","Hashes":["md5"],"Features":{"SlowHash":false}}
         """;
 
-    private sealed class Recorder(string listing, string info = Info) : HttpMessageHandler
+    private sealed class Recorder(string listing, string info = Info) : RcloneInventory.ReplayHandler
     {
         public List<string> Calls { get; } = [];
         public JsonElement Options { get; private set; }
@@ -47,7 +47,7 @@ public sealed class RcloneInventoryTests
     }
 
     private static RcloneInventory Client(Recorder handler, bool verified = false, bool trusted = true) =>
-        new(new RcloneEndpoint("http://localhost"), "sample:base", trusted, verified, handler);
+        new(new RcloneEndpoint("http://localhost"), "sample:base", handler, trusted ? _ => ["item"] : null, verified);
 
     [Fact]
     public async Task DefaultListingRequestsNoHashesAndDoesNotProveAbsence()
@@ -111,13 +111,15 @@ public sealed class RcloneInventoryTests
     [InlineData("sample:/absolute")]
     [InlineData("sample:folder//name")]
     public void RejectsArbitraryBackendSpecs(string spec) =>
-        Assert.Throws<ArgumentException>(() => new RcloneInventory(new RcloneEndpoint("http://localhost"), spec));
+        Assert.Throws<ArgumentException>(() => new RcloneInventory(new RcloneEndpoint("http://localhost"), spec, new Recorder(FileList)));
 
     [Fact]
     public async Task UsesExistingDisposableWebDavServerAndRealRcForNestedMetadata()
     {
         using var test = RcloneTestEnvironment.Start(new Dictionary<string, byte[]> { ["folder/file"] = "abc"u8.ToArray() });
-        using var client = new RcloneInventory(new RcloneEndpoint(test.RcUrl), test.RemoteSpec, trustedListing: true);
+        using var client = new RcloneInventory(new RcloneEndpoint(test.RcUrl), test.RemoteSpec,
+            new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false },
+            directory => directory == "" ? ["folder"] : ["file"]);
         var folders = await client.ListAsync("", default);
         Assert.True(folders.Complete);
         Assert.True(Assert.Single(folders.Items).IsDirectory);
@@ -127,5 +129,33 @@ public sealed class RcloneInventoryTests
         Assert.Equal("folder/file", file.Path);
         Assert.Equal(3, file.Size);
         Assert.Null(file.Hash);
+    }
+
+    [Fact]
+    public async Task OnlyAnIndependentEmptyManifestCanConfirmAnEmptyDirectory()
+    {
+        using var exact = new RcloneInventory(new("http://localhost"), "sample:base",
+            new Recorder("""{"list":[]}"""), _ => []);
+        Assert.True((await exact.ListAsync("", default)).Complete);
+        using var omitted = new RcloneInventory(new("http://localhost"), "sample:base",
+            new Recorder(FileList), _ => ["item", "silently-omitted"]);
+        Assert.False((await omitted.ListAsync("", default)).Complete);
+        using var unexpected = Client(new Recorder("""{"list":[]}"""));
+        Assert.False((await unexpected.ListAsync("", default)).Complete);
+    }
+
+    [Fact]
+    public void RejectsLiveHashTransportEvenWithAnOptIn()
+    {
+        using var transport = new HttpClientHandler();
+        Assert.Throws<ArgumentException>(() => new RcloneInventory(new("http://localhost"), "sample:", transport,
+            verifiedKoofrMetadata: true));
+    }
+
+    [Fact]
+    public async Task DuplicateJsonPropertiesDoNotSelectTheLastAnswer()
+    {
+        using var client = Client(new Recorder("""{"list":[],"list":[]}"""));
+        await Assert.ThrowsAsync<JsonException>(() => client.ListAsync("", default));
     }
 }

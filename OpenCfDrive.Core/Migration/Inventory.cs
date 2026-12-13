@@ -9,7 +9,8 @@ public interface IRemoteInventory
     Task<InventoryListing> ListAsync(string directory, CancellationToken cancellationToken);
 }
 
-public sealed record InventoryListing(IReadOnlyList<CloudItem> Items, bool Complete);
+public sealed record InventoryListing(IReadOnlyList<CloudItem> Items, bool Complete,
+    bool ObservationOnly = false, bool LimitReached = false);
 
 public enum Finding { Identical, Different, LocalOnly, RemoteOnly, Conflict, Unknown, Directory }
 
@@ -17,7 +18,8 @@ public sealed record PreflightRow(string? LocalPath, string? RemotePath, bool? L
     bool? RemoteDirectory, long? LocalBytes, long? RemoteBytes, Finding Finding, string Reason,
     string? LocalHash = null, string? RemoteHash = null);
 
-public sealed record ScanProgress(string Directory, long Entries, long BytesHashed);
+public sealed record ScanProgress(string Directory, long Entries, long BytesHashed,
+    long LocalFiles, long RemoteFiles, long LocalDirectories, long RemoteDirectories);
 
 /// <summary>A bounded preview. Use the row callback for a complete stream of findings.
 /// Totals describe observed entries only. The report never authorizes mutation.</summary>
@@ -40,6 +42,10 @@ public sealed class PreflightReport
     public bool LocalComplete { get; internal set; } = true;
     public bool RemoteComplete { get; internal set; } = true;
     public bool Cancelled { get; internal set; }
+    public long UnscannedDirectories { get; internal set; }
+    public long IncompleteScopes { get; internal set; }
+    public bool Limited { get; internal set; }
+    public bool Partial => Cancelled || Limited || !LocalComplete || !RemoteComplete || UnscannedDirectories != 0;
 
     internal void Add(PreflightRow row, int limit)
     {

@@ -11,7 +11,7 @@ public static class MigrationPreflight
     internal const int DirectoryLimit = 100_000;
     private const int MaxDepth = 128;
     private static readonly char[] Invalid = Path.GetInvalidFileNameChars();
-    private sealed record Folder(string Path, LocalInventory.Stamp? Local, bool Remote, int Depth);
+    private sealed record Folder(string Path, LocalInventory.Stamp? Local, bool Remote, int Depth, bool Observe = false);
     private sealed class Group
     {
         public List<LocalInventory.Item> Local { get; } = [];
@@ -57,7 +57,8 @@ public static class MigrationPreflight
         }
 
         private void Progress(string directory) =>
-            progress?.Report(new(directory, _report.Entries, _report.BytesHashed));
+            progress?.Report(new(directory, _report.Entries, _report.BytesHashed,
+                _report.LocalFiles, _report.RemoteFiles, _report.LocalDirectories, _report.RemoteDirectories));
 
         public async Task<PreflightReport> RunAsync()
         {
@@ -75,6 +76,8 @@ public static class MigrationPreflight
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
                 _report.Cancelled = true;
+                _report.UnscannedDirectories += _pending.Count;
+                _report.IncompleteScopes++;
                 _report.LocalComplete = _report.RemoteComplete = false;
             }
             Progress("");
@@ -88,13 +91,13 @@ public static class MigrationPreflight
                 or ArgumentException or OverflowException || ex is OperationCanceledException && !token.IsCancellationRequested;
 
         // A digest computed against stale metadata is not reusable. Re-list once per
-        // directory with hash candidates, never once per file. Keep only this batch.
+        // directory with definitive findings, never once per file. Keep only this batch.
         private async Task<bool> ConfirmAsync(string path, Dictionary<string, Group> groups)
         {
             try
             {
                 var listing = await source.ListAsync(path, token).ConfigureAwait(false);
-                if (!listing.Complete || listing.Items.Count != groups.Values.Sum(g => g.Remote.Count))
+                if (!listing.Complete || listing.ObservationOnly || listing.LimitReached || listing.Items.Count != groups.Values.Sum(g => g.Remote.Count))
                     return false;
                 var seen = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var item in listing.Items)
@@ -130,6 +133,7 @@ public static class MigrationPreflight
             var localComplete = true;
             var remoteComplete = true;
             var overflow = false;
+            var observe = folder.Observe;
             try
             {
                 if (folder.Depth == 0 || folder.Local.HasValue)
@@ -141,6 +145,7 @@ public static class MigrationPreflight
                         foreach (var file in local.Children(path, token))
                         {
                             if (++count > DirectoryLimit) { overflow = true; break; }
+                            if (count % 512 == 0) Progress(path);
                             Bucket(Path.GetFileName(file.Path)).Local.Add(file);
                             if (file.Directory) _report.LocalDirectories++;
                             else
@@ -161,13 +166,16 @@ public static class MigrationPreflight
                     try
                     {
                         var listing = await source.ListAsync(path, token).ConfigureAwait(false);
-                        remoteComplete = listing.Complete;
+                        overflow |= listing.LimitReached;
+                        observe |= listing.ObservationOnly;
+                        remoteComplete = listing.Complete && !observe;
                         var count = 0;
                         foreach (var item in listing.Items)
                         {
                             token.ThrowIfCancellationRequested();
                             if (++count > DirectoryLimit) { overflow = true; break; }
-                            if (item.Path != (path.Length == 0 ? item.Name : path + "/" + item.Name) ||
+                            if (count % 512 == 0) Progress(path);
+                            if (string.IsNullOrEmpty(item.Name) || item.Path != (path.Length == 0 ? item.Name : path + "/" + item.Name) ||
                                 item.Name.IndexOfAny(['/', '\\']) >= 0 || item.Name is "" or "." or "..")
                             {
                                 remoteComplete = false;
@@ -191,6 +199,9 @@ public static class MigrationPreflight
 
                 if (overflow)
                 {
+                    _report.Limited = true;
+                    _report.IncompleteScopes++;
+                    _report.UnscannedDirectories++;
                     _report.LocalComplete = _report.RemoteComplete = false;
                     Emit(new(path, path, true, true, null, null, Finding.Unknown, "directory-limit"));
                     return;
@@ -204,6 +215,7 @@ public static class MigrationPreflight
                 if (groups.Values.Any(g => g.Local.Count > 1)) localComplete = false;
                 if (!localComplete || !remoteComplete)
                 {
+                    _report.IncompleteScopes++;
                     _report.LocalComplete &= localComplete;
                     _report.RemoteComplete &= remoteComplete;
                     Emit(new(localComplete ? null : path, remoteComplete ? null : path,
@@ -214,26 +226,34 @@ public static class MigrationPreflight
                 foreach (var group in groups.Values)
                 {
                     token.ThrowIfCancellationRequested();
-                    if ((pending.Count & 255) == 0) Progress(path);
+                    if ((pending.Count + _report.Entries) % 512 == 0) Progress(path);
                     if (group.Local.Count > 1 || group.Remote.Count > 1)
                     {
+                        if (group.Local.Any(x => x.Directory) || group.Remote.Any(x => x.IsDirectory))
+                        {
+                            _report.UnscannedDirectories++;
+                            if (group.Local.Any(x => x.Directory)) _report.LocalComplete = false;
+                            if (group.Remote.Any(x => x.IsDirectory)) _report.RemoteComplete = false;
+                        }
                         foreach (var item in group.Local) Emit(Row(item, null, Finding.Conflict, "name-collision"));
                         foreach (var item in group.Remote) Emit(Row(null, item, Finding.Conflict, "name-collision"));
                         continue;
                     }
                     var left = group.Local.FirstOrDefault();
                     var right = group.Remote.FirstOrDefault();
-                    var row = await CompareAsync(folder, left, right, localComplete, remoteComplete).ConfigureAwait(false);
+                    var row = await CompareAsync(folder, left, right, localComplete, remoteComplete && !observe).ConfigureAwait(false);
                     pending.Add((left, right, row));
                 }
 
                 // Defer absence decisions too. A partial second page or a changed
                 // sibling invalidates the directory that supplied this evidence.
-                if (pending.Any(p => p.Row.LocalHash != null))
+                if (localComplete && remoteComplete && !observe && folder.Remote &&
+                    pending.Any(p => p.Row.LocalHash != null || p.Row.Finding is Finding.LocalOnly or Finding.RemoteOnly or Finding.Directory))
                 {
                     remoteComplete &= await ConfirmAsync(path, groups).ConfigureAwait(false);
-                    try { localComplete &= local!.Unchanged(); }
+                    try { localComplete &= local?.Unchanged() ?? true; }
                     catch (IOException) { localComplete = false; }
+                    if (!localComplete || !remoteComplete) _report.IncompleteScopes++;
                     _report.LocalComplete &= localComplete;
                     _report.RemoteComplete &= remoteComplete;
                 }
@@ -243,23 +263,32 @@ public static class MigrationPreflight
                     var row = candidate;
                     if (row.Finding is not (Finding.Unknown or Finding.Conflict))
                     {
-                        if (!localComplete || !remoteComplete)
+                        if (observe || !localComplete || !remoteComplete)
                             row = row with { Finding = Finding.Unknown, Reason = "changed-or-incomplete-list" };
                         else if (left != null && !LocalInventory.Current(root, left))
+                        {
+                            _report.LocalComplete = false;
                             row = row with { Finding = Finding.Unknown, Reason = "changed-or-unreadable" };
+                        }
                     }
-                    Emit(row);
-                    if (left?.Directory != true && right?.IsDirectory != true) continue;
-                    if (row.Finding is Finding.Unknown or Finding.Conflict || folder.Depth >= MaxDepth ||
-                        _pending.Count >= DirectoryLimit)
+                    if (left?.Directory != true && right?.IsDirectory != true)
+                    {
+                        Emit(row);
+                        continue;
+                    }
+                    var blocked = row.Finding == Finding.Conflict || row.Finding == Finding.Unknown &&
+                        !(observe && localComplete && row.Reason is "incomplete-parent" or "changed-or-incomplete-list");
+                    if (blocked || folder.Depth >= MaxDepth || _pending.Count >= DirectoryLimit)
                     {
                         if (left?.Directory == true) _report.LocalComplete = false;
                         if (right?.IsDirectory == true) _report.RemoteComplete = false;
-                        if (row.Finding is not (Finding.Unknown or Finding.Conflict))
-                            Emit(row with { Finding = Finding.Unknown, Reason = "traversal-limit" });
+                        _report.UnscannedDirectories++;
+                        _report.Limited |= !blocked;
+                        Emit(blocked ? row : row with { Finding = Finding.Unknown, Reason = "traversal-limit" });
                         continue;
                     }
-                    _pending.Push(new(left?.Path ?? right!.Path, left?.Snapshot, right != null, folder.Depth + 1));
+                    Emit(row);
+                    _pending.Push(new(left?.Path ?? right!.Path, left?.Snapshot, right != null, folder.Depth + 1, observe));
                 }
             }
             finally { local?.Dispose(); }

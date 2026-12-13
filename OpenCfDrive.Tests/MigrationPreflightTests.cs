@@ -107,7 +107,9 @@ public sealed class MigrationPreflightTests : IDisposable
             _ => throw new Exception("Unexpected remote traversal")
         });
         var result = await MigrationPreflight.ScanAsync(_root, source);
-        Assert.Equal(4, source.Requests.Count);
+        Assert.Equal(6, source.Requests.Count);
+        Assert.Equal(2, source.Requests.Count(p => p == ""));
+        Assert.Equal(2, source.Requests.Count(p => p == "online"));
         Assert.Equal(2, source.Requests.Count(p => p == "paired"));
         Assert.True(result.LocalComplete && result.RemoteComplete);
         Assert.Equal(2, result.LocalDirectories);
@@ -260,12 +262,67 @@ public sealed class MigrationPreflightTests : IDisposable
     }
 
     [Fact]
+    public async Task UntrustedTreeCanBeObservedButNeverProvesAbsenceOrReuse()
+    {
+        Directory.CreateDirectory(Path.Combine(_root, "folder"));
+        Put("folder/item");
+        Put("folder/local");
+        var source = new Source(path => path == ""
+            ? new([Entry("folder", directory: true)], false, ObservationOnly: true)
+            : new([Entry("folder/item", Md5), Entry("folder/remote")], true));
+        var report = await MigrationPreflight.ScanAsync(_root, source);
+        Assert.Equal(new[] { "", "folder" }, source.Requests);
+        Assert.True(report.Partial);
+        Assert.Equal(2, report.LocalFiles);
+        Assert.Equal(2, report.RemoteFiles);
+        Assert.Equal(0, report.BytesHashed);
+        Assert.Equal(0, report.ReusableBytes);
+        Assert.All(report.Rows, row => Assert.Equal(Finding.Unknown, row.Finding));
+    }
+
+    [Fact]
+    public async Task RechecksEvenWhenThereAreOnlyAbsenceCandidates()
+    {
+        Put("item");
+        var calls = 0;
+        var report = await MigrationPreflight.ScanAsync(_root, new Source(_ =>
+            ++calls == 1 ? new([], true) : new([Entry("item")], true)));
+        Assert.Equal(2, calls);
+        Assert.True(report.Partial);
+        Assert.Equal(Finding.Unknown, Assert.Single(report.Rows).Finding);
+    }
+
+    [Fact]
+    public async Task SameNameLengthAndTimeDoNotHideReplacement()
+    {
+        var path = Put("item");
+        var time = File.GetLastWriteTimeUtc(path);
+        var calls = 0;
+        var report = await MigrationPreflight.ScanAsync(_root, new Source(_ =>
+        {
+            if (++calls == 2)
+            {
+                File.Move(path, path + ".old");
+                File.WriteAllText(path, "xyz");
+                File.SetLastWriteTimeUtc(path, time);
+            }
+            return new([Entry("item", Md5)], true);
+        }));
+        Assert.Equal(3, report.BytesHashed);
+        Assert.Equal(0, report.ReusableBytes);
+        Assert.Equal(Finding.Unknown, Assert.Single(report.Rows).Finding);
+    }
+
+    [Fact]
     public async Task DirectoryLimitStopsBeforeDrawingConclusions()
     {
         Put("item");
         var entries = Enumerable.Repeat(Entry("item", Md5), MigrationPreflight.DirectoryLimit + 1).ToArray();
         var result = await MigrationPreflight.ScanAsync(_root, Complete(entries));
         Assert.False(result.RemoteComplete);
+        Assert.True(result.Limited && result.Partial);
+        Assert.Equal(1, result.UnscannedDirectories);
+        Assert.Equal(MigrationPreflight.DirectoryLimit, result.RemoteFiles);
         Assert.Equal("directory-limit", Assert.Single(result.Rows).Reason);
         Assert.Equal(0, result.BytesHashed);
     }
