@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ApplicationIcon>..\..\assets\opencfdrive.ico</ApplicationIcon>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\OpenCfDrive.Core\OpenCfDrive.Core.csproj" />
+    <Compile Include="..\..\OpenCfDrive.App\Theme.cs" Link="Theme.cs" />
+    <Compile Include="..\..\OpenCfDrive.App\WrapRow.cs" Link="WrapRow.cs" />
+    <InternalsVisibleTo Include="OpenCfDrive.Tests" />
+  </ItemGroup>
+</Project>
