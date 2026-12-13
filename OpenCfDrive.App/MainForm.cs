@@ -44,7 +44,7 @@ internal sealed partial class MainForm : Form
     private readonly NavItem _troubleshootingNav = new("Troubleshooting", Theme.RepairGlyph);
     private readonly NavItem _aboutNav = new("About", Theme.InfoGlyph);
     private readonly PictureBox _driveIcon = new() { SizeMode = PictureBoxSizeMode.AutoSize, Margin = new Padding(0, 2, 10, 0) };
-    private readonly Label _driveName = new() { Text = "OpenCfDrive", AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 1), UseMnemonic = false };
+    private readonly Label _driveName = new() { Text = Core.ProductIdentity.Name, AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 1), UseMnemonic = false };
     private readonly Label _driveRemote = new() { AutoSize = true, Dock = DockStyle.Fill, ForeColor = Theme.Subtle, Margin = Padding.Empty, UseMnemonic = false };
     private readonly Panel _pages = new() { Dock = DockStyle.Fill, BackColor = Theme.Page };
     private ToolTip _tips = new();
@@ -67,7 +67,7 @@ internal sealed partial class MainForm : Form
         // Nothing is laid out until all of it is built: then once.
         var building = Theme.OneLayout(this);
 
-        Text = "OpenCfDrive";
+        Text = Core.ProductIdentity.Name;
         Icon = AppIcon.Large;
         StartPosition = FormStartPosition.Manual;
         BackColor = Theme.Page;

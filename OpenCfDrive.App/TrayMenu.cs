@@ -40,7 +40,7 @@ internal sealed class TrayMenu : ContextMenuStrip
     /// <summary>Shown while files could not be synced: the Status page lists them, and why.</summary>
     public ToolStripMenuItem NotSynced { get; } = Item("See the files not synced", Theme.WarningGlyph);
 
-    public ToolStripMenuItem OpenFolder { get; } = Item("Open the OpenCfDrive folder", Theme.FolderGlyph);
+    public ToolStripMenuItem OpenFolder { get; } = Item("Open the " + Core.ProductIdentity.Name + " folder", Theme.FolderGlyph);
 
     /// <summary>What a double click on the icon would do: bold, as Windows marks it.</summary>
     public ToolStripMenuItem OpenWindow { get; } = Item("Status and settings", Theme.SettingsGlyph);
@@ -68,7 +68,7 @@ internal sealed class TrayMenu : ContextMenuStrip
         var (health, headline, _) = latest?.Summary ?? (Health.Idle, "Checking...", "");
         _header.Show(
             headline,
-            latest?.Settings.HasRemote == true ? latest.Remote : "OpenCfDrive",
+            latest?.Settings.HasRemote == true ? latest.Remote : Core.ProductIdentity.Name,
             SystemInformation.HighContrast ? SystemColors.MenuText : MainForm.ColorOf(health),
             latest?.Indicator ?? DriveIndicator.NotSetUp);
 
@@ -128,7 +128,7 @@ internal sealed class TrayMenu : ContextMenuStrip
     /// <summary>The drive's picture, how it is doing, and which remote.</summary>
     private sealed class TrayMenuHeader : ToolStripItem
     {
-        private string _headline = "OpenCfDrive";
+        private string _headline = Core.ProductIdentity.Name;
         private string _remote = "";
         private Color _color = SystemColors.ControlText;
         private DriveIndicator _indicator = DriveIndicator.NotSetUp;

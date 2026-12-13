@@ -15,7 +15,7 @@ internal sealed partial class MainForm
     private readonly ComboBox _remoteBox = new() { Anchor = AnchorStyles.Left | AnchorStyles.Right, DropDownStyle = ComboBoxStyle.DropDown, AccessibleName = "rclone remote", Margin = new Padding(0, 4, 8, 4) };
     private readonly Label _remoteDetails = Theme.Hint();
     private readonly TextBox _folderBox = Input("Drive folder");
-    private readonly RadioButton _manageRclone = new() { Text = "OpenCfDrive runs rclone", AutoSize = true, Checked = true, Margin = new Padding(0, 2, 24, 6) };
+    private readonly RadioButton _manageRclone = new() { Text = Core.ProductIdentity.Name + " runs rclone", AutoSize = true, Checked = true, Margin = new Padding(0, 2, 24, 6) };
     private readonly RadioButton _ownRclone = new() { Text = "I run rclone rcd myself", AutoSize = true, Margin = new Padding(0, 2, 0, 6) };
     private readonly TextBox _programBox = Input("rclone program", "On PATH, else the copy downloaded from rclone.org");
     private readonly TextBox _configBox = Input("rclone config file", "rclone's own default");
@@ -33,7 +33,7 @@ internal sealed partial class MainForm
         "on this PC use your remotes.");
     private readonly TextBox _rcdCommand = new() { Anchor = AnchorStyles.Left | AnchorStyles.Right, ReadOnly = true, Margin = new Padding(0, 0, 8, 4), AccessibleName = "rclone rcd command" };
     private readonly Button _copyCommand = Theme.Button("Copy");
-    private readonly CheckBox _signIn = new() { Text = "Start OpenCfDrive when I sign in to Windows", AutoSize = true, Margin = new Padding(0, 2, 0, 6) };
+    private readonly CheckBox _signIn = new() { Text = "Start " + Core.ProductIdentity.Name + " when I sign in to Windows", AutoSize = true, Margin = new Padding(0, 2, 0, 6) };
     private readonly CheckBox _autoUpdate = new() { Text = "Check for new versions and download them", AutoSize = true, Margin = new Padding(0, 2, 0, 0) };
     private readonly Label _autoUpdateHint = Theme.Hint("Every 10 hours, from the project's releases on GitHub. You choose when to install.");
     private readonly RadioButton _themeSystem = ThemeChoice("System");
@@ -79,6 +79,13 @@ internal sealed partial class MainForm
         browseProgram.Click += (_, _) => BrowseForFile(_programBox, "Choose rclone.exe", "rclone|rclone.exe|Programs|*.exe");
         var browseConfig = Theme.Button("Browse...");
         browseConfig.Click += (_, _) => BrowseForFile(_configBox, "Choose rclone's config file", "rclone config|*.conf|All files|*.*");
+        if (Core.ProductIdentity.IsCustom)
+        {
+            _folderBox.ReadOnly = _programBox.ReadOnly = _configBox.ReadOnly = true;
+            browse.Enabled = browseConfig.Enabled = browseProgram.Enabled = false;
+            _remoteBox.Enabled = _ownRclone.Enabled = _autoUpdate.Enabled = false;
+            _autoUpdateHint.Text = "Updates are disabled in the Custom lab.";
+        }
         _download.Click += async (_, _) => await DownloadRcloneAsync();
         _test.Click += async (_, _) => await TestRcloneAsync(fillRemotes: true);
         _copyCommand.Click += (_, _) => Clipboard.SetText(_rcdCommand.Text);
@@ -100,11 +107,13 @@ internal sealed partial class MainForm
         drive.AddRow(Theme.FieldCaption("Remote"), _remoteBox, refresh);
         drive.AddIndented(_remoteDetails);
         drive.AddIndented(Theme.Hint(
+            Core.ProductIdentity.IsCustom ? "Local lab only. Save to connect the private test drive." :
             "A remote in rclone's config, optionally with a path inside it: myremote: or myremote:backup. " +
             "Create remotes with rclone config."));
         drive.AddRow(Theme.FieldCaption("Folder"), _folderBox, browse);
         drive.SameWidthButtons();
         drive.AddIndented(Theme.Hint(
+            Core.ProductIdentity.IsCustom ? "The lab folder is fixed and cannot use an existing drive." :
             "Where the drive appears in Explorer. Moving it, or choosing another remote, needs a new or empty folder; " +
             "the old one stays as an ordinary folder with the files already downloaded."));
 
@@ -381,16 +390,16 @@ internal sealed partial class MainForm
         {
             var saved = snapshot.Saved;
             _folderBox.Text = saved.SyncRoot ?? snapshot.Settings.SyncRoot.Value;
-            _remoteBox.Text = saved.Remote ?? "";
+            _remoteBox.Text = Core.ProductIdentity.IsCustom ? CustomLab.Remote : saved.Remote ?? "";
             _rcUrlBox.Text = saved.RcUrl ?? DriveSettingsFile.DefaultRcUrl;
             _rcUserBox.Text = saved.RcUser ?? "";
             _rcPasswordBox.Text = UserSecret.Unprotect(saved.RcPasswordProtected) ?? "";
             _manageRclone.Checked = saved.ManageRclone != false;
             _ownRclone.Checked = saved.ManageRclone == false;
             _programBox.Text = saved.RclonePath ?? "";
-            _configBox.Text = saved.RcloneConfig ?? "";
+            _configBox.Text = Core.ProductIdentity.IsCustom ? CustomLab.MemoryConfig : saved.RcloneConfig ?? "";
             _signIn.Checked = SignInStartup.IsEnabled;
-            _autoUpdate.Checked = saved.CheckForUpdates != false;
+            _autoUpdate.Checked = !Core.ProductIdentity.IsCustom && saved.CheckForUpdates != false;
             _themeLight.Checked = saved.Theme == AppTheme.Light;
             _themeDark.Checked = saved.Theme == AppTheme.Dark;
             _themeSystem.Checked = saved.Theme is null or AppTheme.System;
@@ -589,7 +598,7 @@ internal sealed partial class MainForm
         {
             invalid = $"There is no rclone program at {program}.";
         }
-        else if (managed && config is not null && !File.Exists(config))
+        else if (!Core.ProductIdentity.IsCustom && managed && config is not null && !File.Exists(config))
         {
             invalid = $"There is no rclone config file at {config}.";
         }

@@ -105,7 +105,11 @@ public sealed class RcloneDaemon : IAsyncDisposable
             info.ArgumentList.Add(argument);
         }
 
-        if (_configPath is not null)
+        if (ProductIdentity.IsCustom)
+        {
+            Configuration.CustomLab.ConfigureRclone(info);
+        }
+        else if (_configPath is not null)
         {
             info.ArgumentList.Add("--config");
             info.ArgumentList.Add(_configPath);

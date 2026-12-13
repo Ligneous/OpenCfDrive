@@ -7,7 +7,7 @@ namespace OpenCfDrive.App;
 /// <summary>Starts and stops the sync service (OpenCfDrive.Service.exe) for the configured drive.</summary>
 internal static class SyncService
 {
-    private const string ExeName = "OpenCfDrive.Service.exe";
+    private const string ExeName = Core.ProductIdentity.ServiceExe;
 
     /// <summary>
     /// Next to this app when installed. A build of this repository has it in
@@ -167,9 +167,16 @@ internal static class SyncService
     {
         try
         {
-            return Process.GetProcessById(id);
+            var process = Process.GetProcessById(id);
+            if (Core.ProductIdentity.IsCustom &&
+                (ExePath is not { } expected || !string.Equals(process.MainModule?.FileName, expected, StringComparison.OrdinalIgnoreCase)))
+            {
+                process.Dispose();
+                return null;
+            }
+            return process;
         }
-        catch (ArgumentException)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Win32Exception)
         {
             return null; // already gone
         }

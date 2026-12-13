@@ -9,7 +9,7 @@ namespace OpenCfDrive.App;
 internal static class SignInStartup
 {
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    private const string ValueName = "OpenCfDrive";
+    private const string ValueName = Core.ProductIdentity.Key;
 
     private static string ExePath => Environment.ProcessPath!;
 
@@ -48,7 +48,7 @@ internal static class SignInStartup
     {
         get
         {
-            using var key = Registry.CurrentUser.OpenSubKey(@"Software\OpenCfDrive");
+            using var key = Registry.CurrentUser.OpenSubKey(Core.ProductIdentity.InstallKey);
             return key?.GetValue("InstallFolder") is string folder &&
                    string.Equals(
                        Path.TrimEndingDirectorySeparator(folder),

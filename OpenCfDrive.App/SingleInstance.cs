@@ -12,7 +12,7 @@ namespace OpenCfDrive.App;
 /// </summary>
 internal sealed class SingleInstance : IDisposable
 {
-    private static readonly string Name = "Local\\OpenCfDrive.App." + Hash(DriveSettingsFile.Path);
+    private static readonly string Name = "Local\\" + Core.ProductIdentity.AppId + "." + Hash(DriveSettingsFile.Path);
     private static readonly string MutexName = Name;
     private static readonly string ShowEventName = Name + ".Show";
     private static readonly string QuitEventName = Name + ".Quit";

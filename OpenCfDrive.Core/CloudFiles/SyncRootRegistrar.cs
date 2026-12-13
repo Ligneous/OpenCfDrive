@@ -16,7 +16,7 @@ namespace OpenCfDrive.Core.CloudFiles;
 /// </summary>
 public sealed class SyncRootRegistrar
 {
-    public const string ProviderName = "OpenCfDrive";
+    public const string ProviderName = ProductIdentity.Key;
     public const string ProviderVersion = "0.1.0";
 
     /// <summary>
@@ -27,7 +27,7 @@ public sealed class SyncRootRegistrar
     public const int StatePropertyId = 1;
 
     /// <summary>The name Explorer gives the state column.</summary>
-    public const string StatePropertyDisplayName = "OpenCfDrive state";
+    public const string StatePropertyDisplayName = ProductIdentity.Name + " state";
 
     private const int HRESULT_ALREADY_EXISTS = unchecked((int)0x800700B7);
 
@@ -53,6 +53,11 @@ public sealed class SyncRootRegistrar
         Guid syncRootId,
         Guid providerId)
     {
+        if (ProductIdentity.IsCustom && (syncRootPath != Configuration.CustomLab.Drive ||
+            syncRootId != ProductIdentity.RootId || providerId != ProductIdentity.ProviderId))
+        {
+            return new RegistrationResult(false, -1, "Not the Custom drive.");
+        }
         Directory.CreateDirectory(syncRootPath);
 
         var support = CloudFilesCapability.Current;
@@ -91,6 +96,12 @@ public sealed class SyncRootRegistrar
             }
         }
 
+        if (ProductIdentity.IsCustom)
+        {
+            // A driver-only root cannot be attributed to this product on restart.
+            return new RegistrationResult(false, -1, string.Join("; ", failures.Distinct()));
+        }
+
         var fallback = RegisterWithDriverOnly(syncRootPath, syncRootId, providerId);
         return fallback with
         {
@@ -124,7 +135,7 @@ public sealed class SyncRootRegistrar
         {
             Id = shellId,
             Path = folder,
-            DisplayNameResource = DisplayNameFor(syncRootPath),
+            DisplayNameResource = ProductIdentity.IsCustom ? ProductIdentity.Name : DisplayNameFor(syncRootPath),
             // The provider's own executable icon; set ApplicationIcon in the
             // service project to brand it.
             IconResource = $"{Environment.ProcessPath ?? "%SystemRoot%\\system32\\imageres.dll"},0",
@@ -142,6 +153,11 @@ public sealed class SyncRootRegistrar
             AllowPinning = true,
             Context = CryptographicBuffer.CreateFromByteArray(context),
         };
+
+        if (ProductIdentity.IsCustom)
+        {
+            info.ProviderId = ProductIdentity.ProviderId;
+        }
 
         // A custom item property turns a per-file state into an icon in
         // Explorer's Status column (and a value in its own column). The
@@ -179,9 +195,11 @@ public sealed class SyncRootRegistrar
             return false;
         }
 
-        return CfApi.Succeeded(CfApi.CfGetSyncRootInfoByPath(folder, 0, out _, sizeof(long), out _)) ||
-               IsShellRegistered(ShellSyncRootId(folder));
+        return HasDriverRegistration(folder) || IsShellRegistered(ShellSyncRootId(folder));
     }
+
+    internal static bool HasDriverRegistration(string folder) =>
+        CfApi.Succeeded(CfApi.CfGetSyncRootInfoByPath(folder, 0, out _, sizeof(long), out _));
 
     private static string DisplayNameFor(string syncRootPath)
     {
@@ -278,7 +296,7 @@ public sealed class SyncRootRegistrar
             // CfUnregisterSyncRoot permanently deletes every dehydrated
             // placeholder in the tree.)
             var updated = false;
-            if (hr == HRESULT_ALREADY_EXISTS || hr == HRESULT_INVALID_ARG)
+            if (!ProductIdentity.IsCustom && (hr == HRESULT_ALREADY_EXISTS || hr == HRESULT_INVALID_ARG))
             {
                 hr = CfApi.CfRegisterSyncRoot(
                     syncRootPath,
@@ -306,6 +324,14 @@ public sealed class SyncRootRegistrar
 
     public RegistrationResult Unregister(string syncRootPath)
     {
+        if (ProductIdentity.IsCustom)
+        {
+            if (syncRootPath != Configuration.CustomLab.Drive)
+            {
+                return new RegistrationResult(false, -1, "Not the Custom drive.");
+            }
+            Configuration.CustomLab.ValidateWorkspace(unregister: true);
+        }
         if (!CloudFilesCapability.Current.IsSupported)
         {
             return new RegistrationResult(false, -1, CloudFilesCapability.Current.Reason);

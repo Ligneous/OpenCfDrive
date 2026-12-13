@@ -19,6 +19,19 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if (Core.ProductIdentity.IsCustom && !Has(args, "--quit") && !Has(args, "--uninstall"))
+        {
+            try
+            {
+                CustomLab.ValidateWorkspace();
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException)
+            {
+                MessageBox.Show(ex.Message, Core.ProductIdentity.Name, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return 1;
+            }
+        }
+
         if (Has(args, "--quit") || Has(args, "--uninstall"))
         {
             SingleInstance.CloseRunningCopy(TimeSpan.FromSeconds(10));
@@ -26,7 +39,10 @@ internal static class Program
             {
                 SignInStartup.Disable();
                 WindowsNotifications.Unregister();
-                RemoveDownloadedRclone();
+                if (!Core.ProductIdentity.IsCustom)
+                {
+                    RemoveDownloadedRclone();
+                }
             }
 
             return 0;

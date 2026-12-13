@@ -43,6 +43,16 @@ public sealed class SyncWorker(
 
         // Explicit environment values win, which keeps scripted runs deterministic.
         var settings = DriveSettingsFile.Resolve(saved);
+        if (OpenCfDrive.Core.ProductIdentity.IsCustom)
+        {
+            if (!settings.HasRemote)
+            {
+                lifetime.StopApplication();
+                return;
+            }
+            CustomLab.ValidateWorkspace();
+            Directory.CreateDirectory(CustomLab.Server);
+        }
         _settings = settings;
         var syncRoot = settings.SyncRoot.Value;
         var remote = settings.Remote.Value;

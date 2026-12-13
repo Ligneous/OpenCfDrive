@@ -84,7 +84,11 @@ public sealed class RcloneCli(string program, string? configPath)
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
-        if (configPath is not null)
+        if (ProductIdentity.IsCustom)
+        {
+            Configuration.CustomLab.ConfigureRclone(info);
+        }
+        else if (configPath is not null)
         {
             info.ArgumentList.Add("--config");
             info.ArgumentList.Add(configPath);

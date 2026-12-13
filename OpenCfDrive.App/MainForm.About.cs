@@ -36,8 +36,8 @@ internal sealed partial class MainForm
 
         // What the app is, and where it lives.
         _version.Font = _titleFont;
-        _version.Text = $"OpenCfDrive {GitHubReleases.Format(_app.CurrentVersion)}";
-        var tagline = Theme.Text("Any rclone remote, as a cloud drive in Windows Explorer.", Theme.Subtle);
+        _version.Text = $"{Core.ProductIdentity.Name} {GitHubReleases.Format(_app.CurrentVersion)}";
+        var tagline = Theme.Text(Core.ProductIdentity.IsCustom ? "Local test drive only." : "Any rclone remote, as a cloud drive in Windows Explorer.", Theme.Subtle);
         tagline.Margin = new Padding(0, 0, 0, 4);
         var app = new Card(2) { Padding = new Padding(20, 16, 20, 14) };
         app.AddRow(_aboutIcon, _version);

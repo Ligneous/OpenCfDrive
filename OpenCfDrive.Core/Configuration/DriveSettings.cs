@@ -101,13 +101,13 @@ public static class DriveSettingsFile
 {
     // None of these is RCLONE_...: rclone itself reads every RCLONE_<NAME>
     // variable as its --<name> flag, and the rclone the service runs inherits them.
-    public const string SyncRootVariable = "OPENCFDRIVE_ROOT";
-    public const string RemoteVariable = "OPENCFDRIVE_REMOTE";
-    public const string RcUrlVariable = "OPENCFDRIVE_RC_URL";
+    public const string SyncRootVariable = ProductIdentity.VariablePrefix + "ROOT";
+    public const string RemoteVariable = ProductIdentity.VariablePrefix + "REMOTE";
+    public const string RcUrlVariable = ProductIdentity.VariablePrefix + "RC_URL";
 
     /// <summary>The login for the remote control at <see cref="RcUrlVariable"/> (scripts, tests).</summary>
-    public const string RcUserVariable = "OPENCFDRIVE_RC_USER";
-    public const string RcPasswordVariable = "OPENCFDRIVE_RC_PASS";
+    public const string RcUserVariable = ProductIdentity.VariablePrefix + "RC_USER";
+    public const string RcPasswordVariable = ProductIdentity.VariablePrefix + "RC_PASS";
 
     /// <summary>The names these had before, no longer read, and what replaced them.</summary>
     public static readonly IReadOnlyDictionary<string, string> RetiredVariables = new Dictionary<string, string>
@@ -117,10 +117,10 @@ public static class DriveSettingsFile
     };
 
     /// <summary>Points the service and the app at another settings file (tests, side-by-side runs).</summary>
-    public const string PathVariable = "OPENCFDRIVE_SETTINGS";
+    public const string PathVariable = ProductIdentity.VariablePrefix + "SETTINGS";
 
     /// <summary>The rclone program to run, ahead of the settings file.</summary>
-    public const string RclonePathVariable = "OPENCFDRIVE_RCLONE";
+    public const string RclonePathVariable = ProductIdentity.VariablePrefix + "RCLONE";
 
     /// <summary>Used when no remote is configured (the name the tests give their remote).</summary>
     public const string DefaultRemote = "e2e:";
@@ -134,7 +134,7 @@ public static class DriveSettingsFile
     {
         get
         {
-            var overridden = Environment.GetEnvironmentVariable(PathVariable);
+            var overridden = ProductIdentity.IsCustom ? null : Environment.GetEnvironmentVariable(PathVariable);
             return string.IsNullOrWhiteSpace(overridden)
                 ? System.IO.Path.Combine(System.IO.Path.GetDirectoryName(SyncStatePaths.StateRoot)!, "settings.json")
                 : overridden;
@@ -153,7 +153,8 @@ public static class DriveSettingsFile
 
         try
         {
-            return JsonSerializer.Deserialize<DriveSettings>(File.ReadAllText(path), Json) ?? new DriveSettings();
+            var saved = JsonSerializer.Deserialize<DriveSettings>(File.ReadAllText(path), Json) ?? new DriveSettings();
+            return ProductIdentity.IsCustom ? CustomLab.Restrict(saved) : saved;
         }
         catch (JsonException ex)
         {
@@ -174,6 +175,11 @@ public static class DriveSettingsFile
     /// <summary>Each setting from the environment, else the settings file, else its default.</summary>
     public static EffectiveSettings Resolve(DriveSettings saved, Func<string, string?>? environment = null)
     {
+        if (ProductIdentity.IsCustom)
+        {
+            saved = CustomLab.Restrict(saved);
+            environment = _ => null;
+        }
         environment ??= Environment.GetEnvironmentVariable;
 
         EffectiveSetting Pick(string variable, string? fromFile, string fallback)
@@ -189,7 +195,7 @@ public static class DriveSettingsFile
                 : new EffectiveSetting(fromFile.Trim(), SettingSource.SettingsFile, variable);
         }
 
-        var remote = Pick(RemoteVariable, saved.Remote, DefaultRemote);
+        var remote = Pick(RemoteVariable, saved.Remote, ProductIdentity.IsCustom ? CustomLab.Remote : DefaultRemote);
         var rcUrl = Pick(RcUrlVariable, saved.RcUrl, DefaultRcUrl);
         var rclonePath = environment(RclonePathVariable);
 

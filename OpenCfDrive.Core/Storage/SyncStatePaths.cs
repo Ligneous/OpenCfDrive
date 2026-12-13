@@ -12,7 +12,7 @@ namespace OpenCfDrive.Core.Storage;
 public static class SyncStatePaths
 {
     /// <summary>The sync root when none is configured: %USERPROFILE%\OpenCfDrive.</summary>
-    public static string DefaultSyncRoot =>
+    public static string DefaultSyncRoot => ProductIdentity.IsCustom ? Configuration.CustomLab.Drive :
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "OpenCfDrive");
 
     /// <summary>Per-user state directory, e.g. %LOCALAPPDATA%\OpenCfDrive\state.</summary>
@@ -26,12 +26,12 @@ public static class SyncStatePaths
                 return FallbackRoot;
             }
 
-            return Path.Combine(localAppData, "OpenCfDrive", "state");
+            return Path.Combine(localAppData, ProductIdentity.Key, "state");
         }
     }
 
     /// <summary>Used only when the per-user state directory cannot be written.</summary>
-    public static string FallbackRoot => Path.Combine(Path.GetTempPath(), "OpenCfDrive", "state");
+    public static string FallbackRoot => Path.Combine(Path.GetTempPath(), ProductIdentity.Key, "state");
 
     public static string DatabasePath(string syncRoot) =>
         Path.Combine(StateRoot, FileNameFor(syncRoot));
@@ -62,6 +62,6 @@ public static class SyncStatePaths
         // so "C:\Foo" and "c:\foo" map to the same state database.
         var bytes = Encoding.UTF8.GetBytes(full.ToLowerInvariant());
         var hash = Convert.ToHexString(SHA256.HashData(bytes))[..16].ToLowerInvariant();
-        return $"opencfdrive-{hash}.db";
+        return $"{ProductIdentity.Key.ToLowerInvariant()}-{hash}.db";
     }
 }

@@ -25,6 +25,12 @@ internal static class Program
 
     public static async Task<int> Main(string[] args)
     {
+        if (Core.ProductIdentity.IsCustom)
+        {
+            Console.Error.WriteLine("Use the default build and the guarded test harness for mock E2E.");
+            return 2;
+        }
+
         var resetState = args.Contains("--reset-state", StringComparer.OrdinalIgnoreCase);
 
         var envRoot = Environment.GetEnvironmentVariable("OPENCFDRIVE_ROOT");

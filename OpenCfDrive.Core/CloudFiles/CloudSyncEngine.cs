@@ -41,8 +41,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private SyncRootConnection? _connection;
     private FileSystemWatcher? _watcher;
 
-    private readonly Guid _syncRootId = new("6f2a1f1e-6a4b-4f5b-9c2a-0d5d5c1b9e10");
-    private static readonly Guid ProviderId = new("d022a580-8ff9-4d6f-9d87-2c0951d08246");
+    private readonly Guid _syncRootId = ProductIdentity.RootId;
+    private static readonly Guid ProviderId = ProductIdentity.ProviderId;
 
     private readonly bool _forceSimulation;
     private readonly HashSet<string> _stateFiles = new(StringComparer.OrdinalIgnoreCase);
@@ -537,6 +537,15 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     public async Task<SyncRootStatus> InitializeAsync(CancellationToken cancellationToken = default)
     {
+        if (ProductIdentity.IsCustom)
+        {
+            if (_syncRootPath != Configuration.CustomLab.Drive || _remote != Configuration.CustomLab.Remote || _forceSimulation)
+            {
+                throw new InvalidOperationException("Custom requires the private lab drive.");
+            }
+            Configuration.CustomLab.ValidateWorkspace();
+        }
+
         Directory.CreateDirectory(_syncRootPath);
         _store.Initialize();
         _transfers = new TransferLog(_store.GetTransfers(), KeepTransfer, removed: RemoveTransfer);

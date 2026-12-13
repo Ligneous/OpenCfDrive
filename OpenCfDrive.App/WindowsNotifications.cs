@@ -16,7 +16,7 @@ namespace OpenCfDrive.App;
 /// </summary>
 internal sealed class WindowsNotifications
 {
-    public const string AppId = "OpenCfDrive.App";
+    public const string AppId = Core.ProductIdentity.AppId;
     private const string RegistryKey = @"Software\Classes\AppUserModelId\" + AppId;
 
     private readonly ToastNotifier? _notifier;
@@ -34,7 +34,7 @@ internal sealed class WindowsNotifications
             var icon = WriteIcon();
             using (var key = Registry.CurrentUser.CreateSubKey(RegistryKey))
             {
-                key.SetValue("DisplayName", "OpenCfDrive");
+                key.SetValue("DisplayName", Core.ProductIdentity.Name);
                 key.SetValue("IconUri", icon);
             }
 
@@ -101,7 +101,7 @@ internal sealed class WindowsNotifications
     /// <summary>The app's icon as a picture file the notification can show.</summary>
     private static string WriteIcon()
     {
-        var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OpenCfDrive");
+        var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), Core.ProductIdentity.Key);
         Directory.CreateDirectory(folder);
         var path = Path.Combine(folder, "notification-icon.png");
         try

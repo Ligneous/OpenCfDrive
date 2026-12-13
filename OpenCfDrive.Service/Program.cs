@@ -5,13 +5,35 @@ using OpenCfDrive.Core.Configuration;
 using OpenCfDrive.Core.Control;
 using OpenCfDrive.Service;
 
+if (OpenCfDrive.Core.ProductIdentity.IsCustom)
+{
+    if (args.Contains("--stop", StringComparer.OrdinalIgnoreCase))
+    {
+        StopOtherInstances();
+        if (!args.Contains("--unregister", StringComparer.OrdinalIgnoreCase))
+        {
+            return 0;
+        }
+    }
+
+    try
+    {
+        CustomLab.ValidateWorkspace(args.Contains("--unregister", StringComparer.OrdinalIgnoreCase));
+    }
+    catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException)
+    {
+        Console.Error.WriteLine(ex.Message);
+        return 1;
+    }
+}
+
 ConsoleOutput.Connect();
 
 var syncRoot = DriveSettingsFile.Current().SyncRoot.Value;
 
 // --stop: ends the other running copies of this same exe (the installer runs
 // it before replacing or removing the files). Copies elsewhere are left alone.
-if (args.Contains("--stop", StringComparer.OrdinalIgnoreCase))
+if (!OpenCfDrive.Core.ProductIdentity.IsCustom && args.Contains("--stop", StringComparer.OrdinalIgnoreCase))
 {
     var stopped = StopOtherInstances();
     Console.WriteLine($"Stopped {stopped} running instance(s).");

@@ -39,7 +39,7 @@ internal sealed class TrayFlyout : Form
     public TrayFlyout(IDriveApp app)
     {
         _app = app;
-        Text = "OpenCfDrive";
+        Text = Core.ProductIdentity.Name;
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         TopMost = true;
@@ -98,7 +98,7 @@ internal sealed class TrayFlyout : Form
 
         _folder.Enabled = Directory.Exists(snapshot.Settings.SyncRoot.Value);
         _sync.Enabled = !_app.Busy && !_app.Checking && snapshot.CanSyncNow;
-        AccessibleName = $"OpenCfDrive: {_headline}. {_detail}";
+        AccessibleName = $"{Core.ProductIdentity.Name}: {_headline}. {_detail}";
         Invalidate();
     }
 

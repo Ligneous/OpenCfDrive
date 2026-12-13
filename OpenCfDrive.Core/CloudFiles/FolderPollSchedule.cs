@@ -44,7 +44,7 @@ public sealed class FolderPollSchedule
     public static readonly TimeSpan DefaultMaxInterval = TimeSpan.FromMinutes(30);
 
     /// <summary>Overrides <see cref="DefaultMaxInterval"/> in seconds (tests and scripts).</summary>
-    public const string MaxIntervalVariable = "OPENCFDRIVE_REMOTE_POLL_MAX_SECONDS";
+    public const string MaxIntervalVariable = ProductIdentity.VariablePrefix + "REMOTE_POLL_MAX_SECONDS";
 
     /// <summary>How far a wait is spread either way, as a part of it.</summary>
     internal const double Jitter = 0.1;

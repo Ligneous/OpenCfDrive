@@ -5,6 +5,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <!-- No console window: the installed copy runs in the background (see ConsoleOutput). -->
     <OutputType>WinExe</OutputType>
+    <AssemblyName Condition="'$(OpenCfDriveCustom)' == 'true'">OpenCfDriveCustom.Service</AssemblyName>
+    <RootNamespace>OpenCfDrive.Service</RootNamespace>
     <!-- Also the drive's icon in Explorer: the sync root registers this exe's icon. -->
     <ApplicationIcon>..\assets\opencfdrive.ico</ApplicationIcon>
   </PropertyGroup>

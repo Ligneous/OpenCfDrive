@@ -1,0 +1,10 @@
+<Project>
+  <!-- Opt-in only. Never reuse generated code or binaries from the other identity. -->
+  <PropertyGroup Condition="'$(OpenCfDriveCustom)' == 'true'">
+    <BaseIntermediateOutputPath>obj\Custom\</BaseIntermediateOutputPath>
+    <BaseOutputPath>bin\Custom\</BaseOutputPath>
+    <DefaultItemExcludes>$(DefaultItemExcludes);obj\**;bin\**</DefaultItemExcludes>
+    <Product>OpenCfDrive Custom</Product>
+    <DefineConstants Condition="'$(MSBuildProjectExtension)' == '.csproj'">$(DefineConstants);OPENCFDRIVE_CUSTOM</DefineConstants>
+  </PropertyGroup>
+</Project>

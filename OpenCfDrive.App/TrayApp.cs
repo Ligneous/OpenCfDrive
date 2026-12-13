@@ -77,7 +77,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         _tray = new NotifyIcon
         {
             Icon = AppIcon.Small,
-            Text = "OpenCfDrive",
+            Text = Core.ProductIdentity.Name,
             ContextMenuStrip = _menu,
             Visible = true,
         };
@@ -196,7 +196,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         }
         else if (!latest.Settings.HasRemote)
         {
-            ShowBalloon("OpenCfDrive is not set up", "Click here to choose your rclone remote.", ToolTipIcon.Info);
+            ShowBalloon(Core.ProductIdentity.Name + " is not set up", "Click here to choose your rclone remote.", ToolTipIcon.Info);
         }
 
         // After the drive: what an earlier update left, then the checks.
@@ -213,7 +213,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         try
         {
             var saved = DriveSettingsFile.Load();
-            if (saved.StartAtSignIn is null && SignInStartup.IsInstalledCopy)
+            if (!Core.ProductIdentity.IsCustom && saved.StartAtSignIn is null && SignInStartup.IsInstalledCopy)
             {
                 SignInStartup.Enable();
                 DriveSettingsFile.Save(saved with { StartAtSignIn = true });
@@ -328,7 +328,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         }
 
         var (_, headline, _) = snapshot.Summary;
-        var text = $"OpenCfDrive: {headline}";
+        var text = $"{Core.ProductIdentity.Name}: {headline}";
         if (_checking)
         {
             text += "\n" + CheckingText;
@@ -434,7 +434,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         else if (headline != _stateTold)
         {
             _stateTold = headline;
-            ShowBalloon($"OpenCfDrive: {headline}", detail, ToolTipIcon.Warning, ShowStatus);
+            ShowBalloon($"{Core.ProductIdentity.Name}: {headline}", detail, ToolTipIcon.Warning, ShowStatus);
             return;
         }
 
@@ -857,7 +857,7 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
                 SignInStartup.Disable();
             }
 
-            return syncChanged && after.HasRemote
+            return (syncChanged || (Core.ProductIdentity.IsCustom && !before.HasRemote)) && after.HasRemote
                 ? await StartServiceAsync(after.SyncRoot.Value)
                 : null;
         }, report: false);
@@ -953,11 +953,11 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
     {
         if (_window is { Visible: true })
         {
-            MessageBox.Show(_window, problem, "OpenCfDrive", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(_window, problem, Core.ProductIdentity.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         else
         {
-            ShowBalloon("OpenCfDrive", problem, ToolTipIcon.Warning);
+            ShowBalloon(Core.ProductIdentity.Name, problem, ToolTipIcon.Warning);
         }
     }
 

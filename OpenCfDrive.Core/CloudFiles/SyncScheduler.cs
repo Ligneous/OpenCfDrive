@@ -24,14 +24,14 @@ public sealed class SyncScheduler : IDisposable
     public static readonly TimeSpan LocalChangeDelay = TimeSpan.FromSeconds(1);
 
     /// <summary>Overrides the interval in seconds (tests and scripts).</summary>
-    public const string IntervalVariable = "OPENCFDRIVE_REMOTE_POLL_SECONDS";
+    public const string IntervalVariable = ProductIdentity.VariablePrefix + "REMOTE_POLL_SECONDS";
 
     /// <summary>
     /// Overrides, in seconds, how long after its last listing a folder holding
     /// nothing local is marked to be listed on its next opening (tests). 0
     /// marks it at every full run.
     /// </summary>
-    public const string RelistVariable = "OPENCFDRIVE_RELIST_SECONDS";
+    public const string RelistVariable = ProductIdentity.VariablePrefix + "RELIST_SECONDS";
 
     /// <summary>
     /// The longest time a setting in seconds gives; a larger number comes out

@@ -35,7 +35,7 @@ public static partial class GitHubReleases
 
     /// <summary>The setup .exe for <paramref name="architecture"/>: arm64, or x64 for anything else.</summary>
     public static string InstallerName(Version version, Architecture architecture) =>
-        $"OpenCfDrive-{Format(version)}-{(architecture == Architecture.Arm64 ? "arm64" : "x64")}-setup.exe";
+        $"{ProductIdentity.Key}-{Format(version)}-{(architecture == Architecture.Arm64 ? "arm64" : "x64")}-setup.exe";
 
     /// <summary>A version as releases name it: three numbers.</summary>
     public static string Format(Version version) => $"{version.Major}.{version.Minor}.{Math.Max(0, version.Build)}";

@@ -20,5 +20,5 @@ internal static class AppVersion
         App.GetCustomAttributes<AssemblyMetadataAttribute>().FirstOrDefault(a => a.Key == "UpdateRepository")?.Value;
 
     /// <summary>The project's page on GitHub: the repository the build updates from, else the project's own.</summary>
-    public static string ProjectPage => $"https://github.com/{(string.IsNullOrWhiteSpace(UpdateRepository) ? "dkgs2000/OpenCfDrive" : UpdateRepository)}";
+    public static string ProjectPage => Core.ProductIdentity.IsCustom ? "https://github.com/Ligneous/OpenCfDrive" : $"https://github.com/{(string.IsNullOrWhiteSpace(UpdateRepository) ? "dkgs2000/OpenCfDrive" : UpdateRepository)}";
 }
