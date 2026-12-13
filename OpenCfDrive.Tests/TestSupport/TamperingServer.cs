@@ -24,6 +24,7 @@ internal sealed class TamperingServer : IDisposable
     private int _refuse;
     private readonly ConcurrentDictionary<string, byte> _refused = new(StringComparer.Ordinal);
     private volatile TaskCompletionSource? _hold;
+    private readonly ConcurrentDictionary<string, UploadHold> _holdsByPath = new(StringComparer.Ordinal);
 
     public TamperingServer(string target)
     {
@@ -106,6 +107,33 @@ internal sealed class TamperingServer : IDisposable
 
     public void Release() => Interlocked.Exchange(ref _hold, null)?.TrySetResult();
 
+    /// <summary>
+    /// Uploads to this path stop half way until the returned hold is
+    /// released; uploads of other files go on.
+    /// </summary>
+    public UploadHold HoldUploadsOf(string path) => _holdsByPath[path] = new UploadHold();
+
+    /// <summary>Uploads of one path held half way (<see cref="HoldUploadsOf"/>).</summary>
+    public sealed class UploadHold
+    {
+        private readonly TaskCompletionSource _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _reached = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Completes when an upload is held half way.</summary>
+        public Task Reached => _reached.Task;
+
+        /// <summary>Whether held uploads went on.</summary>
+        public bool IsReleased => _released.Task.IsCompleted;
+
+        public void Release() => _released.TrySetResult();
+
+        internal Task HoldAsync()
+        {
+            _reached.TrySetResult();
+            return _released.Task;
+        }
+    }
+
     private async Task AcceptAsync()
     {
         while (true)
@@ -146,6 +174,7 @@ internal sealed class TamperingServer : IDisposable
             var half = Math.Max(1, request.ContentLength64 / 2);
             var lose = Interlocked.Decrement(ref _loseConnections) >= 0;
             var hold = _hold;
+            _holdsByPath.TryGetValue(path, out var pathHold);
             int read;
             while ((read = await request.InputStream.ReadAsync(buffer).ConfigureAwait(false)) > 0)
             {
@@ -168,6 +197,12 @@ internal sealed class TamperingServer : IDisposable
                     Held.TrySetResult();
                     await hold.Task.ConfigureAwait(false);
                     hold = null;
+                }
+
+                if (pathHold is not null)
+                {
+                    await pathHold.HoldAsync().ConfigureAwait(false);
+                    pathHold = null;
                 }
             }
 
@@ -322,6 +357,11 @@ internal sealed class TamperingServer : IDisposable
     public void Dispose()
     {
         Release();
+        foreach (var hold in _holdsByPath.Values)
+        {
+            hold.Release();
+        }
+
         _listener.Close();
         _http.Dispose();
     }

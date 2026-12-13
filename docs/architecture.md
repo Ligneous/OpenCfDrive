@@ -135,6 +135,16 @@ The invariants below spell out how.
   given on-demand population again, and Windows lists it from the server when
   it is next opened. Folders never opened are not listed until they are. The
   client never relies on server notifications.
+- **A folder is listed again when an upload into it ends** (`FolderRelister`),
+  not only once all the run's uploads have ended and the run lists its due
+  folders: what the upload changed there shows at once. One such change is
+  rclone's temporary file of an upload (`name.xxxxxxxx.partial`: on SFTP,
+  FTP, SMB and other remotes where rclone uploads under another name and
+  renames at the end), shown here if the folder was opened while the file
+  was on its way, and gone from the server when the upload ends. A
+  listing is cheap, but a folder is listed this way at most once a second:
+  uploads that end close together share one listing, which starts after the
+  last of them ended.
 - **Fetch from the remote, fall back to the cache.** A listing that fails is
   answered with nothing new and no server comparison. The folder then shows
   what is already local, so nothing local is deleted; a folder never opened

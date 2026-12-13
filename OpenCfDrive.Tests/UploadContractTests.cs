@@ -970,6 +970,55 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         Directory.Delete(folder, recursive: true);
     }
 
+    /// <summary>
+    /// A file the server had when its folder was listed, and that is gone when
+    /// an upload into that folder ends, goes here then too: not only once the
+    /// run's other uploads have ended. rclone's temporary file of a big upload
+    /// (moved onto the file at its end) is such a file; another upload of the
+    /// run still on its way here.
+    /// </summary>
+    [SkippableFact]
+    public async Task AFileGoneWhenAnUploadIntoItsFolderEnds_GoesHere_WhileOtherUploadsAreOnTheirWay()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var env = RcloneTestEnvironment.Start();
+        using var server = new TamperingServer(env.WebDavUrl);
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        const string partial = "big.bin.abcd1234.partial";
+        RcloneTestEnvironment.PutFile(env.WebDavUrl, partial, "part of big.bin"u8.ToArray());
+        await using var drive = new Drive(output, new RcloneEndpoint(env.RcUrl), "probe:");
+        await drive.StartAsync();
+        Assert.True(File.Exists(drive.PathOf(partial)), "the drive did not show the server's file");
+
+        // Made while the drive is stopped: both are sent by the same run.
+        await drive.StopAsync();
+        MakeFile(drive.Root, "big.bin", 300_000);
+        MakeFile(drive.Root, "small.txt", 100);
+        var big = server.HoldUploadsOf("/big.bin");
+        var small = server.HoldUploadsOf("/small.txt");
+        var gone = drive.Next($"Server deleted '{partial}'");
+        var starting = drive.StartAsync();
+        await Task.WhenAll(big.Reached, small.Reached).WaitAsync(Timeout);
+
+        RcloneTestEnvironment.DeleteFile(env.WebDavUrl, partial);
+        small.Release();
+        await gone.WaitAsync(Timeout);
+        Assert.False(File.Exists(drive.PathOf(partial)));
+        var lines = drive.Lines.ToList();
+        Assert.True(
+            lines.FindIndex(l => l.Contains("Uploaded 'small.txt'", StringComparison.Ordinal)) <
+            lines.FindIndex(l => l.Contains($"Server deleted '{partial}'", StringComparison.Ordinal)),
+            "the file went before the upload into its folder ended");
+        Assert.False(lines.Any(l => l.Contains("Uploaded 'big.bin'", StringComparison.Ordinal)), "the other upload had ended");
+
+        big.Release();
+        await starting.WaitAsync(Timeout);
+        Assert.Equal(300_000, RcloneTestEnvironment.GetFile(env.WebDavUrl, "big.bin").Length);
+        Assert.Equal(100, RcloneTestEnvironment.GetFile(env.WebDavUrl, "small.txt").Length);
+        Assert.Empty(drive.Problems);
+    }
+
     /// <summary>Through another process: what a program does to a file of the drive.</summary>
     private static void Edit(string path, string content) => Run($"/c echo {content}> \"{path}\"");
 
@@ -1021,6 +1070,9 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         /// <summary>The folders Explorer was told changed.</summary>
         public ConcurrentQueue<string> Told { get; } = new();
 
+        /// <summary>The engine's messages, in order.</summary>
+        public ConcurrentQueue<string> Lines { get; } = new();
+
         public string PathOf(string name) => Path.Combine(Root, name);
 
         public async Task StartAsync()
@@ -1055,6 +1107,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
 
         private void Log(string message)
         {
+            Lines.Enqueue(message);
             foreach (var (source, text) in _awaited)
             {
                 if (message.Contains(text, StringComparison.Ordinal) && _awaited.TryRemove(source, out _))

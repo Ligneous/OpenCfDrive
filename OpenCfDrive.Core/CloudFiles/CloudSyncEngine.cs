@@ -65,6 +65,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private readonly FolderPollSchedule _pollSchedule =
         new(SyncScheduler.ConfiguredInterval(), FolderPollSchedule.ConfiguredMaxInterval());
 
+    /// <summary>
+    /// Lists a folder again as soon as an upload into it ends (at most once a
+    /// second): what the upload changed on the server, such as rclone's
+    /// temporary file of it gone, shows here without waiting for the run's
+    /// other uploads (see <see cref="FolderRelister"/>).
+    /// </summary>
+    private readonly FolderRelister _relister;
+
     /// <summary>The folders the last full run kept current, for <see cref="FoldersKeptCurrent"/>.</summary>
     private volatile IReadOnlyList<string> _keptCurrent = [];
 
@@ -247,6 +255,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _forceSimulation = forceSimulation;
         _changes = new LocalChanges(_store);
         _changes.Recorded += () => _scheduler?.RequestLocalRun();
+        _relister = new FolderRelister(ListAfterUploadAsync);
         // Plain files in mock mode are outside a sync root, where the shell
         // has no state column to fill.
         _itemStates = new ItemStates(log, enabled: !forceSimulation);
@@ -1871,32 +1880,62 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         _notFound.Remove(directory);
-
-        if (entries.Count > 0)
-        {
-            var items = entries
-                .Select(entry => new RcloneItemMetadata(
-                    entry.FileIdentity,
-                    directory.Length == 0 ? entry.RelativeName : $"{directory}/{entry.RelativeName}",
-                    entry.Size,
-                    entry.ModifiedUtc,
-                    entry.IsDirectory))
-                .ToList();
-            var result = _placeholders.CreatePlaceholders(_syncRootPath, items);
-            _log?.Invoke(
-                $"Server added in '{directory}': {string.Join(", ", entries.Select(e => e.RelativeName))}" +
-                (result.Failed > 0 ? $" ({result.Failed} could not be shown: {string.Join("; ", result.Errors)})." : "."));
-
-            // A window open on the folder would not show them: Explorer is
-            // not told of placeholders made this way.
-            if (result.Created > 0)
-            {
-                _folderChanged(LocalPathOf(directory));
-            }
-        }
-
+        ShowNewEntries(directory, entries);
         await ApplyServerChangesAsync(directory).ConfigureAwait(false);
         return FolderCheck.Listed;
+    }
+
+    /// <summary>
+    /// The listing after an upload into the folder (see <see cref="FolderRelister"/>):
+    /// as the background sync's, for a folder listed here. One that fails is
+    /// only logged; the background sync lists the folder anyway.
+    /// </summary>
+    private async Task ListAfterUploadAsync(string directory, CancellationToken cancellationToken)
+    {
+        if (_server is { IsOnline: false } || !IsListed(LocalPathOf(directory)))
+        {
+            return;
+        }
+
+        try
+        {
+            var entries = await ListWithoutServerCheckAsync(directory, cancellationToken).ConfigureAwait(false);
+            ShowNewEntries(directory, entries);
+            await ApplyServerChangesAsync(directory).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            _log?.Invoke($"Listing '{directory}' after an upload failed ({ex.Message}); the background sync lists it later.");
+        }
+    }
+
+    /// <summary>Puts placeholders for what a background listing found new in the folder.</summary>
+    private void ShowNewEntries(string directory, IReadOnlyList<PlaceholderEntry> entries)
+    {
+        if (entries.Count == 0)
+        {
+            return;
+        }
+
+        var items = entries
+            .Select(entry => new RcloneItemMetadata(
+                entry.FileIdentity,
+                directory.Length == 0 ? entry.RelativeName : $"{directory}/{entry.RelativeName}",
+                entry.Size,
+                entry.ModifiedUtc,
+                entry.IsDirectory))
+            .ToList();
+        var result = _placeholders.CreatePlaceholders(_syncRootPath, items);
+        _log?.Invoke(
+            $"Server added in '{directory}': {string.Join(", ", entries.Select(e => e.RelativeName))}" +
+            (result.Failed > 0 ? $" ({result.Failed} could not be shown: {string.Join("; ", result.Errors)})." : "."));
+
+        // A window open on the folder would not show them: Explorer is
+        // not told of placeholders made this way.
+        if (result.Created > 0)
+        {
+            _folderChanged(LocalPathOf(directory));
+        }
     }
 
     /// <summary>A background listing where no server state is kept: within its limit alone.</summary>
@@ -3677,6 +3716,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
         }
 
+        // What the upload changed in its folder on the server shows here now,
+        // not once the run's other uploads have ended.
+        _relister.Request(FolderPollSchedule.ParentOf(relative));
         return true;
     }
 
@@ -3696,6 +3738,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         _scheduler?.Dispose();
         _scheduler = null;
+
+        // Before what its listings use is gone.
+        await _relister.DisposeAsync().ConfigureAwait(false);
 
         _watcher?.Dispose();
         _watcher = null;
