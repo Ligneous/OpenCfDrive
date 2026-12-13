@@ -26,6 +26,7 @@ public sealed record SyncRootStatus(
 public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 {
     private readonly string _syncRootPath;
+    private readonly string? _driveName;
     private readonly string _remote;
     private readonly RcloneEndpoint _rclone;
     private readonly SqliteMetadataStore _store;
@@ -229,6 +230,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// Tells Explorer a folder's contents changed, after placeholders are put
     /// there outside a request from Windows (default <see cref="ShellNotify.FolderChanged"/>).
     /// </param>
+    /// <param name="driveName">The drive's name in Explorer, or null for the default.</param>
     public CloudSyncEngine(
         string syncRootPath,
         string remote,
@@ -236,9 +238,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         string dbPath,
         Action<string>? log = null,
         bool forceSimulation = false,
-        Action<string>? folderChanged = null)
+        Action<string>? folderChanged = null,
+        string? driveName = null)
     {
         _folderChanged = folderChanged ?? ShellNotify.FolderChanged;
+        _driveName = driveName;
         _syncRootPath = syncRootPath;
         _remote = remote;
         _rclone = rclone;
@@ -558,7 +562,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
         else if (support.IsSupported)
         {
-            var registration = _registrar.Register(_syncRootPath, _syncRootId, ProviderId);
+            var registration = _registrar.Register(_syncRootPath, _syncRootId, ProviderId, _driveName);
             registered = registration.Success;
             _log?.Invoke(registration.Message);
 

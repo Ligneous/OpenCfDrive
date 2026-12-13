@@ -15,6 +15,12 @@ public sealed record DriveSettings
     /// <summary>The drive folder.</summary>
     public string? SyncRoot { get; init; }
 
+    /// <summary>
+    /// The drive's name in Explorer; null is the default (see
+    /// <see cref="CloudFiles.SyncRootRegistrar.DisplayName"/>).
+    /// </summary>
+    public string? DriveName { get; init; }
+
     /// <summary>The rclone remote spec, e.g. "myremote:" or "myremote:backup".</summary>
     public string? Remote { get; init; }
 
@@ -75,6 +81,7 @@ public sealed record EffectiveSetting(string Value, SettingSource Source, string
 /// <param name="RcloneConfig">The rclone config file chosen, or null for rclone's default.</param>
 /// <param name="RcUser">The login for the remote control at <paramref name="RcUrl"/>, or null for none.</param>
 /// <param name="RcPassword">Its password, in plain text: never logged or shown.</param>
+/// <param name="DriveName">The drive's name in Explorer the user chose, or null for the default.</param>
 public sealed record EffectiveSettings(
     EffectiveSetting SyncRoot,
     EffectiveSetting Remote,
@@ -83,7 +90,8 @@ public sealed record EffectiveSettings(
     string? RclonePath = null,
     string? RcloneConfig = null,
     string? RcUser = null,
-    string? RcPassword = null)
+    string? RcPassword = null,
+    string? DriveName = null)
 {
     /// <summary>A remote was chosen; without one the service has nothing to sync.</summary>
     public bool HasRemote => Remote.Source != SettingSource.Default;
@@ -91,10 +99,13 @@ public sealed record EffectiveSettings(
     /// <summary>The remote control at <see cref="RcUrl"/>, with its login.</summary>
     public Services.RcloneEndpoint RcEndpoint => new(RcUrl.Value, RcUser, RcUser is null ? null : RcPassword ?? "");
 
+    /// <summary>The name Explorer shows for the drive: the one chosen, or the default.</summary>
+    public string DisplayName => CloudFiles.SyncRootRegistrar.DisplayName(SyncRoot.Value, DriveName);
+
     /// <summary>Never the password.</summary>
     public override string ToString() =>
-        $"{nameof(EffectiveSettings)} {{ SyncRoot = {SyncRoot}, Remote = {Remote}, RcUrl = {RcUrl}, ManageRclone = {ManageRclone}, " +
-        $"RclonePath = {RclonePath}, RcloneConfig = {RcloneConfig}, RcUser = {RcUser} }}";
+        $"{nameof(EffectiveSettings)} {{ SyncRoot = {SyncRoot}, DriveName = {DriveName}, Remote = {Remote}, RcUrl = {RcUrl}, " +
+        $"ManageRclone = {ManageRclone}, RclonePath = {RclonePath}, RcloneConfig = {RcloneConfig}, RcUser = {RcUser} }}";
 }
 
 public static class DriveSettingsFile
@@ -208,7 +219,8 @@ public static class DriveSettingsFile
             RclonePath: string.IsNullOrWhiteSpace(rclonePath) ? Blank(saved.RclonePath) : rclonePath.Trim(),
             RcloneConfig: Blank(saved.RcloneConfig),
             RcUser: rcUser,
-            RcPassword: rcUser is null ? null : rcPassword);
+            RcPassword: rcUser is null ? null : rcPassword,
+            DriveName: Blank(saved.DriveName));
     }
 
     private static string? Blank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();

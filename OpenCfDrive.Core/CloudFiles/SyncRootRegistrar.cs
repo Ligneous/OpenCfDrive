@@ -48,10 +48,12 @@ public sealed class SyncRootRegistrar
     /// sync status, and Storage Sense. If the shell registration is not
     /// available, it falls back to CfRegisterSyncRoot so syncing still works.
     /// </summary>
+    /// <param name="name">The drive's name in Explorer, or null for the default (see <see cref="DisplayName"/>).</param>
     public RegistrationResult Register(
         string syncRootPath,
         Guid syncRootId,
-        Guid providerId)
+        Guid providerId,
+        string? name = null)
     {
         Directory.CreateDirectory(syncRootPath);
 
@@ -62,19 +64,20 @@ public sealed class SyncRootRegistrar
         }
 
         var shellId = ShellSyncRootId(syncRootPath);
+        var displayName = DisplayName(syncRootPath, name);
         var failures = new List<string>();
         for (var attempt = 1; attempt <= ShellRegisterAttempts; attempt++)
         {
             try
             {
-                RegisterWithShell(syncRootPath, shellId, BuildIdentity(syncRootId, providerId));
+                RegisterWithShell(syncRootPath, shellId, displayName, BuildIdentity(syncRootId, providerId));
                 var retried = failures.Count > 0
                     ? $" Attempt {attempt}; earlier ones failed: {string.Join("; ", failures)}."
                     : "";
                 return new RegistrationResult(
                     true,
                     0,
-                    $"Registered sync root '{syncRootPath}' with Explorer as '{shellId}'.{retried}",
+                    $"Registered sync root '{syncRootPath}' with Explorer as '{shellId}', named '{displayName}'.{retried}",
                     ShellIntegrated: true);
             }
             catch (Exception ex)
@@ -116,7 +119,7 @@ public sealed class SyncRootRegistrar
         return $"{ProviderName}!{sid}!{hash}";
     }
 
-    private static void RegisterWithShell(string syncRootPath, string shellId, byte[] context)
+    private static void RegisterWithShell(string syncRootPath, string shellId, string displayName, byte[] context)
     {
         var folder = StorageFolder.GetFolderFromPathAsync(Path.GetFullPath(syncRootPath)).AsTask().GetAwaiter().GetResult();
 
@@ -124,7 +127,7 @@ public sealed class SyncRootRegistrar
         {
             Id = shellId,
             Path = folder,
-            DisplayNameResource = DisplayNameFor(syncRootPath),
+            DisplayNameResource = displayName,
             // The provider's own executable icon; set ApplicationIcon in the
             // service project to brand it.
             IconResource = $"{Environment.ProcessPath ?? "%SystemRoot%\\system32\\imageres.dll"},0",
@@ -154,7 +157,8 @@ public sealed class SyncRootRegistrar
         });
 
         // Registering an id that already exists updates it in place, which
-        // also re-applies changed policies after an upgrade.
+        // also re-applies changed policies after an upgrade, and a new name:
+        // the navigation pane entry keeps its CLSID and takes the new name.
         StorageProviderSyncRootManager.Register(info);
     }
 
@@ -183,15 +187,35 @@ public sealed class SyncRootRegistrar
                IsShellRegistered(ShellSyncRootId(folder));
     }
 
-    private static string DisplayNameFor(string syncRootPath)
+    /// <summary>
+    /// The drive's name in Explorer: <paramref name="name"/>, the one the user
+    /// chose, or the default when there is none or Windows would refuse it.
+    /// </summary>
+    public static string DisplayName(string syncRootPath, string? name) =>
+        string.IsNullOrWhiteSpace(name) || NameProblem(name) is not null
+            ? DefaultDisplayName(syncRootPath)
+            : name.Trim();
+
+    /// <summary>
+    /// The name a drive gets when the user chose none: the default folder
+    /// (%USERPROFILE%\OpenCfDrive) shows as just the provider name, any other
+    /// folder adds its own name.
+    /// </summary>
+    public static string DefaultDisplayName(string syncRootPath)
     {
-        // The default folder (%USERPROFILE%\OpenCfDrive) shows as just the
-        // provider name; any other folder adds its own name.
         var name = Path.GetFileName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(syncRootPath)));
         return string.Equals(name, ProviderName, StringComparison.OrdinalIgnoreCase)
             ? ProviderName
             : $"{ProviderName} - {name}";
     }
+
+    /// <summary>
+    /// Why Windows would refuse <paramref name="name"/> as a drive's name, or
+    /// null. It reads a name that starts with @ as a reference to a string in
+    /// a program's resources, and the registration fails (E_FAIL).
+    /// </summary>
+    public static string? NameProblem(string name) =>
+        name.TrimStart().StartsWith('@') ? "The drive's name can't start with @: Windows refuses such a name." : null;
 
     internal RegistrationResult RegisterWithDriverOnly(
         string syncRootPath,

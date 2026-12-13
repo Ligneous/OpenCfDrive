@@ -1,3 +1,4 @@
+using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Configuration;
 using OpenCfDrive.Core.Storage;
 
@@ -143,6 +144,33 @@ public sealed class DriveSettingsTests : IDisposable
         var effective = DriveSettingsFile.Resolve(new DriveSettings { Remote = " box:backup/ " }, _ => null);
 
         Assert.Equal("box:backup", effective.Remote.Value);
+    }
+
+    /// <summary>
+    /// The drive's name is optional: without one, or with one Windows refuses,
+    /// Explorer shows the default, which names a folder other than the default one.
+    /// </summary>
+    [Fact]
+    public void TheDriveName_IsTheOneChosen_OrTheDefault()
+    {
+        DriveSettingsFile.Save(new DriveSettings { DriveName = "Work" }, SettingsPath);
+        Assert.Equal("Work", DriveSettingsFile.Load(SettingsPath).DriveName);
+        File.WriteAllText(SettingsPath, """{ "Remote": "box:" }""");
+        Assert.Null(DriveSettingsFile.Load(SettingsPath).DriveName);
+
+        string DisplayName(string? root, string? name) =>
+            DriveSettingsFile.Resolve(new DriveSettings { SyncRoot = root, DriveName = name }, _ => null).DisplayName;
+
+        Assert.Equal("OpenCfDrive", DisplayName(null, null));
+        Assert.Equal("OpenCfDrive", DisplayName(@"D:\OpenCfDrive\", "  "));
+        Assert.Equal("OpenCfDrive - Photos", DisplayName(@"D:\Photos", null));
+        Assert.Equal("Work", DisplayName(@"D:\Photos", "  Work "));
+        Assert.Null(DriveSettingsFile.Resolve(new DriveSettings { DriveName = " " }, _ => null).DriveName);
+
+        Assert.NotNull(SyncRootRegistrar.NameProblem("@work"));
+        Assert.NotNull(SyncRootRegistrar.NameProblem(" @work"));
+        Assert.Null(SyncRootRegistrar.NameProblem("work @ home"));
+        Assert.Equal("OpenCfDrive - Photos", DisplayName(@"D:\Photos", "@work"));
     }
 
     public void Dispose()

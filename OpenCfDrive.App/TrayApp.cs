@@ -818,6 +818,8 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
         var syncChanged =
             !string.Equals(before.SyncRoot.Value, after.SyncRoot.Value, StringComparison.OrdinalIgnoreCase) ||
             before.Remote.Value != after.Remote.Value ||
+            // The service gives the drive its name as it starts.
+            before.DisplayName != after.DisplayName ||
             before.ManageRclone != after.ManageRclone ||
             (after.ManageRclone
                 ? before.RclonePath != after.RclonePath || before.RcloneConfig != after.RcloneConfig

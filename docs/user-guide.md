@@ -222,6 +222,7 @@ check itself couldn't finish, a message says so.
 | Setting | What it does |
 | --- | --- |
 | Drive folder | Where the drive lives. Default: `%USERPROFILE%\OpenCfDrive`. |
+| Name | The drive's name in Explorer's navigation pane. Leave it empty for the default: **OpenCfDrive**, or **OpenCfDrive - *folder name*** for a folder with another name. Changing it restarts the sync service, which renames the drive in place. A name can't start with `@`, because Windows refuses it. |
 | rclone remote | The remote to show, such as `myremote:` or `myremote:backup`. |
 | rclone | **OpenCfDrive runs it** (the default), or **I run rclone rcd myself** at the address you give. |
 | rclone program | A specific `rclone.exe`. Leave it empty to use the one on `PATH`, or else the downloaded copy. |

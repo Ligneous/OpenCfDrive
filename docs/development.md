@@ -80,6 +80,7 @@ set.
 | Setting | `settings.json` | Environment variable | Default |
 | --- | --- | --- | --- |
 | Drive folder | `SyncRoot` | `OPENCFDRIVE_ROOT` | `%USERPROFILE%\OpenCfDrive` |
+| Drive name in Explorer | `DriveName` | | `OpenCfDrive`, or `OpenCfDrive - <folder name>` for a folder not named OpenCfDrive |
 | rclone remote | `Remote` | `OPENCFDRIVE_REMOTE` | none (the service then uses `e2e:`, the name the tests give their remote) |
 | OpenCfDrive runs rclone | `ManageRclone` | | yes; setting `OPENCFDRIVE_RC_URL` means no |
 | rclone program | `RclonePath` | `OPENCFDRIVE_RCLONE` | on `PATH`, else the downloaded copy |

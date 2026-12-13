@@ -1,3 +1,4 @@
+using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Configuration;
 using OpenCfDrive.Core.Services;
 using OpenCfDrive.Core.Storage;
@@ -5,7 +6,7 @@ using OpenCfDrive.Core.Storage;
 namespace OpenCfDrive.App;
 
 /// <summary>
-/// The Settings page: the drive (its remote and folder), the app's own
+/// The Settings page: the drive (its remote, folder and name), the app's own
 /// choices, and how rclone runs. Changes wait for Save, which checks them and
 /// carries them out; the fields only show what rclone has to say about a
 /// choice before it is saved.
@@ -15,6 +16,7 @@ internal sealed partial class MainForm
     private readonly ComboBox _remoteBox = new() { Anchor = AnchorStyles.Left | AnchorStyles.Right, DropDownStyle = ComboBoxStyle.DropDown, AccessibleName = "rclone remote", Margin = new Padding(0, 4, 8, 4) };
     private readonly Label _remoteDetails = Theme.Hint();
     private readonly TextBox _folderBox = Input("Drive folder");
+    private readonly TextBox _nameBox = Input("Drive name", SyncRootRegistrar.ProviderName);
     private readonly RadioButton _manageRclone = new() { Text = "OpenCfDrive runs rclone", AutoSize = true, Checked = true, Margin = new Padding(0, 2, 24, 6) };
     private readonly RadioButton _ownRclone = new() { Text = "I run rclone rcd myself", AutoSize = true, Margin = new Padding(0, 2, 0, 6) };
     private readonly TextBox _programBox = Input("rclone program", "On PATH, else the copy downloaded from rclone.org");
@@ -107,6 +109,8 @@ internal sealed partial class MainForm
         drive.AddIndented(Theme.Hint(
             "Where the drive appears in Explorer. Moving it, or choosing another remote, needs a new or empty folder; " +
             "the old one stays as an ordinary folder with the files already downloaded."));
+        drive.AddRow(Theme.FieldCaption("Name"), _nameBox, null);
+        drive.AddIndented(Theme.Hint("The drive's name in Explorer's navigation pane. Leave it empty for the default shown in the box."));
 
         // rclone: the program OpenCfDrive runs, or the rclone rcd the user runs.
         var rclone = new Card(3);
@@ -195,10 +199,13 @@ internal sealed partial class MainForm
 
     private void WatchFields()
     {
-        foreach (var input in new Control[] { _folderBox, _remoteBox, _rcUrlBox, _rcUserBox, _rcPasswordBox, _programBox, _configBox })
+        foreach (var input in new Control[] { _folderBox, _nameBox, _remoteBox, _rcUrlBox, _rcUserBox, _rcPasswordBox, _programBox, _configBox })
         {
             input.TextChanged += (_, _) => FieldsChanged();
         }
+
+        // The default name depends on the folder.
+        _folderBox.TextChanged += (_, _) => _nameBox.PlaceholderText = DefaultName(_folderBox.Text);
 
         _rcUrlBox.TextChanged += (_, _) => ShowRcdCommand();
         _rcUserBox.TextChanged += (_, _) => ShowRcdCommand();
@@ -381,6 +388,8 @@ internal sealed partial class MainForm
         {
             var saved = snapshot.Saved;
             _folderBox.Text = saved.SyncRoot ?? snapshot.Settings.SyncRoot.Value;
+            _nameBox.Text = saved.DriveName ?? "";
+            _nameBox.PlaceholderText = DefaultName(_folderBox.Text);
             _remoteBox.Text = saved.Remote ?? "";
             _rcUrlBox.Text = saved.RcUrl ?? DriveSettingsFile.DefaultRcUrl;
             _rcUserBox.Text = saved.RcUser ?? "";
@@ -432,16 +441,23 @@ internal sealed partial class MainForm
 
     /// <summary>What the Settings fields hold, to tell whether the user changed any.</summary>
     private sealed record FieldSet(
-        string Folder, string Remote, string RcUrl, string RcUser, string RcPassword, bool SignIn, bool AutoUpdate, bool ManageRclone,
-        string Program, string Config, AppTheme Theme)
+        string Folder, string Name, string Remote, string RcUrl, string RcUser, string RcPassword, bool SignIn, bool AutoUpdate,
+        bool ManageRclone, string Program, string Config, AppTheme Theme)
     {
         /// <summary>Never the password.</summary>
-        public override string ToString() => $"{nameof(FieldSet)} {{ Folder = {Folder}, Remote = {Remote}, RcUrl = {RcUrl}, RcUser = {RcUser} }}";
+        public override string ToString() =>
+            $"{nameof(FieldSet)} {{ Folder = {Folder}, Name = {Name}, Remote = {Remote}, RcUrl = {RcUrl}, RcUser = {RcUser} }}";
     }
 
     private FieldSet FieldValues => new(
-        _folderBox.Text, _remoteBox.Text, _rcUrlBox.Text, _rcUserBox.Text, _rcPasswordBox.Text, _signIn.Checked, _autoUpdate.Checked,
-        _manageRclone.Checked, _programBox.Text, _configBox.Text, ChosenTheme);
+        _folderBox.Text, _nameBox.Text, _remoteBox.Text, _rcUrlBox.Text, _rcUserBox.Text, _rcPasswordBox.Text, _signIn.Checked,
+        _autoUpdate.Checked, _manageRclone.Checked, _programBox.Text, _configBox.Text, ChosenTheme);
+
+    /// <summary>The drive's name in Explorer when none is chosen, for the folder typed.</summary>
+    private static string DefaultName(string folder) =>
+        Path.IsPathFullyQualified(folder.Trim())
+            ? SyncRootRegistrar.DefaultDisplayName(folder.Trim())
+            : SyncRootRegistrar.ProviderName;
 
     /// <summary>The theme chosen on the page.</summary>
     private AppTheme ChosenTheme => _themeDark.Checked ? AppTheme.Dark : _themeLight.Checked ? AppTheme.Light : AppTheme.System;
@@ -568,6 +584,7 @@ internal sealed partial class MainForm
         }
 
         var root = _folderBox.Text.Trim();
+        var name = Blank(_nameBox.Text);
         var remote = _remoteBox.Text.Trim();
         var rcUrl = _rcUrlBox.Text.Trim();
         var rcUser = Blank(_rcUserBox.Text);
@@ -580,6 +597,10 @@ internal sealed partial class MainForm
         if (!Path.IsPathFullyQualified(root))
         {
             invalid = "The drive folder must be a full path, like C:\\Users\\you\\OpenCfDrive.";
+        }
+        else if (name is not null && SyncRootRegistrar.NameProblem(name) is { } nameProblem)
+        {
+            invalid = nameProblem;
         }
         else if (remote.Length == 0 || remote.StartsWith(':'))
         {
@@ -611,6 +632,7 @@ internal sealed partial class MainForm
         var settings = snapshot.Saved with
         {
             SyncRoot = root,
+            DriveName = name,
             Remote = remote,
             RcUrl = rcUrl,
             RcUser = rcUser,

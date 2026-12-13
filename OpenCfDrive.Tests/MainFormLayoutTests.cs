@@ -862,6 +862,54 @@ public sealed class MainFormLayoutTests
     });
 
     /// <summary>
+    /// The drive's name in Settings: empty shows the default for the folder
+    /// typed, a name Windows refuses is not saved, and Save keeps the name
+    /// chosen, or none when the box is emptied.
+    /// </summary>
+    [Fact]
+    public void TheDriveName_IsOptional_AndSavedAsChosen() => Sta.Run(() =>
+    {
+        var sample = Samples.App("syncing");
+        var app = new FakeApp(sample.Latest! with { Saved = sample.Latest!.Saved with { DriveName = "Work" } }, sample.UpdateStatus);
+        using var form = new MainForm(app) { Opacity = 0 };
+        form.PlaceOn(Screen.PrimaryScreen!);
+        form.ShowSnapshot(app.Latest!);
+        form.Show();
+        form.ShowSettingsPage();
+        Application.DoEvents();
+
+        var name = Descendants(form).OfType<TextBox>().Single(t => t.AccessibleName == "Drive name");
+        var folder = Descendants(form).OfType<TextBox>().Single(t => t.AccessibleName == "Drive folder");
+        var save = Descendants(form).OfType<Button>().Single(b => b.Text == "Save");
+        Assert.True(Shown(name));
+        Assert.Equal("Work", name.Text);
+        Assert.Equal("OpenCfDrive", name.PlaceholderText);
+        Assert.False(save.Enabled);
+
+        folder.Text = @"D:\Photos";
+        Assert.Equal("OpenCfDrive - Photos", name.PlaceholderText);
+        folder.Text = sample.Latest.Settings.SyncRoot.Value;
+
+        name.Text = "@work";
+        Application.DoEvents();
+        Assert.True(save.Enabled);
+        save.PerformClick();
+        Application.DoEvents();
+        Assert.Empty(app.Applied);
+        Assert.Contains(Descendants(form).OfType<Label>(), l => l.Text.Contains("can't start with @", StringComparison.Ordinal));
+
+        name.Text = "  Photos and work  ";
+        save.PerformClick();
+        Application.DoEvents();
+        Assert.Equal("Photos and work", Assert.Single(app.Applied).DriveName);
+
+        name.Text = " ";
+        save.PerformClick();
+        Application.DoEvents();
+        Assert.Null(app.Applied[^1].DriveName);
+    });
+
+    /// <summary>
     /// A theme chosen as always light or always dark stays so when Windows'
     /// app mode is read again, as the app does when Windows changes it;
     /// System is Windows' mode.
@@ -1130,7 +1178,14 @@ public sealed class MainFormLayoutTests
             var own = state == "own rclone";
             var saved = state == "not set up"
                 ? new DriveSettings()
-                : new DriveSettings { Remote = remote, SyncRoot = root, ManageRclone = !own, RcUser = own ? "opencfdrive" : null };
+                : new DriveSettings
+                {
+                    Remote = remote,
+                    SyncRoot = root,
+                    DriveName = state == "long names" ? "The photos from the summer trip, edited for the family album" : null,
+                    ManageRclone = !own,
+                    RcUser = own ? "opencfdrive" : null,
+                };
             var settings = new EffectiveSettings(
                 new EffectiveSetting(root, SettingSource.SettingsFile, DriveSettingsFile.SyncRootVariable),
                 state == "not set up"
@@ -1139,7 +1194,8 @@ public sealed class MainFormLayoutTests
                 new EffectiveSetting(DriveSettingsFile.DefaultRcUrl, SettingSource.Default, DriveSettingsFile.RcUrlVariable),
                 ManageRclone: !own,
                 RcUser: own ? "opencfdrive" : null,
-                RcPassword: own ? "secret" : null);
+                RcPassword: own ? "secret" : null,
+                DriveName: saved.DriveName);
 
             var running = state is not ("not set up" or "rclone not found");
             var rclone = state == "rclone not found"

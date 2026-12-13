@@ -70,6 +70,67 @@ public class ShellRegistrationContractTest(ITestOutputHelper output)
         }
     }
 
+    /// <summary>
+    /// A new name takes effect by registering again, as the service does at
+    /// every start: the navigation pane entry keeps its CLSID and takes the
+    /// name, so the drive is renamed without being removed. Without a name,
+    /// or with one Windows refuses, it gets the default again.
+    /// </summary>
+    [SkippableFact]
+    public void RegisterAgain_WithAnotherName_RenamesTheEntryInPlace()
+    {
+        Skip.IfNot(
+            Prerequisites.CloudFilesAvailable,
+            $"Cloud Files API unavailable on this host: {Prerequisites.CloudFilesReason}");
+
+        var root = Path.Combine(Path.GetTempPath(), "opencfdrive-shell", Guid.NewGuid().ToString("N"));
+        var syncRoot = Path.Combine(root, "drive");
+        var registrar = new SyncRootRegistrar();
+        var id = SyncRootRegistrar.ShellSyncRootId(syncRoot);
+
+        try
+        {
+            var first = registrar.Register(syncRoot, Guid.NewGuid(), Guid.NewGuid(), "Work");
+            output.WriteLine(first.Message);
+            Assert.True(first.ShellIntegrated, first.Message);
+            var (clsid, name, entryName) = Names(id);
+            Assert.Equal(("Work", "Work"), (name, entryName));
+
+            var renames = new (string? Chosen, string Expected)[]
+            {
+                ("Photos and work", "Photos and work"),
+                (null, "OpenCfDrive - drive"),
+                ("@work", "OpenCfDrive - drive"),
+            };
+            foreach (var (chosen, expected) in renames)
+            {
+                var again = registrar.Register(syncRoot, Guid.NewGuid(), Guid.NewGuid(), chosen);
+                output.WriteLine(again.Message);
+                Assert.True(again.ShellIntegrated, again.Message);
+                Assert.Equal((clsid, expected, expected), Names(id));
+            }
+        }
+        finally
+        {
+            registrar.Unregister(syncRoot);
+            TryDelete(root);
+        }
+    }
+
+    /// <summary>
+    /// The entry's navigation pane CLSID, the name Explorer's registration
+    /// holds, and the name of the navigation pane entry (the CLSID's own).
+    /// </summary>
+    private static (string Clsid, string? Name, string? EntryName) Names(string id)
+    {
+        using var key = Registry.LocalMachine.OpenSubKey($@"{SyncRootRegistrar.ShellRegistryKey}\{id}");
+        Assert.NotNull(key);
+        var clsid = Assert.IsType<string>(key.GetValue("NamespaceCLSID"));
+        using var entry = Registry.CurrentUser.OpenSubKey($@"Software\Classes\CLSID\{clsid}");
+        Assert.NotNull(entry);
+        return (clsid, key.GetValue("DisplayNameResource") as string, entry.GetValue(null) as string);
+    }
+
     [SkippableFact]
     public void Register_UpgradesARootRegisteredByAnEarlierVersion()
     {
