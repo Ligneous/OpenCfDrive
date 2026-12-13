@@ -42,6 +42,16 @@ This scan is not a transactional snapshot. Changes after validation, hostile lin
 
 Regression coverage lives in [scanner tests](../../OpenCfDrive.Tests/MigrationPreflightTests.cs) and [RC tests](../../OpenCfDrive.Tests/RcloneInventoryTests.cs). They run in the existing unit job. They include recorded requests, a disposable WebDAV backend, missing and malformed data, drift, cancellation, collisions and bounded previews. [Scale tests](../../OpenCfDrive.Tests/PreflightScaleTests.cs) exercise up to one million generated records and measure hashing separately. Host peak memory includes the runner and prior tests. Partial reports expose limit, cancellation, incomplete scope and unscanned directory counters. Findings include diagnostics and directories, so use file totals for file counts. Preserve all upstream jobs.
 
+### Preview and acceptance evidence
+
+The [core candidate](https://github.com/Ligneous/OpenCfDrive/actions/runs/49155701741) passed all 17 jobs including 650 unit and contract tests without skips. The native fixture observed no additional data fetches or range changes. The concurrent status and folder rename cases passed focused comparison on both the prior baseline and the candidate. A single successful repeat cannot identify the original cause.
+
+The [standalone preview](../../tools/PreflightPreview/PreflightPreview.csproj) references Core and shares the WinForms theme sources. The client and installer have no reference to it. In a disposable Windows test workspace run `dotnet run --project tools/PreflightPreview` without arguments. It never goes through client startup, drive settings, IPC or registration.
+
+- Select Working copy and Sample / Documents to see six findings including 13 verified bytes. Archive adds another matching file. Fixture setup creates five private temporary files, the scanner only reads them, and teardown removes the fixture. Remote responses are generated in memory.
+- Missing page shows an incomplete scope. Large catalog adds 100,000 remote files. Cancel and restart to exercise partial results. Counts cover observed entries. Search and category filters cover only the first 1,000 findings, in pages of 50. No report is saved or uploaded.
+- Keep real inputs disabled. Before expanding the preview, validate safe backend provenance and listing completeness, review export privacy and test accessibility, display changes and cancellation against slow sources in isolation. Treat all reuse estimates as advisory. Do not reuse the normal drive setup flow.
+
 ### Existing adoption constraints
 
 1. [DriveChange.Check](../../OpenCfDrive.Core/Configuration/DriveChange.cs) accepts unchanged mappings. It generally rejects nonempty directories with exceptions for known state and the same normalized remote. Registered roots can be treated as empty based on state counts or missing state. This cannot prove account or content identity.
