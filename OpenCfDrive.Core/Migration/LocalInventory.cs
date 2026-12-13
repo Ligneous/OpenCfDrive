@@ -1,0 +1,153 @@
+using Microsoft.Win32.SafeHandles;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+using System.Security.Cryptography;
+
+namespace OpenCfDrive.Core.Migration;
+
+/// <summary>Read only regular files. Hold ancestors against rename while enumerating and
+/// hashing. Reject all reparse tags, including hydrated placeholders, before any data read.</summary>
+internal sealed class LocalInventory : IDisposable
+{
+    private const uint OpenReparsePoint = 0x00200000, OpenNoRecall = 0x00100000, BackupSemantics = 0x02000000;
+    private const FileAttributes Unsafe = FileAttributes.ReparsePoint | FileAttributes.Offline |
+        FileAttributes.Device | (FileAttributes)0x00400000 | (FileAttributes)0x00040000;
+    private readonly List<SafeFileHandle> _parents = [];
+    private readonly string _path;
+    private readonly Stamp _start;
+    internal readonly record struct Stamp(uint Volume, ulong Id, long Size, long WriteTime, long Created);
+    internal sealed record Item(string Path, bool Directory, long? Size, Stamp? Snapshot);
+
+    public LocalInventory(string path, Stamp? expected)
+    {
+        _path = path;
+        try
+        {
+            var chain = new Stack<string>();
+            for (var current = new DirectoryInfo(path); current != null; current = current.Parent)
+                chain.Push(current.FullName);
+            foreach (var parent in chain)
+            {
+                var handle = Open(parent, directory: true);
+                _parents.Add(handle);
+                _start = Inspect(handle, directory: true);
+            }
+            if (expected.HasValue && _start != expected.Value)
+                throw new IOException("Directory changed.");
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    internal static bool Safe(FileAttributes attributes) => (attributes & Unsafe) == 0;
+
+    public bool Unchanged() => Inspect(_parents[^1], directory: true) == _start;
+
+    public IEnumerable<Item> Children(string relative, CancellationToken token)
+    {
+        var options = new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = false };
+        foreach (var entry in new DirectoryInfo(_path).EnumerateFileSystemInfos("*", options))
+        {
+            token.ThrowIfCancellationRequested();
+            var path = relative.Length == 0 ? entry.Name : relative + "/" + entry.Name;
+            var directory = entry is DirectoryInfo;
+            Stamp? snapshot = null;
+            if (Safe(entry.Attributes) && MigrationPreflight.ValidName(entry.Name))
+            {
+                try
+                {
+                    using var handle = Open(entry.FullName, directory);
+                    snapshot = Inspect(handle, directory);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    // Preserve the name as unknown. Inaccessibility is never absence.
+                }
+            }
+            yield return new Item(path, directory, directory ? null : snapshot?.Size, snapshot);
+        }
+    }
+
+    public static bool Current(string root, Item file)
+    {
+        try
+        {
+            using var handle = Open(Path.Combine(root, file.Path), file.Directory);
+            return Inspect(handle, file.Directory) == file.Snapshot;
+        }
+        catch (IOException) { return false; }
+    }
+
+    internal static async Task<string> HashAsync(string root, Item file, string algorithm,
+        Action<int> onRead, CancellationToken token)
+    {
+        using var handle = Open(Path.Combine(root, file.Path), directory: false, data: true);
+        if (Inspect(handle, false) != file.Snapshot)
+            throw new IOException("File changed.");
+        using var digest = IncrementalHash.CreateHash(new HashAlgorithmName(algorithm.ToUpperInvariant()));
+        using var stream = new FileStream(handle, FileAccess.Read, 1, isAsync: false);
+        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(128 * 1024);
+        try
+        {
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                var count = await stream.ReadAsync(buffer.AsMemory(), token).ConfigureAwait(false);
+                if (count == 0) break;
+                digest.AppendData(buffer, 0, count);
+                onRead(count);
+            }
+            if (stream.Position != file.Size || Inspect(handle, false) != file.Snapshot)
+                throw new IOException("File changed during hashing.");
+            return algorithm + ":" + Convert.ToHexStringLower(digest.GetHashAndReset());
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        }
+    }
+
+    private static SafeFileHandle Open(string path, bool directory, bool data = false)
+    {
+        // FILE_READ_ATTRIBUTES for inventory, GENERIC_READ only for a verified hash candidate.
+        var handle = CreateFileW(path, data ? 0x80000000u : 0x80u,
+            directory ? FileShare.ReadWrite : FileShare.Read, IntPtr.Zero, FileMode.Open,
+            OpenReparsePoint | OpenNoRecall | BackupSemantics, IntPtr.Zero);
+        if (!handle.IsInvalid) return handle;
+        handle.Dispose();
+        throw new IOException("Cannot open safely.");
+    }
+
+    private static Stamp Inspect(SafeFileHandle handle, bool directory)
+    {
+        if (!GetFileInformationByHandle(handle, out var info) || !Safe(info.Attributes) ||
+            info.Attributes.HasFlag(FileAttributes.Directory) != directory)
+            throw new IOException("Unsafe or inaccessible item.");
+        static long Time(FILETIME t) => ((long)t.dwHighDateTime << 32) | (uint)t.dwLowDateTime;
+        return new Stamp(info.Volume, ((ulong)info.IdHigh << 32) | info.IdLow,
+            ((long)info.SizeHigh << 32) | info.SizeLow, Time(info.Write), Time(info.Creation));
+    }
+
+    public void Dispose()
+    {
+        foreach (var parent in _parents) parent.Dispose();
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct HandleInfo
+    {
+        public FileAttributes Attributes;
+        public FILETIME Creation, Access, Write;
+        public uint Volume, SizeHigh, SizeLow, Links, IdHigh, IdLow;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share,
+        IntPtr security, FileMode creation, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out HandleInfo info);
+}
