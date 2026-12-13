@@ -26,6 +26,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\OpenCfDrive.Core\OpenCfDrive.Core.csproj" />
+    <ProjectReference Include="..\tools\PreflightPreview\PreflightPreview.csproj" Aliases="preview" />
     <ProjectReference Include="..\OpenCfDrive.App\OpenCfDrive.App.csproj" />
   </ItemGroup>
 

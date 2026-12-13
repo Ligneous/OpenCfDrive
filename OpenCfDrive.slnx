@@ -4,4 +4,5 @@
   <Project Path="OpenCfDrive.MockService/OpenCfDrive.MockService.csproj" />
   <Project Path="OpenCfDrive.Service/OpenCfDrive.Service.csproj" />
   <Project Path="OpenCfDrive.Tests/OpenCfDrive.Tests.csproj" />
+  <Project Path="tools/PreflightPreview/PreflightPreview.csproj" />
 </Solution>
