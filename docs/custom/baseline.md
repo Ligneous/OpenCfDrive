@@ -54,3 +54,10 @@ if (Test-Path -LiteralPath $out) { throw "Output exists" }
 - Mock uses the upstream harness with disposable directories, temporary servers and per-run credentials. It clears the requested paths and state and may terminate matching processes. The wrapper checks for pre-existing state, conflicts and concurrent wrapper runs. Raw scripts bypass the mutex.
 - SyncStatePaths uses the first 16 hexadecimal characters of the normalized root's SHA-256. The service mutex and pipe vary by root, the app instance by settings path, and Shell registration by provider, user and root. Default mock and production builds share a state parent. Never clear that directory. Preserve only isolated test evidence.
 - These guards do not provide OS-level isolation. Run real integration and installer checks on disposable Windows instances.
+
+
+## Post-run checks
+
+A test directory disappeared while its Explorer registration remained. The registration was removed only after matching the full test path, user and root digest. [SyncRootRegistrar](../../OpenCfDrive.Core/CloudFiles/SyncRootRegistrar.cs) documents this risk. A new temporary directory on each run leaves earlier registrations outside the next startup cleanup.
+
+Check processes and Shell registrations against the exact run identifier. Never remove registrations by provider name alone. Stop on ambiguous ownership. Compare unexpected failures with an unchanged baseline and report any additional skips.
