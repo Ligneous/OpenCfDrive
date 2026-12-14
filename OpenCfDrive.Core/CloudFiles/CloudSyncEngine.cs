@@ -2443,10 +2443,12 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         long size,
         DateTimeOffset? modifiedUtc,
         string? hash,
-        bool compareContent = true)
+        bool compareContent = true,
+        (long Length, DateTime WriteUtc)? expected = null)
     {
         // The file as it is when what to do with it is decided.
-        if (CloudPlaceholderService.LocalVersion(localPath) is not { } seen)
+        if (CloudPlaceholderService.LocalVersion(localPath) is not { } seen ||
+            expected.HasValue && expected.Value != seen)
         {
             return false;
         }
@@ -3534,7 +3536,40 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
     }
 
-    public async Task<bool> UploadAsync(string localPath, CancellationToken cancellationToken = default)
+    // A lost overwrite reply remains unresolved even if another version is
+    // visible. Preserve the edit under a distinct name without reissuing the
+    // original request or allowing an overwrite of an observed copy.
+    private async Task PreserveDivergenceAsync(string path, FileRecord original, CloudItem other,
+        (long Length, DateTime WriteUtc) sent, CancellationToken token)
+    {
+        if (original.LocalWriteUtc == null || !original.InSync || !RootCurrent() ||
+            ConflictCopies.IsConflictCopy(Path.GetFileName(path)) || !HasUnsyncedLocalChanges(path) ||
+            !SameRow(original, _store.GetByRemotePath(original.RemotePath)) ||
+            CloudPlaceholderService.LocalVersion(path) != sent || _placeholders.QueryState(path).Partial) return;
+        var copy = KeepConflictCopy(path, original.RemotePath);
+        if (copy == null || _store.GetByLocalPath(copy) != null ||
+            File.GetAttributes(copy).HasFlag(FileAttributes.ReparsePoint)) return;
+        using var saved = File.Open(copy, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using (var source = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            if (source.Length != sent.Length || saved.Length != sent.Length ||
+                !System.Security.Cryptography.SHA256.HashData(source).AsSpan().SequenceEqual(
+                    System.Security.Cryptography.SHA256.HashData(saved))) return;
+        }
+
+        var latest = await _rc!.StatAsync(_remote, original.RemotePath, Listing(), token).ConfigureAwait(false);
+        if (latest is not { IsDirectory: false } || latest.Path != original.RemotePath ||
+            latest.Size != other.Size || latest.Hash != other.Hash || latest.ModifiedTime != other.ModifiedTime ||
+            !RootCurrent() || !SameRow(original, _store.GetByRemotePath(original.RemotePath))) return;
+        if (await ApplyServerVersionAsync(path, original.RemotePath, latest.Size, latest.ModifiedTime,
+                latest.Hash, compareContent: false, expected: sent).ConfigureAwait(false))
+            await UploadCoreAsync(copy, token, newCopyOnly: true).ConfigureAwait(false);
+    }
+
+    public Task<bool> UploadAsync(string localPath, CancellationToken cancellationToken = default) =>
+        UploadCoreAsync(localPath, cancellationToken, newCopyOnly: false);
+
+    private async Task<bool> UploadCoreAsync(string localPath, CancellationToken cancellationToken, bool newCopyOnly)
     {
         if (!KnownPath(localPath, directory: false))
         {
@@ -3595,6 +3630,8 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // a file it deleted is uploaded again.
         _rc ??= new RcloneRcClient(_rclone);
         var server = await _rc.StatAsync(_remote, relative, Listing(), cancellationToken).ConfigureAwait(false);
+        if (newCopyOnly && (server != null || record != null || !ConflictCopies.IsConflictCopy(info.Name)))
+            throw new SyncHeldException();
         string? restoredParent = null;
         if (ServerMovedOn(record, server))
         {
@@ -3771,6 +3808,11 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     {
                         _store.SettleMutation(pending, MutationResult.Replan, SqliteMetadataStore.Evidence(current));
                         intent = null;
+                    }
+                    else if (current is { IsDirectory: false } && current.Size != sent.Length &&
+                        current.Size >= 0 && DiffersFromServer(record!, current))
+                    {
+                        await PreserveDivergenceAsync(localPath, record!, current, sent, cancellationToken).ConfigureAwait(false);
                     }
                 }
             }

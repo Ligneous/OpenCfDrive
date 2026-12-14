@@ -88,6 +88,9 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         await copySent.WaitAsync(Timeout);
 
         AssertBothAreKept(env, drive);
+        var journal = new SqliteMetadataStore(Path.Combine(Path.GetDirectoryName(drive.Root)!, "state.db"));
+        Assert.NotNull(journal.PendingHold());
+        Assert.Equal(2, server.Uploads.Count(path => path == "/note.txt"));
     }
 
     /// <summary>

@@ -130,6 +130,27 @@ public sealed class RecoveryActionTests
         Assert.Equal(39, db.Count());
     }
 
+    [Fact]
+    public async Task ChangingConflictAfterLostReplyKeepsOriginalCopyAndHold()
+    {
+        await using var f = new Fixture();
+        File.WriteAllText(f.Sentinel, "replacement");
+        f.Store.UpsertFile("d/x", f.Sentinel, "d/x", 0, true, false, 4, DateTimeOffset.UnixEpoch,
+            true, 4, DateTime.UnixEpoch);
+        var upload = f.Engine.UploadAsync(f.Sentinel);
+        const string version = """{"item":{"Path":"d/x","Name":"x","Size":4,"IsDir":false,"ModTime":"1970-01-01T00:00:00Z"}}""";
+        await f.Reply("stat", version);
+        await f.Reply("stat", """{"item":null}""");
+        await f.Reply("uploadfile", "{}", 503);
+        await f.Reply("stat", version.Replace(":4,", ":9,"));
+        await f.Reply("stat", version.Replace(":4,", ":7,"));
+        await Assert.ThrowsAnyAsync<IOException>(() => upload.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.NotNull(f.Store.PendingHold());
+        Assert.Equal("replacement", File.ReadAllText(f.Sentinel));
+        Assert.Equal("replacement", File.ReadAllText(Assert.Single(Directory.GetFiles(f.Folder, "*conflicted*"))));
+        Assert.Equal(4, f.Store.GetByRemotePath("d/x")!.Size);
+    }
+
     private static SqliteMetadataStore Journal(Fixture f) =>
         SqliteMetadataStore.OpenPrimary(f.Store.DbPath, f.Store.DbPath + ".alternate", () => false);
 
