@@ -4,6 +4,7 @@ using System.Collections.Concurrent;
 namespace OpenCfDrive.Core.Storage;
 
 internal sealed record Mutation(string Target, string Expected);
+internal sealed record MoveMapping(string Source, string Target, string NewLocal, string? OldDirectory = null);
 internal enum MutationResult { Accepted, Rejected, Replan }
 
 public sealed partial class SqliteMetadataStore
@@ -30,7 +31,8 @@ public sealed partial class SqliteMetadataStore
 
     // Keep a failure unresolved unless the caller actually observed a
     // terminal result. In particular, transaction failure is never success.
-    internal void SettleMutation(long id, MutationResult result, string observation, FileRow? replacement = null)
+    internal void SettleMutation(long id, MutationResult result, string observation, FileRow? replacement = null,
+        MoveMapping? move = null)
     {
         if (!_activeWrites.ContainsKey(id)) throw ChangedPlan();
         try
@@ -39,6 +41,27 @@ public sealed partial class SqliteMetadataStore
             using var tx = db.BeginTransaction(deferred: false);
             using var command = db.CreateCommand();
             command.Transaction = tx;
+            if (move != null)
+            {
+                if (result != MutationResult.Accepted || replacement != null) throw ChangedPlan();
+                var plan = ReadPlan(command, id);
+                command.CommandText = "SELECT Target FROM GuardMutation WHERE Plan=$plan;";
+                if (!Equals(command.ExecuteScalar(), Evidence(move.Target)) || plan.Impact.Moves != plan.Steps.Count ||
+                    plan.Steps.Count == 0 || plan.Steps.Any(s => s.Phase != StepPhase.Dispatching)) throw ChangedPlan();
+
+                using var rekey = db.CreateCommand();
+                rekey.Transaction = tx;
+                if (move.OldDirectory is { } folder)
+                {
+                    var prefix = move.Source.TrimEnd('/') + "/";
+                    if (plan.Steps.Any(s => !s.Row.RemotePath.StartsWith(prefix, StringComparison.Ordinal)) ||
+                        RenameTree(rekey, move.Source, move.Target, folder, move.NewLocal) != plan.Steps.Count)
+                        throw ChangedPlan();
+                }
+                else if (plan.Steps.Count != 1 || plan.Steps[0].Row.RemotePath != move.Source ||
+                    !RenameRemotePath(rekey, move.Source, move.Target, move.NewLocal, move.Target)) throw ChangedPlan();
+                command.Parameters.Clear();
+            }
             command.Parameters.AddWithValue("$plan", id);
             if (replacement != null)
             {

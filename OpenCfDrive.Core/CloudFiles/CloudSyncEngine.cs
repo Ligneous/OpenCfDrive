@@ -3298,12 +3298,8 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         try
         {
             await CheckMoveDestinationAsync(oldRelative, newRelative).ConfigureAwait(false);
-            await RecordMoveAsync([record], newRelative, from, async () =>
-            {
-                await MoveOrPreserveAsync(fs, oldRemote, newRemote, record, newRelative, newLocalPath).ConfigureAwait(false);
-                if (!RootCurrent()) throw new SyncHeldException();
-                _store.RenameRemotePath(oldRelative, newRelative, newLocalPath, newRelative);
-            }).ConfigureAwait(false);
+            await RecordMoveAsync([record], new(oldRelative, newRelative, newLocalPath), from,
+                () => MoveOrPreserveAsync(fs, oldRemote, newRemote, record, newRelative, newLocalPath)).ConfigureAwait(false);
             _localChangeAt[newRelative] = DateTimeOffset.UtcNow;
             if (_lastSyncedState.TryRemove(Path.Combine(_syncRootPath, oldRelative.Replace('/', Path.DirectorySeparatorChar)), out var state))
             {
@@ -3388,13 +3384,13 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         try
         {
             await CheckMoveDestinationAsync(oldRelative, newRelative).ConfigureAwait(false);
-            await RecordMoveAsync(_store.GetTree(oldRelative), newRelative, from, async () =>
+            var mapping = new MoveMapping(oldRelative, newRelative, newLocalPath, oldLocalPath);
+            await RecordMoveAsync(_store.GetTree(oldRelative), mapping, from, async () =>
             {
                 await _rc.MoveDirectoryAsync(fs + oldRemote, fs + newRemote).ConfigureAwait(false);
                 if (!RootCurrent()) throw new SyncHeldException();
                 if (_remoteKeepsEmptyFolders)
                     await _rc.TryRemoveOneDirectoryAsync(fs, oldRemote).ConfigureAwait(false);
-                _store.RenameTree(oldRelative, newRelative, oldLocalPath, newLocalPath);
             }).ConfigureAwait(false);
         }
         finally

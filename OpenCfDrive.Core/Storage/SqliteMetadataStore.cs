@@ -495,13 +495,18 @@ public sealed partial class SqliteMetadataStore
     /// </summary>
     public int RenameTree(string oldDirectory, string newDirectory, string oldLocalDirectory, string newLocalDirectory)
     {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        return RenameTree(command, oldDirectory, newDirectory, oldLocalDirectory, newLocalDirectory);
+    }
+
+    private static int RenameTree(SqliteCommand command, string oldDirectory, string newDirectory, string oldLocalDirectory, string newLocalDirectory)
+    {
         var oldPrefix = oldDirectory.TrimEnd('/') + "/";
         var newPrefix = newDirectory.TrimEnd('/') + "/";
         var oldLocal = oldLocalDirectory.TrimEnd('\\');
         var newLocal = newLocalDirectory.TrimEnd('\\');
 
-        using var connection = Open();
-        using var command = connection.CreateCommand();
         command.CommandText = @"
             UPDATE Files
                SET RemotePath = @newPrefix || substr(RemotePath, length(@oldPrefix) + 1),
@@ -542,6 +547,11 @@ public sealed partial class SqliteMetadataStore
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
+        return RenameRemotePath(command, oldRemotePath, newRemotePath, newLocalPath, newFileIdentity);
+    }
+
+    private static bool RenameRemotePath(SqliteCommand command, string oldRemotePath, string newRemotePath, string newLocalPath, string newFileIdentity)
+    {
         command.CommandText = @"
             UPDATE Files
                SET RemotePath = @newRemotePath,
