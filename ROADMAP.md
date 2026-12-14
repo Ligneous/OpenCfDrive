@@ -20,6 +20,8 @@ The v0.7.0 build and guarded test entry point are documented. The fork's [initia
 
 P0.2 has an accepted [independent risk assessment](docs/custom/sync-risk.md). Use operation-specific reconciliation, settlement, safe replanning or a hold. Enable review limits only with a usable recovery path. See [Koofr capability tests](docs/custom/koofr.md). Live validation needs separate permission.
 
-P0.3 may proceed independently in an isolated synthetic prototype. Production adoption requires verified conversion, recovery and backend identity. No normal sync, remote writes or automatic release. Defer Emoji encoding to a separate future rclone project. [AeroFTP](https://github.com/axpdev-lab/aeroftp/blob/main/src-tauri/src/providers/koofr.rs) is a research reference for future recovery work.
+P0.2 combines the original execution, reconciliation and omission drafts for joint review. Troubleshooting can inspect a held plan and settle a narrow set of local bookkeeping outcomes. Numeric policies and live recovery writes remain disabled. Recheck service startup, registration and settings bindings when integrating upstream Explorer naming changes.
+
+The [isolated synthetic prototype](https://github.com/Ligneous/OpenCfDrive/pull/13) proceeds independently. Production adoption requires verified conversion, recovery and backend identity. No normal sync, remote writes or automatic release. Defer Emoji encoding to a separate future rclone project. [AeroFTP](https://github.com/axpdev-lab/aeroftp/blob/main/src-tauri/src/providers/koofr.rs) is a research reference for future recovery work.
 
 Record evidence, outstanding risks and the relevant baseline after each significant change. Keep proposals separate from verified results.

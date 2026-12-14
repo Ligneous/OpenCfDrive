@@ -17,7 +17,17 @@ Run the [guarded unit suite](baseline.md). [KoofrMetadataTests](../../OpenCfDriv
 
 The fixture checks stored hashes, empty files, missing digests, equal sizes with different contents, case variants, Unicode, empty and large directories, denial and malformed JSON. A fabricated continuation field alongside an empty list demonstrates silent loss of information at this boundary. It is not a claim about the live protocol. [Scanner tests](../../OpenCfDrive.Tests/MigrationPreflightTests.cs) inject drift, partial pages and interruption independently.
 
-## Separately authorized live experiment
+## One disposable lab, two authorizations
+
+The [Basic allowance](https://koofr.eu/pricing/) has room for the small synthetic matrix. Verify account eligibility, native mount and app-password availability first. Follow the [terms](https://koofr.eu/tos/). Do not use fake identities, disposable email or multiple free accounts to evade limits. If necessary use a provider-approved test account. Never reuse a personal library.
+
+Run `pwsh -NoProfile -File scripts/custom/Get-KoofrLabPlan.ps1 -Count 1001` offline. This streams only synthetic expected digests. Use UTF-8 without BOM or newline, empty content for empty, fixture-a and fixture-b for the version pair, and the entry key itself for each numbered payload. Do not create remote fixtures without separate setup approval.
+
+Use a fresh private workspace outside sync paths on a disposable machine. Generate a [dedicated app password](https://koofr.eu/help/koofr_with_webdav/why-does-my-rclone-connection-not-work/) in Preferences, Password, App passwords. Enter it only interactively in the isolated environment. Use rclone config with an explicit fresh --config file and configuration encryption. Use that file for every invocation. Obscuring alone is reversible. Keep keys out of arguments, shell history, transcripts, CI, trace bodies and environment dumps. Clear inherited rclone variables. Restrict access to the operator, revoke each password in the same panel and destroy the disposable workspace after authorized cleanup.
+
+Phase A needs identity, mount, list and metadata reads only. If a password is not read-scoped, enforce an independent HTTPS allowlist before supplying it. Phase B needs separate consent for exact fixture writes, deletes, version and trash inspection. Never authorize an entire shared account. Use a terminating recorder only inside the disposable lab with trusted test certificates, validated upstream TLS and no alternate egress. Store local case IDs, build digests, mount class, method and route counts, sanitized outcome, timing and matched evidence flags. Mark gaps unverified. Do not retain headers, raw IDs or response bodies. Authorize restoration and cleanup separately.
+
+## Phase A: separately authorized metadata experiment
 
 1. Use a disposable Windows environment with no personal settings, mounts or sync services. Use a separate test account, isolated native mount and narrowly scoped synthetic prefix. Provision an app password locally only after explicit approval. Never send credentials through chat, CI or arguments. Revoke access afterwards.
 2. Pin the reviewed executable by verified distribution digest and version. Launch a private one-shot process with a cleared environment, explicit native type, fixed provider and mount, no aliases, wrappers, inherited filters, external RC or cached filesystem. Recheck [provider configuration](https://rclone.org/koofr/). Treat fsinfo only as a cross-check. Never enable arbitrary hash algorithms or fallback downloads.
