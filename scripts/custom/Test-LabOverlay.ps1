@@ -37,9 +37,40 @@ try {
         git archive --format=zip "--output=$temp/product.zip" $commit
         [IO.Compression.ZipFile]::ExtractToDirectory("$temp/product.zip", $src)
         git diff --binary --no-ext-diff --no-textconv "--output=$temp/lab.patch" $base $layer -- . ':!.github' ':!*.md'
+        # Re-anchor only the three unchanged lines after the pinned lab guard.
+        # Unknown startup layouts must fail before any build.
+        $engine = Join-Path $src 'OpenCfDrive.Core/CloudFiles/CloudSyncEngine.cs'
+        $source = [IO.File]::ReadAllText($engine).Replace("`r`n", "`n")
+        $entry = "    public async Task<SyncRootStatus> InitializeAsync(CancellationToken cancellationToken = default)`n    {`n"
+        $original = @(
+            '        Directory.CreateDirectory(_syncRootPath);'
+            '        _store.Initialize();'
+            '        _transfers = new TransferLog(_store.GetTransfers(), KeepTransfer, removed: RemoveTransfer);'
+        )
+        $guarded = @(
+            '        if (!_store.StillCurrent(ExpectedGeneration)) throw new SyncHeldException();'
+            '        var missingRoot = !KnownPath(_syncRootPath, directory: true);'
+            '        _store.Initialize();'
+        )
+        if ($source.Contains($entry + ($guarded -join "`n") + "`n")) {
+            $patch = [IO.File]::ReadAllText("$temp/lab.patch")
+            $old = ' ' + ($original -join "`n ") + "`n"
+            $new = ' ' + ($guarded -join "`n ") + "`n"
+            if ($patch.IndexOf($old, [StringComparison]::Ordinal) -lt 0 -or
+                $patch.IndexOf($old, [StringComparison]::Ordinal) -ne $patch.LastIndexOf($old, [StringComparison]::Ordinal)) {
+                throw 'Unexpected pinned initialization hunk.'
+            }
+            [IO.File]::WriteAllText("$temp/lab.patch", $patch.Replace($old, $new))
+        } elseif (!$source.Contains($entry + ($original -join "`n") + "`n")) {
+            throw 'Unreviewed product initialization. Review overlay compatibility.'
+        }
         $apply = @('apply','--no-index',"--directory=$relative/scratch/src")
         git @apply --check "$temp/lab.patch"
         git @apply "$temp/lab.patch"
+        $patched = [IO.File]::ReadAllText($engine).Replace("`r`n", "`n")
+        if (!$patched.Contains($entry + "        if (ProductIdentity.IsCustom)`n")) {
+            throw 'Lab validation must precede product initialization.'
+        }
         $properties = @('-p:OpenCfDriveCustom=true','-p:UpdateRepository=example/ignored')
         dotnet build "$src/OpenCfDrive.slnx" @properties 2>&1 | Tee-Object "$run/build.log"
         dotnet test "$src/tests/CustomIdentity/CustomIdentity.csproj" @properties --logger trx --results-directory $run 2>&1 |
