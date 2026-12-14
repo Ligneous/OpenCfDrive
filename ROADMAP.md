@@ -8,7 +8,7 @@ The v0.7.0 build and guarded test entry point are documented. The fork's [initia
 
 | Priority | Planned work | Acceptance criteria |
 | --- | --- | --- |
-| P0.1 | [Read-only core API](docs/custom/design.md#read-only-preflight) with bounded inventory, offline digest replay, synthetic scale and native zero-recall contracts. Standalone sample-only preview added for review. Real libraries and provider validation remain blocked | Detect equal-size, equal-time differences. Report uncertainty and collisions. No remote content reads, writes, deletes or placeholder changes |
+| P0.1 | [Read-only core API](docs/custom/design.md#read-only-preflight) with bounded inventory, offline digest replay, synthetic scale and native zero-recall contracts. Sample-only preview accepted. Full report, separate content evidence and [native backend fixtures](docs/custom/koofr.md) under review. Live libraries remain disabled | Detect equal-size, equal-time differences. Report uncertainty and collisions. No remote content reads, writes, deletes or placeholder changes |
 | P0.2 | Pause, confirmation and audit for hazardous operations | Test empty listings, bulk removal or overwrite, replay, truncation and recovery. Block unconfirmed operations |
 | P0.3 | Explicit adoption and restart recovery | Convert only verified, unchanged files. Preserve content without duplicate transfers. Check database consistency, idempotence, pinning, release and recall |
 | P1 | Reversible Unicode names | Research an opt-in rclone backend encoding. Test collisions, lengths, existing names and every path operation |

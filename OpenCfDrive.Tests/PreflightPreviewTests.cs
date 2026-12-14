@@ -1,6 +1,5 @@
 extern alias preview;
 
-using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using OpenCfDrive.Core.Migration;
@@ -43,7 +42,7 @@ public sealed class PreflightPreviewTests
         Assert.Equal(100, large.RemoteDirectories);
         Assert.Equal(1000, large.Rows.Count);
         Assert.True(large.PreviewTruncated);
-        RunOnSta(() =>
+        RunOnSta(async () =>
         {
             using var form = new PreviewForm();
             form.StartPosition = FormStartPosition.Manual;
@@ -58,23 +57,32 @@ public sealed class PreflightPreviewTests
             var search = controls.OfType<TextBox>().Single();
             Assert.All(controls.OfType<ComboBox>(), c => Assert.Equal(ComboBoxStyle.DropDownList, c.DropDownStyle));
             Assert.True(grid.ReadOnly);
-            form.Display(partial);
+            var folders = controls.OfType<ComboBox>().Single(c => c.AccessibleName == "Remote folder");
+            folders.SelectedIndex = 1;
+            await form.ScanAsync().WaitAsync(TimeSpan.FromSeconds(30));
             Assert.Contains(labels, l => l.Text.Contains("Incomplete"));
-            form.Display(large);
-            Assert.Contains(labels, l => l.Text.StartsWith("First ") && l.Text.Contains("only"));
+            folders.SelectedIndex = 2;
+            await form.ScanAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Contains(labels, l => l.Text.StartsWith(large.Entries.ToString("N0")) && l.Text.Contains("matches"));
             Assert.Equal(50, grid.Rows.Count);
             var top = grid.Rows[0].Cells[2].Value;
             form.ShowPage(1);
+            await form.PageReady.WaitAsync(TimeSpan.FromSeconds(30));
             Assert.NotEqual(top, grid.Rows[0].Cells[2].Value);
+            search.Text = "Collection-000/Record-0999";
+            await form.PageReady.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Single(grid.Rows.Cast<DataGridViewRow>());
             search.Text = "GUIDE";
+            await form.PageReady.WaitAsync(TimeSpan.FromSeconds(30));
             Assert.Single(grid.Rows.Cast<DataGridViewRow>());
             filter.SelectedIndex = 2;
+            await form.PageReady.WaitAsync(TimeSpan.FromSeconds(30));
             Assert.Empty(grid.Rows.Cast<DataGridViewRow>());
             search.Clear();
+            await form.PageReady.WaitAsync(TimeSpan.FromSeconds(30));
             Assert.Equal("Different", grid.Rows[0].Cells[0].Value);
             filter.SelectedIndex = 0;
-            controls.OfType<ComboBox>().Single(c => c.AccessibleName == "Remote folder").SelectedIndex = 2;
-            form.Display(large);
+            await form.PageReady.WaitAsync(TimeSpan.FromSeconds(30));
             using var larger = new Font(form.Font.FontFamily, form.Font.Size * 1.2f);
             form.Font = larger;
             form.Size = form.MinimumSize;
@@ -88,7 +96,7 @@ public sealed class PreflightPreviewTests
     }
 
     [Fact]
-    public void CancelAndRestartDoNotLeaveStaleTotalsOrFilters() => RunOnSta(() =>
+    public void CancelAndRestartDoNotLeaveStaleTotalsOrFilters() => RunOnSta(async () =>
     {
         using var form = new PreviewForm();
         _ = form.Handle;
@@ -99,23 +107,15 @@ public sealed class PreflightPreviewTests
         var scan = form.ScanAsync();
         Assert.False(folder.Enabled);
         form.CancelScan();
-        Pump(scan);
+        await scan.WaitAsync(TimeSpan.FromSeconds(30));
         Assert.True(folder.Enabled);
         Assert.Contains(labels, l => l.Text.StartsWith("Cancelled"));
         folder.SelectedIndex = 0;
         Assert.Contains(labels, l => l.Text.Contains("Verified reusable   —"));
-        Pump(form.ScanAsync());
+        await form.ScanAsync().WaitAsync(TimeSpan.FromSeconds(30));
         Assert.Contains(labels, l => l.Text.Contains("Verified reusable   13 B"));
         Assert.DoesNotContain(labels, l => l.Text.StartsWith("Cancelled"));
     });
-
-    private static void Pump(Task scan)
-    {
-        var time = Stopwatch.StartNew();
-        while (!scan.IsCompleted && time.Elapsed < TimeSpan.FromSeconds(30))
-            Application.DoEvents();
-        Assert.True(scan.IsCompletedSuccessfully, scan.Exception?.Message);
-    }
 
     private static IEnumerable<Control> Descendants(Control parent) =>
         parent.Controls.Cast<Control>().SelectMany(c => Descendants(c).Prepend(c));
@@ -123,7 +123,7 @@ public sealed class PreflightPreviewTests
     [DllImport("user32.dll")]
     private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
 
-    private static void RunOnSta(Action run)
+    private static void RunOnSta(Func<Task> run)
     {
         ExceptionDispatchInfo? failure = null;
         var thread = new Thread(() =>
@@ -132,7 +132,18 @@ public sealed class PreflightPreviewTests
             {
                 Assert.NotEqual(IntPtr.Zero, SetThreadDpiAwarenessContext(-4)); // Match the preview per-monitor V2 setting.
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException, threadScope: true);
-                run();
+                // Use the same dispatcher as the preview. DoEvents can tear down
+                // the synchronization context between asynchronous page loads.
+                using var loop = new ApplicationContext();
+                using var dispatcher = new Control();
+                _ = dispatcher.Handle;
+                dispatcher.BeginInvoke(async () =>
+                {
+                    try { await run(); }
+                    catch (Exception ex) { failure = ExceptionDispatchInfo.Capture(ex); }
+                    finally { loop.ExitThread(); }
+                });
+                Application.Run(loop);
             }
             catch (Exception ex) { failure = ExceptionDispatchInfo.Capture(ex); }
         });

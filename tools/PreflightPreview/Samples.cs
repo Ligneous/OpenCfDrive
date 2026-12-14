@@ -6,13 +6,13 @@ using OpenCfDrive.Core.Models;
 namespace PreflightPreview;
 
 internal enum Library { WorkingCopy, Archive }
-internal enum Folder { Documents, MissingPage, LargeCatalog }
+internal enum Folder { Documents, MissingPage, LargeCatalog, Observed }
 
 /// <summary>The preview accepts only fixture IDs. Neither paths nor endpoints come from the UI.</summary>
 internal static class Samples
 {
     public static async Task<PreflightReport> ScanAsync(Library library, Folder folder,
-        IProgress<ScanProgress>? progress, CancellationToken token)
+        IProgress<ScanProgress>? progress, CancellationToken token, Action<PreflightRow>? append = null)
     {
         if (!Enum.IsDefined(library) || !Enum.IsDefined(folder)) throw new ArgumentOutOfRangeException();
         var root = Directory.CreateTempSubdirectory("inventory-sample-");
@@ -33,7 +33,7 @@ internal static class Samples
             Add("Cover.txt", "unknown");
             Add("Index.txt", "title");
             return await MigrationPreflight.ScanAsync(root.FullName, new Catalog(folder),
-                progress: progress, cancellationToken: token).ConfigureAwait(false);
+                onRow: append, progress: progress, cancellationToken: token).ConfigureAwait(false);
         }
         finally
         {
@@ -68,6 +68,8 @@ internal static class Samples
                     Item("Cover.txt", "unknown", false), Item("index.txt", "title"),
                     Item("Schedule.txt", "remote")
                 };
+                if (folder == Folder.Observed)
+                    return Task.FromResult(new InventoryListing(items, false, ObservationOnly: true, TrustedObservations: true));
                 if (folder != Folder.Documents)
                 {
                     var count = folder == Folder.LargeCatalog ? 100 : 1;
