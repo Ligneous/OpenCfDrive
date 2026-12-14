@@ -192,6 +192,23 @@ public sealed class AdoptionContractTests
         }
     }
 
+    private async Task<Probe.Connection> ReconnectAfterExit(long rootId)
+    {
+        // Process exit and release of the driver connection are distinct
+        // events. Never retry conversion or disconnect another provider.
+        var start = Stopwatch.GetTimestamp();
+        while (true)
+        {
+            Assert.Equal(rootId, _cloud.QueryState(Root).FileId);
+            try { return new Probe.Connection(Root); }
+            catch (COMException ex) when (ex.HResult == unchecked((int)0x8007017A) &&
+                Stopwatch.GetElapsedTime(start) < TimeSpan.FromSeconds(45))
+            {
+                await Task.Delay(200);
+            }
+        }
+    }
+
     private async Task Exercise(Uri address)
     {
         var store = new SqliteMetadataStore(Db);
@@ -247,10 +264,12 @@ public sealed class AdoptionContractTests
 
         Assert.True(Apply("first"));
         Assert.True(Apply("second"));
+        var rootId = _cloud.QueryState(Root).FileId;
+        Assert.NotEqual(0, rootId);
         initialConnection.Dispose();
         Assert.Equal(0, initialConnection.Requests);
         await Interrupt(ids[Probe.Name]);
-        using var after = new Probe.Connection(Root);
+        using var after = await ReconnectAfterExit(rootId);
         Assert.True(_cloud.QueryState(Local(Probe.Name)).IsPlaceholder);
         Assert.Null(store.GetByRemotePath(Probe.Name));
         Assert.True(Apply(Probe.Name));
