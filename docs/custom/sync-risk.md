@@ -12,6 +12,8 @@
 
 ## Dependent recovery draft
 
+The service reports an existing pause through the normal status pipe before starting rclone or the watcher. A live execution hold uses the same detail field without repeated notifications. An unavailable primary journal, a separate temporary journal or a remote mismatch now requires investigation. Never silently switch to a blank fallback. Settings check the previous journal after stopping the service and before discarding it. Concurrent external database replacement or manual deletion is outside this guard.
+
 The [engine](../../OpenCfDrive.Core/CloudFiles/CloudSyncEngine.Recovery.cs) and [plan store](../../OpenCfDrive.Core/Storage/SqliteMetadataStore.Plan.cs) share the existing root database. Keep it private. The plan ID is the autoincrement receipt ID within that database. GuardItem binds row IDs to digests of paths, file identity, local state and server version. GuardQueue binds the original notification IDs and contents. GuardContext records scope, policy, claim revision and whether a confirmation was claimed. Do not export any of these tables. Completion, exact version removal and queue acknowledgement share a transaction. A failed commit leaves the evidence needed to recheck. Old receipts without evidence remain held.
 
 - Persist preparation before the first lookup and dispatch intent before the request. An applied, preserved, refused or independently verified absent object is distinct from an unattempted step. For directories the final request can cover multiple directory rows. Never infer which files succeeded from a count. A file lock serializes dispatch and recovery for this database. The existing single service owner is still required.

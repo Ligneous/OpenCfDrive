@@ -29,6 +29,7 @@ public sealed partial class CloudSyncEngine
 
     internal void BindExecutionRoot()
     {
+        _boundRoot = null;
         var identity = CloudPlaceholderService.RootIdentity(_syncRootPath) ?? throw new SyncHeldException();
         var scope = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
             identity + "\0" + Path.GetFullPath(_syncRootPath).ToUpperInvariant() + "\0" + _remote)));
@@ -136,7 +137,11 @@ public sealed partial class CloudSyncEngine
             filesAtRisk: records.Values.Count(r => !r.IsDirectory),
             plan: new(records.Values, plan.Deletes.SelectMany(d => d.From).Concat(plan.Moves.SelectMany(m => m.From))
                 .Select(c => c.JournalId)));
-        if (check.State != GuardState.Executing) throw new SyncHeldException();
+        if (check.State != GuardState.Executing)
+        {
+            ReportProblem("Pending operations require review.");
+            throw new SyncHeldException();
+        }
     }
 
     // Charge an attempted application, never claim it deleted bytes. A retry

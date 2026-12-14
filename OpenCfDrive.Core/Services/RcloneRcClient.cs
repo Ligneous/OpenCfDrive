@@ -718,7 +718,11 @@ public sealed partial class RcloneRcClient : IDisposable
         var root = doc.RootElement;
         if (root.TryGetProperty("Name", out var name) && root.TryGetProperty("Root", out var folder) &&
             root.TryGetProperty("String", out var description))
-            BackendStamp = Storage.SqliteMetadataStore.Evidence(new { name, folder, description });
+            BackendStamp = Storage.SqliteMetadataStore.Evidence(new
+            {
+                name, folder, description,
+                Backend = root.TryGetProperty("Type", out var type) ? type.ToString() : null
+            });
         return RemoteCapabilities.FromFsInfo(doc.RootElement);
     }
 

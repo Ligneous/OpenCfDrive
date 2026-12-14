@@ -834,7 +834,10 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
             // that held another remote's drive no longer applies.
             if (change.DiscardOldState)
             {
-                SqliteMetadataStore.Delete(SyncStatePaths.DatabasePath(after.SyncRoot.Value));
+                var state = SyncStatePaths.DatabasePath(after.SyncRoot.Value);
+                if (!SqliteMetadataStore.CanDiscardState(state))
+                    return "Cannot discard previous sync state. Check pending operations and database access first.";
+                SqliteMetadataStore.Delete(state);
             }
 
             if (change.OldSyncRootToUnregister is { } oldRoot && SyncRootRegistrar.IsSyncRoot(oldRoot))

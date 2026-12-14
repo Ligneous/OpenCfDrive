@@ -65,30 +65,7 @@ public sealed class SyncWorker(
 
         // Engine state never lives in the sync root: everything under that path
         // is user data and is watched/uploaded.
-        Directory.CreateDirectory(SyncStatePaths.StateRoot);
         var dbPath = SyncStatePaths.DatabasePath(syncRoot);
-
-        SqliteMetadataStore store;
-        try
-        {
-            store = new SqliteMetadataStore(dbPath);
-            store.Initialize();
-            logger.LogInformation("Using SQLite state at '{DbPath}'", dbPath);
-        }
-        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or Microsoft.Data.Sqlite.SqliteException)
-        {
-            dbPath = SyncStatePaths.FallbackDatabasePath(syncRoot);
-            logger.LogWarning(ex, "LocalAppData state is not writable; falling back to '{DbPath}'", dbPath);
-            store = new SqliteMetadataStore(dbPath);
-            store.Initialize();
-        }
-
-        // Which remote this folder's state belongs to (the app checks it before
-        // pointing the folder at another remote).
-        store.SetConfig("OpenCfDriveRoot", syncRoot);
-        store.SetConfig("RcloneFs", remote);
-        store.SetConfig("RcloneRcUrl", rcUrl);
-        _store = store;
 
         _control = new ServiceControlServer(
             ServiceControl.PipeName(syncRoot),
@@ -100,6 +77,41 @@ public sealed class SyncWorker(
             scheduledSync: () => _engine?.ScheduledSyncAsync() ?? Task.CompletedTask,
             transfers: cancellationToken => _engine?.GetTransfersAsync(cancellationToken) ?? Task.FromResult(TransferList.Empty));
         _control.Start();
+
+        // Never bypass an inaccessible journal by opening a blank one.
+        // A held root still has a status pipe but starts no daemon or watcher.
+        try
+        {
+            var fallback = SyncStatePaths.FallbackDatabasePath(syncRoot);
+            if (string.Equals(dbPath, fallback, StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Ambiguous state location.");
+            try
+            {
+                File.GetAttributes(fallback);
+                throw new IOException("Separate temporary journal requires reconciliation.");
+            }
+            catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
+            var store = new SqliteMetadataStore(dbPath);
+            store.Initialize();
+            _store = store;
+            if (store.PauseSummary() is { } pause)
+            {
+                SetState((ServiceState.Failed, pause));
+                await WaitUntilStoppedAsync(stoppingToken).ConfigureAwait(false);
+                return;
+            }
+            if (store.GetConfig("RcloneFs", remote) != remote)
+                throw new IOException("Different remote.");
+            store.SetConfig("OpenCfDriveRoot", syncRoot);
+            store.SetConfig("RcloneFs", remote);
+            store.SetConfig("RcloneRcUrl", rcUrl);
+        }
+        catch (Exception error) when (error is UnauthorizedAccessException or IOException or Microsoft.Data.Sqlite.SqliteException)
+        {
+            SetState((ServiceState.Failed, "Sync paused. Verify the original state database and remote before restarting."));
+            await WaitUntilStoppedAsync(stoppingToken).ConfigureAwait(false);
+            return;
+        }
 
         var endpoint = await ConnectRcloneAsync(settings, stoppingToken).ConfigureAwait(false);
         if (endpoint is null)
@@ -117,6 +129,19 @@ public sealed class SyncWorker(
         // Every failed sync step, for the app to tell the user about.
         _engine.ProblemReported += message =>
         {
+            try
+            {
+                if (_store.PauseSummary() is { } pause)
+                {
+                    if (_detail != pause) SetState((ServiceState.Failed, pause));
+                    return;
+                }
+            }
+            catch (Microsoft.Data.Sqlite.SqliteException)
+            {
+                SetState((ServiceState.Failed, "Sync state unavailable. Check the journal."));
+                return;
+            }
             logger.LogWarning("{Message}", message);
             _problems.Report(message);
             Changed();

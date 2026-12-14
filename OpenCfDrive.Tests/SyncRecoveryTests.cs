@@ -171,6 +171,52 @@ public sealed class SyncRecoveryTests
     }
 
     [Fact]
+    public async Task ManagedConfigurationChangeStopsBeforeReplayEvenWithSameAlias()
+    {
+        await using var f = new Fixture();
+        var path = Path.Combine(Path.GetDirectoryName(f.Store.DbPath)!, "synthetic.conf");
+        var db = new SqliteMetadataStore(Path.ChangeExtension(path, "db"));
+        db.Initialize();
+        try
+        {
+            File.WriteAllText(path, "synthetic-one");
+            await using var engine = new CloudSyncEngine(f.Root, "test:", $"http://{IPAddress.Loopback}:{f.Port}/",
+                db.DbPath, forceSimulation: true) { ManagedConfigPath = path };
+            engine.BindExecutionRoot();
+            db.AddPendingChange(PendingChangeKind.Delete, "d/x", f.Sentinel);
+            engine.LoadPendingOperations();
+            File.WriteAllText(path, "synthetic-two");
+            await Assert.ThrowsAnyAsync<IOException>(() => engine.SendLocalChangesAsync(default));
+            Assert.ThrowsAny<IOException>(engine.BindExecutionRoot);
+            await Assert.ThrowsAnyAsync<IOException>(() => engine.SendLocalChangesAsync(default));
+            Assert.Single(db.GetPendingChanges());
+        }
+        finally { SqliteMetadataStore.Delete(db.DbPath); }
+    }
+
+    [Fact]
+    public async Task SettingsCannotDiscardPendingWorkAndSummaryExcludesPaths()
+    {
+        await using var f = new Fixture();
+        Assert.Null(f.Store.PauseSummary());
+        Assert.True(SqliteMetadataStore.CanDiscardState(f.Store.DbPath));
+        Queue(f);
+        Assert.False(SqliteMetadataStore.CanDiscardState(f.Store.DbPath));
+        f.Store.ReserveImpact(GuardDirection.Outgoing, GuardSource.Sync, new(1, 0, 0, 0, 4), 3,
+            RiskReason.IncompleteInventory, null, Stamp);
+        f.Store.RemovePendingChange(Assert.Single(f.Store.GetPendingChanges()).Id);
+        Assert.False(SqliteMetadataStore.CanDiscardState(f.Store.DbPath));
+        var summary = f.Store.PauseSummary();
+        Assert.Contains("IncompleteInventory", summary);
+        Assert.Contains("4 bytes", summary);
+        Assert.DoesNotContain(f.Root, summary);
+        Assert.DoesNotContain("d/x", summary);
+        var missing = Path.Combine(f.Folder, "missing");
+        Assert.False(SqliteMetadataStore.CanDiscardState(missing));
+        Assert.False(File.Exists(missing));
+    }
+
+    [Fact]
     public async Task UncertainObjectStillPresentNeverGetsASecondRequest()
     {
         await using var f = new Fixture();
