@@ -314,14 +314,12 @@ internal sealed class PreviewForm : Form
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
         try
         {
-            // CreateNew fails on existing targets even if the dialog allowed replacement.
-            using (var file = new FileStream(dialog.FileName, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                lock (store) store.Export(file);
+            lock (store) store.ExportFile(dialog.FileName);
             _pageInfo.Text = "All sample findings saved.";
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SqliteException)
         {
-            _pageInfo.Text = "Export failed. Discard any partial output and choose a new file.";
+            _pageInfo.Text = "Export failed. Check for a .partial file and choose a new destination.";
         }
     }
 

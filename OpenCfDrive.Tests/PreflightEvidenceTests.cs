@@ -72,6 +72,29 @@ public sealed class PreflightEvidenceTests : IDisposable
     }
 
     [Fact]
+    public void FailedExportsNeverPublishOrReplaceAReport()
+    {
+        var path = Path.Combine(_root, "report.json");
+        Assert.Throws<IOException>(() => ReportStore.Publish(path, stream =>
+        {
+            stream.Write("{"u8);
+            throw new IOException();
+        }));
+        Assert.False(File.Exists(path));
+        Assert.Single(Directory.GetFiles(_root, "*.partial"));
+        Assert.Throws<IOException>(() => ReportStore.Publish(path, stream =>
+        {
+            stream.Write("{}"u8);
+            File.WriteAllText(path, "concurrent");
+        }));
+        Assert.Throws<IOException>(() => ReportStore.Publish(path, _ => throw new InvalidOperationException()));
+        Assert.Equal("concurrent", File.ReadAllText(path));
+        var fresh = Path.Combine(_root, "fresh.json");
+        ReportStore.Publish(fresh, stream => stream.Write("{}"u8));
+        Assert.Equal("{}", File.ReadAllText(fresh));
+    }
+
+    [Fact]
     public async Task CancellationExportsOnlyObservedRowsAndMarksTheSummary()
     {
         using var store = new ReportStore();

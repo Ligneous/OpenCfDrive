@@ -89,6 +89,23 @@ public sealed class ReportStore : IDisposable
         return new(count, page, rows);
     }
 
+    public void ExportFile(string path) => Publish(path, Export);
+
+    internal static void Publish(string path, Action<Stream> write)
+    {
+        var target = Path.GetFullPath(path);
+        if (File.Exists(target) || Directory.Exists(target)) throw new IOException("Destination exists.");
+        var pending = Path.Combine(Path.GetDirectoryName(target)!, $"{Guid.NewGuid():N}.partial");
+        using (var file = new FileStream(pending, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+            write(file);
+            file.Flush(flushToDisk: true);
+        }
+        // A failed write or a racing destination leaves only a clearly marked
+        // partial file. Never remove or replace a path that may have changed.
+        File.Move(pending, target, overwrite: false);
+    }
+
     public void Export(Stream destination)
     {
         var r = _report ?? throw new InvalidOperationException();
