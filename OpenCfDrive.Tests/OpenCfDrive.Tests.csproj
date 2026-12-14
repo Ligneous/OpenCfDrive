@@ -30,4 +30,9 @@
     <ProjectReference Include="..\OpenCfDrive.App\OpenCfDrive.App.csproj" />
   </ItemGroup>
 
+  <ItemGroup Condition="'$(AdoptionLab)' == 'true'">
+    <Compile Include="..\tests\Adoption\AdoptionContractTests.cs" />
+    <ProjectReference Include="..\tools\AdoptionProbe\AdoptionProbe.csproj" />
+  </ItemGroup>
+
 </Project>
