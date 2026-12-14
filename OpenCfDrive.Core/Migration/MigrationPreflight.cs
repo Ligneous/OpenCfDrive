@@ -287,7 +287,8 @@ public static class MigrationPreflight
                     if (observe && row.Finding is not (Finding.Unknown or Finding.Conflict))
                         row = row with { Finding = Finding.Unknown, Reason = row.Content == ContentEvidence.Unverified
                             ? "changed-or-incomplete-list" : "path-not-proven" };
-                    row = row with { Scope = !localComplete ? ScopeEvidence.Incomplete :
+                    row = row with { LocalStamp = left?.Snapshot, RemoteModified = right?.ModifiedTime,
+                        Scope = !localComplete ? ScopeEvidence.Incomplete :
                         observe ? ScopeEvidence.Observed : remoteComplete ? ScopeEvidence.Complete : ScopeEvidence.Incomplete };
                     if (left?.Directory != true && right?.IsDirectory != true)
                     {

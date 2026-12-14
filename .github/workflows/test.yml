@@ -46,7 +46,12 @@ jobs:
         shell: powershell
         env:
           ADOPTION_RUNNER: ${{ runner.environment }}
-        run: dotnet test OpenCfDrive.slnx -p:AdoptionLab=true --settings coverage.runsettings --logger trx --results-directory TestResults
+        run: |
+          dotnet test OpenCfDrive.slnx -p:AdoptionLab=true --settings coverage.runsettings --logger trx --results-directory TestResults
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path -LiteralPath $env:GITHUB_STEP_SUMMARY) {
+            Get-Content -LiteralPath $env:GITHUB_STEP_SUMMARY | Select-String '^Batch lab'
+          }
 
       - name: Verify pinned SDK requests against a loopback server
         working-directory: tools/KoofrContract

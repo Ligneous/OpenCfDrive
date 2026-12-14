@@ -43,6 +43,7 @@ internal sealed class TamperingServer : IDisposable
 
     /// <summary>The paths of the uploads that began, in order.</summary>
     public ConcurrentQueue<string> Uploads { get; } = new();
+    public ConcurrentQueue<string> DataMethods { get; } = new();
 
     /// <summary>Completes when a held upload is half way.</summary>
     public TaskCompletionSource Held { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -139,6 +140,7 @@ internal sealed class TamperingServer : IDisposable
         var request = context.Request;
         var path = Uri.UnescapeDataString(request.Url!.AbsolutePath);
         var body = new MemoryStream();
+        if (request.HttpMethod is "PUT" or "GET" or "DELETE") DataMethods.Enqueue(request.HttpMethod);
         if (request.HttpMethod == "PUT")
         {
             Uploads.Enqueue(path);

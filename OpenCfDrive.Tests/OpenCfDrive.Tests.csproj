@@ -33,6 +33,7 @@
 
   <ItemGroup Condition="'$(AdoptionLab)' == 'true'">
     <Compile Include="..\tests\Adoption\AdoptionContractTests.cs" />
+    <Compile Include="..\tests\Adoption\BatchContracts.cs" />
     <ProjectReference Include="..\tools\AdoptionProbe\AdoptionProbe.csproj" />
   </ItemGroup>
 

@@ -13,14 +13,14 @@ public static class Probe
     public static bool Hosted => Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true" &&
         Environment.GetEnvironmentVariable("ADOPTION_RUNNER") == "github-hosted";
 
-    // The converting process owns the connection. A callback is always a test failure.
+    // Reject all fetches except the explicit lifecycle read against a test backend.
     public sealed class Connection : IDisposable
     {
         private readonly CF_CALLBACK _callback;
         private readonly CF_CONNECTION_KEY _key;
         private int _fetches;
 
-        public Connection(string root)
+        public Connection(string root, Func<byte[]>? download = null)
         {
             _callback = new CF_CALLBACK((i, p) =>
             {
@@ -37,7 +37,23 @@ public static class Probe
                     ParamSize = 40, TransferData = new() { Offset = data.RequiredFileOffset, Length = data.RequiredLength,
                         CompletionStatus = unchecked((int)0xC0000001) }
                 };
-                CfApi.CfExecute(ref op, ref args);
+                var buffer = IntPtr.Zero;
+                try
+                {
+                    if (download != null)
+                    {
+                        var bytes = download();
+                        var length = checked((int)data.RequiredLength);
+                        if (length <= 0 || length > bytes.Length) throw new IOException();
+                        buffer = Marshal.AllocHGlobal(length);
+                        Marshal.Copy(bytes, checked((int)data.RequiredFileOffset), buffer, length);
+                        args.TransferData.Buffer = buffer;
+                        args.TransferData.CompletionStatus = 0;
+                    }
+                }
+                catch { args.TransferData.CompletionStatus = unchecked((int)0xC0000001); }
+                try { CfApi.CfExecute(ref op, ref args); }
+                finally { Marshal.FreeHGlobal(buffer); }
             });
             CF_CALLBACK_REGISTRATION[] callbacks =
             [
