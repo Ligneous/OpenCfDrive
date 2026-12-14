@@ -38,7 +38,13 @@ public sealed class PreflightScaleTests(ITestOutputHelper output) : IDisposable
                 { Name = $"d{i}", Path = $"d{i}", IsDirectory = true }).ToArray(), true)
             : new(Enumerable.Range(0, perFolder).Select(i => new CloudItem
                 { Name = $"i{i}", Path = $"{path}/i{i}", Size = 11 }).ToArray(), true));
-        var report = await MigrationPreflight.ScanAsync(_root, source, previewLimit: 16);
+        using var store = new ReportStore();
+        var report = await MigrationPreflight.ScanAsync(_root, source, store.Append, previewLimit: 16);
+        store.Finish(report);
+        var last = store.Read(Finding.RemoteOnly, "", long.MaxValue);
+        Assert.Equal(report.Entries, last.Total);
+        var needle = $"d0/i{perFolder - 1}";
+        Assert.Equal(needle, Assert.Single(store.Read(null, needle, 0).Rows).RemotePath);
         var files = (long)folders * perFolder;
         Assert.Equal(files, report.RemoteFiles);
         Assert.Equal(folders, report.RemoteDirectories);

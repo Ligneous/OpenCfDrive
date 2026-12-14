@@ -1,3 +1,4 @@
+using Microsoft.Data.Sqlite;
 using OpenCfDrive.App;
 using OpenCfDrive.Core.Migration;
 
@@ -9,9 +10,9 @@ internal sealed class PreviewForm : Form
     private static readonly string[] Categories =
         ["Identical", "Different", "Local only", "Remote only", "Conflict", "Unknown", "Paired folders"];
     private readonly ComboBox _library = Choice("Local library", "Working copy", "Archive");
-    private readonly ComboBox _folder = Choice("Remote folder", "Sample / Documents", "Sample / Missing page", "Sample / Large catalog");
+    private readonly ComboBox _folder = Choice("Remote folder", "Sample / Documents", "Sample / Missing page", "Sample / Large catalog", "Sample / Unverified list");
     private readonly ComboBox _filter = Choice("Finding", ["All findings", .. Categories]);
-    private readonly TextBox _search = new() { AccessibleName = "Search preview", PlaceholderText = "Search paths or reasons", Dock = DockStyle.Fill };
+    private readonly TextBox _search = new() { AccessibleName = "Search all findings", PlaceholderText = "Search paths or reasons", Dock = DockStyle.Fill };
     private readonly Button _start = Theme.Button("Start scan");
     private readonly Button _cancel = Theme.Button("Cancel");
     private readonly Button _previous = Theme.Button("Previous");
@@ -37,8 +38,11 @@ internal sealed class PreviewForm : Form
     private readonly Font _heading = Theme.Heading(SystemFonts.MessageBoxFont!);
     private CancellationTokenSource? _active;
     private bool _closing;
-    private PreflightReport? _report;
-    private int _page;
+    private readonly Button _export = Theme.Button("Export JSON");
+    private ReportStore? _store;
+    private long _page;
+    private long _request;
+    internal Task PageReady { get; private set; } = Task.CompletedTask;
 
     public PreviewForm()
     {
@@ -88,13 +92,13 @@ internal sealed class PreviewForm : Form
         };
         _grid.DefaultCellStyle.WrapMode = DataGridViewTriState.True;
         _grid.DefaultCellStyle.Padding = new Padding(4, 3, 4, 3);
-        foreach (var (label, width) in new[] { ("Finding", 18), ("Local path", 26), ("Remote path", 26), ("Reason", 30) })
+        foreach (var (label, width) in new[] { ("Finding", 18), ("Local path", 26), ("Remote path", 26), ("Content", 16), ("Scope", 16), ("Reason", 24) })
             _grid.Columns.Add(new DataGridViewTextBoxColumn
             {
                 HeaderText = label, FillWeight = width, SortMode = DataGridViewColumnSortMode.NotSortable
             });
         Add(_grid, fill: true);
-        Add(Bar((_pageInfo, 100), (_previous, 0), (_next, 0)));
+        Add(Bar((_pageInfo, 100), (_export, 0), (_previous, 0), (_next, 0)));
         Controls.Add(layout);
         Load += (_, _) => FitLayout(layout, initial: true);
         DpiChanged += (_, _) => BeginInvoke(() => FitLayout(layout, initial: false));
@@ -106,6 +110,7 @@ internal sealed class PreviewForm : Form
         _next.Click += (_, _) => ShowPage(_page + 1);
         _previous.Click += (_, _) => ShowPage(_page - 1);
         _start.Click += async (_, _) => await ScanAsync();
+        _export.Click += (_, _) => Export();
         _cancel.Click += (_, _) => CancelScan();
         ResetResults();
     }
@@ -148,7 +153,13 @@ internal sealed class PreviewForm : Form
 
     private void ResetResults()
     {
-        _report = null;
+        Interlocked.Increment(ref _request);
+        _export.Enabled = false;
+        if (_store is { } old)
+        {
+            _store = null;
+            lock (old) old.Dispose();
+        }
         _status.ForeColor = SystemColors.ControlText;
         _status.Text = "Choose two samples to compare.";
         _reuse.Text = "Verified reusable   —";
@@ -189,11 +200,15 @@ internal sealed class PreviewForm : Form
         clock.Start();
         try
         {
-            var report = await Samples.ScanAsync((Library)_library.SelectedIndex, (Folder)_folder.SelectedIndex, latest, stop.Token);
+            _store = new ReportStore();
+            var report = await Samples.ScanAsync((Library)_library.SelectedIndex, (Folder)_folder.SelectedIndex,
+                latest, stop.Token, _store.Append);
+            _store.Finish(report);
             clock.Stop();
             Display(report);
+            await PageReady;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or SqliteException)
         {
             ResetResults();
             _status.ForeColor = Theme.Problem;
@@ -228,44 +243,94 @@ internal sealed class PreviewForm : Form
         base.OnFormClosing(e);
     }
 
-    internal void Display(PreflightReport report)
+    private void Display(PreflightReport report)
     {
-        _report = report;
+        _export.Enabled = true;
         var state = report.Cancelled ? "Cancelled" : report.Limited ? "Limit reached" : "Incomplete";
         _status.ForeColor = report.Partial ? Theme.Busy : SystemColors.ControlText;
         _status.Text = report.Partial
             ? $"{state} — partial totals only. Incomplete scopes {report.IncompleteScopes:N0} · Unscanned folders {report.UnscannedDirectories:N0}"
-            : "Inventory complete. Review conflicts and unknowns before drawing conclusions.";
-        _reuse.Text = $"Verified reusable   {report.ReusableBytes:N0} B";
+            : "Lists complete. Review unresolved files. No action is authorized.";
+        _reuse.Text = $"Verified reusable   {report.ReusableBytes:N0} B    ·    Matched   {report.MatchedFiles:N0} files / {report.MatchedBytes:N0} B    ·    Uncertain local   {report.UncertainLocalBytes:N0} B";
         _totals.Text = Totals(report.LocalFiles, report.LocalDirectories, report.RemoteFiles,
-            report.RemoteDirectories, report.BytesHashed);
+            report.RemoteDirectories, report.BytesHashed) +
+            $"     ·     Known local / remote   {report.LocalBytes:N0} / {report.RemoteBytes:N0} B";
         _counts.Text = string.Join("   ·   ", report.Counts.Select(x => $"{Categories[(int)x.Key]} {x.Value:N0}"));
         ShowPage(0);
     }
 
-    internal void ShowPage(int page)
+    internal void ShowPage(long page) => PageReady = LoadPageAsync(page);
+
+    private async Task LoadPageAsync(long page)
     {
+        var request = Interlocked.Increment(ref _request);
         _grid.Rows.Clear();
-        var query = _search.Text.Trim();
-        bool Match(string? text) => text?.Contains(query, StringComparison.OrdinalIgnoreCase) == true;
-        var rows = _report?.Rows.Where(r =>
-            (_filter.SelectedIndex == 0 || (int)r.Finding == _filter.SelectedIndex - 1) &&
-            (Match(r.LocalPath) || Match(r.RemotePath) || Match(r.Reason.Replace('-', ' ')))).ToArray() ?? [];
-        var last = Math.Max(0, (rows.Length - 1) / PageSize);
-        _page = Math.Clamp(page, 0, last);
+        _previous.Enabled = _next.Enabled = false;
+        _pageInfo.Text = "";
+        if (_active != null && !_export.Enabled || _store is not { } store) return;
+        var query = _search.Text;
+        Finding? category = _filter.SelectedIndex == 0 ? null : (Finding)(_filter.SelectedIndex - 1);
+        _pageInfo.Text = "Searching all findings…";
+        ReportStore.Page? results;
+        try
+        {
+            results = await Task.Run(() =>
+            {
+                lock (store)
+                    return request == Volatile.Read(ref _request) ? store.Read(category, query, page, PageSize) : null;
+            });
+        }
+        catch (SqliteException)
+        {
+            if (_request == request) _pageInfo.Text = "Report unavailable.";
+            return;
+        }
+        if (request != _request || results == null || IsDisposed) return;
+        _page = results.Index;
         static string PathLabel(string? path) => path switch { null => "—", "" => "(root)", _ => path };
-        foreach (var row in rows.Skip(_page * PageSize).Take(PageSize))
-            _grid.Rows.Add(Categories[(int)row.Finding], PathLabel(row.LocalPath), PathLabel(row.RemotePath), row.Reason.Replace('-', ' '));
+        var rows = results.Rows.Select(row =>
+        {
+            var item = new DataGridViewRow();
+            item.CreateCells(_grid, Categories[(int)row.Finding], PathLabel(row.LocalPath), PathLabel(row.RemotePath),
+                row.Content, row.Scope, row.Reason.Replace('-', ' '));
+            return item;
+        }).ToArray();
+        if (rows.Length > 0) _grid.Rows.AddRange(rows);
+        var last = Math.Max(0, (results.Total - 1) / PageSize);
         _previous.Enabled = _page > 0;
         _next.Enabled = _page < last;
-        var scope = _report?.PreviewTruncated == true ? $"First {_report.Rows.Count:N0} of {_report.Entries:N0} only   ·   " : "";
-        _pageInfo.Text = scope + $"{rows.Length:N0} matches   ·   Page {_page + 1} of {last + 1}";
+        _pageInfo.Text = $"{results.Total:N0} matches   ·   Page {_page + 1} of {last + 1}";
+    }
+
+    private void Export()
+    {
+        if (_store is not { } store) return;
+        using var dialog = new SaveFileDialog
+        {
+            Title = "Save all sample findings including paths and hashes in a private, unsynced folder",
+            Filter = "JSON report|*.json", FileName = "sample-preflight.json", RestoreDirectory = true,
+            AddExtension = true, AddToRecent = false
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        try
+        {
+            // CreateNew fails on existing targets even if the dialog allowed replacement.
+            using (var file = new FileStream(dialog.FileName, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                lock (store) store.Export(file);
+            _pageInfo.Text = "All sample findings saved.";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SqliteException)
+        {
+            _pageInfo.Text = "Export failed. Discard any partial output and choose a new file.";
+        }
     }
 
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
+            Interlocked.Increment(ref _request);
+            if (_store is { } store) lock (store) store.Dispose();
             _title.Dispose();
             _heading.Dispose();
         }
