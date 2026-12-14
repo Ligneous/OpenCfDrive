@@ -24,6 +24,8 @@ Evaluate each direction and verified scope separately. Supply a positive baselin
 - Require review at inclusive action, byte or fraction thresholds, including combinations across split batches. Tests use example limits only. No production thresholds are set.
 - BelowThreshold only describes the supplied window. Existing conflict, preservation, identity and consistency checks still apply. A zero-initialized decision blocks.
 
+RiskWindow serializes in-process reservations against one fixed baseline and policy. Carry prior impact into each planning window. Duplicate operation IDs and changed baselines block. A hold cannot be cleared by submitting a smaller batch. This does not implement durable reservations across processes or restarts. Engine integration still requires a transaction around persisted window accounting and decisions.
+
 ## Integration order
 
 1. First harden incoming list validation. Inject missing arrays, malformed entries, duplicates, permissions, empty success, truncation and stale diffs. Require zero deletions, replacements, queue acknowledgements and state loss on uncertainty.

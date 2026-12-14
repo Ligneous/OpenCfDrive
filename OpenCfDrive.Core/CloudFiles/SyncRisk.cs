@@ -87,3 +87,36 @@ internal static class SyncRisk
         }
     }
 }
+
+/// <summary>One immutable planning scope and budget. A worker cannot pass a stale
+/// total. Hold stops further reservations until the caller rebuilds the entire plan.
+/// Reservation is accounting only and never grants permission to execute.</summary>
+internal sealed class RiskWindow(RiskLimits limits, long baselineItems, Impact carried)
+{
+    private readonly object _gate = new();
+    private readonly HashSet<Guid> _reserved = [];
+    private Impact _recent = carried;
+    private RiskAssessment? _held;
+
+    public RiskAssessment Reserve(Guid operation, SyncEvidence evidence, Impact proposed)
+    {
+        lock (_gate)
+        {
+            var assessment = SyncRisk.Evaluate(evidence, proposed, _recent, limits);
+            if (operation == Guid.Empty || evidence.BaselineItems != baselineItems || _reserved.Contains(operation))
+                assessment = assessment with
+                {
+                    Decision = RiskDecision.Block,
+                    Reasons = assessment.Reasons | RiskReason.StalePlan
+                };
+            if (_held is { } previous && assessment.Decision != RiskDecision.Block) return previous;
+            if (assessment.Decision == RiskDecision.BelowThreshold)
+            {
+                _reserved.Add(operation);
+                _recent = assessment.Window;
+            }
+            else _held = assessment;
+            return assessment;
+        }
+    }
+}

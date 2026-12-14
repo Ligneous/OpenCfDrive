@@ -71,4 +71,28 @@ public sealed class SyncRiskTests
         Assert.Equal(RiskDecision.Block, SyncRisk.Evaluate(huge, One with { Bytes = long.MaxValue }, One, Limits).Decision);
         Assert.Equal(RiskDecision.Block, SyncRisk.Evaluate(huge, One with { Moves = long.MaxValue }, default, Limits).Decision);
     }
+
+    [Fact]
+    public async Task WorkersCannotReserveAgainstTheSameStaleTotal()
+    {
+        var window = new RiskWindow(Limits, Healthy.BaselineItems, One with { Deletes = 5 });
+        var results = await Task.WhenAll(Enumerable.Range(0, 32).Select(_ =>
+            Task.Run(() => window.Reserve(Guid.NewGuid(), Healthy, One))));
+        Assert.Equal(4, results.Count(x => x.Decision == RiskDecision.BelowThreshold));
+        Assert.Equal(28, results.Count(x => x.Decision == RiskDecision.RequireReview));
+        Assert.Equal(RiskDecision.Block,
+            window.Reserve(Guid.NewGuid(), Healthy with { VersionsCurrent = false }, One).Decision);
+        Assert.Equal(RiskDecision.Block, window.Reserve(Guid.NewGuid(), Healthy, One).Decision);
+    }
+
+    [Fact]
+    public void CannotRecountAnOperationOrChangeTheBaseline()
+    {
+        var window = new RiskWindow(Limits, Healthy.BaselineItems, default);
+        var id = Guid.NewGuid();
+        Assert.Equal(RiskDecision.BelowThreshold, window.Reserve(id, Healthy, One).Decision);
+        Assert.Equal(RiskDecision.Block, window.Reserve(id, Healthy, One).Decision);
+        var other = new RiskWindow(Limits, Healthy.BaselineItems, default);
+        Assert.Equal(RiskDecision.Block, other.Reserve(Guid.NewGuid(), Healthy with { BaselineItems = 2 }, One).Decision);
+    }
 }
