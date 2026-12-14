@@ -791,7 +791,7 @@ public sealed class FileRecord
                 ? (Size, modified.ToUniversalTime())
                 : null;
 
-    internal static FileRecord FromReader(Microsoft.Data.Sqlite.SqliteDataReader reader) => new()
+    internal static FileRecord FromReader(Microsoft.Data.Sqlite.SqliteDataReader reader, bool? priorHydration = null) => new()
     {
         Id = reader.GetInt64(reader.GetOrdinal("Id")),
         RemotePath = reader.GetString(reader.GetOrdinal("RemotePath")),
@@ -799,7 +799,7 @@ public sealed class FileRecord
         FileIdentity = reader.GetString(reader.GetOrdinal("FileIdentity")),
         FileId = reader.GetInt64(reader.GetOrdinal("FileId")),
         IsPlaceholder = reader.GetInt64(reader.GetOrdinal("IsPlaceholder")) != 0,
-        IsHydrated = reader.GetInt64(reader.GetOrdinal("IsHydrated")) != 0,
+        IsHydrated = priorHydration ?? (reader.GetInt64(reader.GetOrdinal("IsHydrated")) != 0),
         InSync = reader.GetInt64(reader.GetOrdinal("InSync")) != 0,
         IsDirectory = reader.GetInt64(reader.GetOrdinal("IsDirectory")) != 0,
         Size = reader.GetInt64(reader.GetOrdinal("Size")),

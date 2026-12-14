@@ -151,6 +151,47 @@ public sealed class RecoveryActionTests
         Assert.Equal(4, f.Store.GetByRemotePath("d/x")!.Size);
     }
 
+    [Theory]
+    [InlineData("read")]
+    [InlineData("content")]
+    [InlineData("identity")]
+    [InlineData("release")]
+    public async Task FetchMayFinishWhileMovingButCannotHideDrift(string transition)
+    {
+        await using var f = new Fixture();
+        var db = f.Store;
+        db.UpsertFile("d/x", f.Sentinel, "d/x", 1, true, false, 4, DateTimeOffset.UnixEpoch, true);
+        if (transition == "release") db.MarkHydrated("d/x");
+        var target = Path.Combine(f.Root, "new");
+        var rows = db.GetTree("d");
+        var notification = db.AddPendingChange(PendingChangeKind.Rename, "d", f.Folder, target);
+        var plan = db.ReserveImpact(GuardDirection.Outgoing, GuardSource.Sync, new(0, 0, rows.Count, 0, 0),
+            2, RiskReason.None, null, DateTimeOffset.UtcNow, plan: new(rows, [notification]),
+            mutation: new("new", SqliteMetadataStore.Evidence(rows)));
+        var callback = new SqliteMetadataStore(db.DbPath);
+        callback.MarkHydrated("d/x");
+        if (transition == "content") Execute(f, "UPDATE Files SET Size=5 WHERE RemotePath='d/x'");
+        if (transition == "identity") Execute(f, "UPDATE Files SET FileId=2 WHERE RemotePath='d/x'");
+        if (transition == "release") callback.MarkDehydrated("d/x");
+        Assert.Throws<InvalidOperationException>(() => callback.ReadPlan(plan.Id));
+        void Settle() => db.SettleMutation(plan.Id, MutationResult.Accepted, "ack",
+            move: new("d", "new", target, f.Folder));
+        if (transition == "read")
+        {
+            Settle();
+            Assert.True(db.GetByRemotePath("new/x")!.IsHydrated);
+            Assert.Empty(db.GetPendingChanges());
+            Assert.Null(db.PendingHold());
+        }
+        else
+        {
+            Assert.Throws<InvalidOperationException>(Settle);
+            Assert.NotNull(db.GetByRemotePath("d/x"));
+            Assert.Single(db.GetPendingChanges());
+            Assert.NotNull(db.PendingHold());
+        }
+    }
+
     private static SqliteMetadataStore Journal(Fixture f) =>
         SqliteMetadataStore.OpenPrimary(f.Store.DbPath, f.Store.DbPath + ".alternate", () => false);
 

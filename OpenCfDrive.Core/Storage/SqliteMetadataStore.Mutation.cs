@@ -44,7 +44,7 @@ public sealed partial class SqliteMetadataStore
             if (move != null)
             {
                 if (result != MutationResult.Accepted || replacement != null) throw ChangedPlan();
-                var plan = ReadPlan(command, id);
+                var plan = ReadPlan(command, id, settlingMove: true);
                 command.CommandText = "SELECT Target FROM GuardMutation WHERE Plan=$plan;";
                 if (!Equals(command.ExecuteScalar(), Evidence(move.Target)) || plan.Impact.Moves != plan.Steps.Count ||
                     plan.Steps.Count == 0 || plan.Steps.Any(s => s.Phase != StepPhase.Dispatching)) throw ChangedPlan();

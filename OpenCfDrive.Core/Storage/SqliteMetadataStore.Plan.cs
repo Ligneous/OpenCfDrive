@@ -113,7 +113,7 @@ public sealed partial class SqliteMetadataStore
         return ReadPlan(command, id);
     }
 
-    private static HeldPlan ReadPlan(SqliteCommand command, long id)
+    private static HeldPlan ReadPlan(SqliteCommand command, long id, bool settlingMove = false)
     {
         command.Parameters.AddWithValue("$plan", id);
         command.CommandText = """
@@ -140,7 +140,15 @@ public sealed partial class SqliteMetadataStore
             {
                 if (row["Id"] is DBNull) throw ChangedPlan();
                 var file = FileRecord.FromReader(row);
-                if (!Equals(Evidence(file), row["Evidence"])) throw ChangedPlan();
+                if (!Equals(Evidence(file), row["Evidence"]))
+                {
+                    // FETCH_DATA releases the move gate once the read has begun.
+                    // Its completion can mark the same version hydrated during
+                    // the RC move. Match every other field of the original row.
+                    if (!settlingMove || !file.IsHydrated || !file.IsPlaceholder || file.IsDirectory ||
+                        !Equals(Evidence(FileRecord.FromReader(row, priorHydration: false)), row["Evidence"]))
+                        throw ChangedPlan();
+                }
                 steps.Add(new(file, (StepPhase)row.GetInt32(row.GetOrdinal("Phase"))));
             }
         }
