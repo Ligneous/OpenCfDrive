@@ -69,6 +69,25 @@ public sealed partial class RcloneRcClient : IDisposable
 
     internal string? BackendStamp { get; private set; }
 
+    internal async Task<bool> ConfirmsMissingDirectoryAsync(string remotePath, string path, CancellationToken token)
+    {
+        var (fs, prefix) = SplitRemote(remotePath);
+        var remote = prefix.Length == 0 ? path : prefix + "/" + path;
+        var opt = ListingOpt(new ListingOptions(WithTimes: false), false);
+        using var body = new StringContent(JsonSerializer.Serialize(new { fs, remote, opt }), System.Text.Encoding.UTF8, "application/json");
+        using var response = await _httpClient.PostAsync($"{_rcUrl}/operations/list", body, token).ConfigureAwait(false);
+        if (response.StatusCode != System.Net.HttpStatusCode.NotFound) return false;
+        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token).ConfigureAwait(false));
+        var obj = doc.RootElement;
+        return obj.ValueKind == JsonValueKind.Object &&
+            obj.EnumerateObject().Select(p => p.Name).Distinct().Count() == obj.GetPropertyCount() &&
+            obj.TryGetProperty("error", out var error) && error.GetString() == "directory not found" &&
+            obj.TryGetProperty("status", out var status) && status.GetInt32() == 404 &&
+            obj.TryGetProperty("path", out var route) && route.GetString() == "operations/list" &&
+            obj.TryGetProperty("input", out var input) && input.GetProperty("fs").GetString() == fs &&
+            input.GetProperty("remote").GetString() == remote;
+    }
+
     public static (string Fs, string Remote) SplitRemote(string remotePath)
     {
         var value = remotePath.Trim();
@@ -798,6 +817,12 @@ public sealed partial class RcloneRcClient : IDisposable
     /// A directory that still holds files is left alone, so this never
     /// deletes anything the client has not seen. Missing paths are fine.
     /// </summary>
+    internal async Task TryRemoveOneDirectoryAsync(string fs, string remote)
+    {
+        try { await PostAsync("operations/rmdir", new { fs, remote }, default).ConfigureAwait(false); }
+        catch (InvalidOperationException) { /* Missing or nonempty. No recursive fallback. */ }
+    }
+
     public async Task RemoveEmptyDirectoriesAsync(string fs, string remoteDirectory, CancellationToken cancellationToken = default)
     {
         try
@@ -811,10 +836,10 @@ public sealed partial class RcloneRcClient : IDisposable
         }
     }
 
-    internal async Task RequestRemovalAsync(string fs, string remote, bool emptyDirectories)
+    internal async Task RequestRemovalAsync(string fs, string remote, bool emptyDirectories, bool recursive = false)
     {
-        object payload = emptyDirectories ? new { fs, remote, leaveRoot = false } : new { fs, remote };
-        var method = emptyDirectories ? "rmdirs" : "deletefile";
+        object payload = emptyDirectories && recursive ? new { fs, remote, leaveRoot = false } : new { fs, remote };
+        var method = emptyDirectories ? (recursive ? "rmdirs" : "rmdir") : "deletefile";
         using var body = new StringContent(JsonSerializer.Serialize(payload), System.Text.Encoding.UTF8, "application/json");
         using var response = await _httpClient.PostAsync($"{_rcUrl}/operations/{method}", body).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)

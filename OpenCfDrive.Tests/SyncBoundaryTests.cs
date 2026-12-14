@@ -134,6 +134,7 @@ public sealed class SyncBoundaryTests
         var problems = new List<string>();
         f.Engine.ProblemReported += problems.Add;
         var sending = f.Engine.SendLocalChangesAsync(default);
+        await f.Reply("list", """{"list":[]}""");
         await f.Reply("movefile", """{"error":"403 Forbidden"}""", 500);
         await f.Reply("stat", retained ?
             """{"item":{"Path":"d/x","Name":"x","Size":4,"IsDir":false,"ModTime":"1970-01-01T00:00:00Z"}}""" :
@@ -155,6 +156,50 @@ public sealed class SyncBoundaryTests
     }
 
     [Fact]
+    public async Task ParallelWriteReservationsCountBeforeEitherReceiptArrives()
+    {
+        await using var f = new Fixture();
+        f.Seed();
+        var row = f.Store.GetByRemotePath("d/x")!;
+        GuardReceipt Reserve() => f.Store.ReserveImpact(GuardDirection.Outgoing, GuardSource.Sync,
+            new Impact(0, 1, 0, 0, 4), 100, RiskReason.None, new RiskLimits(2, 10000, 10000),
+            DateTimeOffset.UtcNow, plan: new([row], []), mutation: new(row.RemotePath, SqliteMetadataStore.Evidence(row)));
+        var first = Reserve();
+        Assert.Equal(GuardState.Executing, first.State);
+        Assert.Equal(first, new SqliteMetadataStore(f.Store.DbPath).PendingHold());
+        var second = Reserve();
+        Assert.Equal(GuardState.Review, second.State);
+        f.Store.SettleMutation(first.Id, MutationResult.Accepted, "receipt");
+        Assert.Equal(second, f.Store.PendingHold());
+        Assert.Throws<InvalidOperationException>(() => f.Store.SettleMutation(first.Id, MutationResult.Accepted, "again"));
+        Assert.Single(f.Store.GetPendingChanges());
+    }
+
+    [Fact]
+    public async Task LostOverwriteReplyCannotEnterTheResendLoop()
+    {
+        await using var f = new Fixture();
+        File.WriteAllText(f.Sentinel, "replacement");
+        f.Store.UpsertFile("d/x", f.Sentinel, "d/x", 0, true, false, 4, DateTimeOffset.UnixEpoch, true);
+        var upload = f.Engine.UploadAsync(f.Sentinel);
+        const string version = """{"item":{"Path":"d/x","Name":"x","Size":4,"IsDir":false,"ModTime":"1970-01-01T00:00:00Z"}}""";
+        await f.Reply("stat", version);
+        await f.Reply("stat", """{"item":null}""");
+        var reopened = new SqliteMetadataStore(f.Store.DbPath);
+        var hold = Assert.IsType<GuardReceipt>(reopened.PendingHold());
+        var plan = reopened.ReadPlan(hold.Id);
+        Assert.Equal(1, plan.Impact.Overwrites);
+        Assert.Equal(StepPhase.Dispatching, Assert.Single(plan.Steps).Phase);
+        await f.Reply("uploadfile", "{}", 503);
+        await f.Reply("stat", version);
+        await Assert.ThrowsAnyAsync<IOException>(() => upload.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(hold, reopened.PendingHold());
+        Assert.Equal("replacement", File.ReadAllText(f.Sentinel));
+        Assert.Equal(4, reopened.GetByRemotePath("d/x")!.Size);
+        await Assert.ThrowsAnyAsync<IOException>(() => f.Engine.SendLocalChangesAsync(default));
+    }
+
+    [Fact]
     public async Task FailedRenameKeepsItsJournalAndLocalContent()
     {
         await using var f = new Fixture();
@@ -164,8 +209,14 @@ public sealed class SyncBoundaryTests
         f.Store.AddPendingChange(PendingChangeKind.Rename, "d/x", f.Sentinel, target);
         f.Engine.LoadPendingOperations();
         var sending = f.Engine.SendLocalChangesAsync(default);
+        await f.Reply("list", """{"list":[]}""");
         await f.Reply("movefile", "{}", 500);
         await Assert.ThrowsAsync<InvalidOperationException>(() => sending.WaitAsync(TimeSpan.FromSeconds(5)));
+        var reopened = new SqliteMetadataStore(f.Store.DbPath);
+        var plan = reopened.ReadPlan(reopened.PendingHold()!.Id);
+        Assert.Equal(1, plan.Impact.Moves);
+        Assert.Equal(target, Assert.Single(plan.Queue).NewLocalPath);
+        await Assert.ThrowsAnyAsync<IOException>(() => f.Engine.SendLocalChangesAsync(default));
         Assert.Single(f.Store.GetPendingChanges());
         Assert.NotNull(f.Store.GetByRemotePath("d/x"));
         Assert.Equal("safe", File.ReadAllText(target));

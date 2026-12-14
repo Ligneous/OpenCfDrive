@@ -17,6 +17,9 @@ public sealed partial class CloudSyncEngine
         using var stream = new FileStream(ManagedConfigPath, FileMode.Open, FileAccess.Read, FileShare.Read);
         return Convert.ToHexString(SHA256.HashData(stream));
     }
+
+    private FileStream ExclusivePlan() =>
+        new(_store.DbPath + ".plan-lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
     private readonly HashSet<long> _replayed = [];
     internal RiskLimits? ReviewPolicy { get; init; }
 
@@ -146,12 +149,18 @@ public sealed partial class CloudSyncEngine
         var proposed = new Impact(records.Count - replacements, replacements, 0, 0, bytes);
         var check = _store.ReserveImpact(GuardDirection.Outgoing, GuardSource.Sync, proposed, baseline,
             faults, ReviewPolicy, DateTimeOffset.UtcNow, preview: true,
-            filesAtRisk: records.Values.Count(r => !r.IsDirectory));
-        if (check.State != GuardState.Executing) throw new SyncHeldException();
+            filesAtRisk: records.Values.Count(r => !r.IsDirectory),
+            plan: new(records.Values, plan.Deletes.SelectMany(d => d.From).Concat(plan.Moves.SelectMany(m => m.From))
+                .Select(c => c.JournalId)));
+        if (check.State != GuardState.Executing)
+        {
+            ReportProblem("Pending operations require review.");
+            throw new SyncHeldException();
+        }
     }
 
-    // Incoming checks are a preview only. Do not claim that a deferred
-    // replacement or preservation of a conflict copy actually deleted bytes.
+    // Charge an attempted application, never claim it deleted bytes. A retry
+    // is a fresh exposure even if the prior attempt preserved a conflict.
     private void CheckIncoming(DirectoryDiff diff)
     {
         var records = new Dictionary<long, FileRecord>();
@@ -174,8 +183,8 @@ public sealed partial class CloudSyncEngine
         var check = _store.ReserveImpact(GuardDirection.Incoming, GuardSource.Sync,
             new Impact(deletes, diff.Changed.Count, 0, 0, bytes), _store.TrackedCount(),
             RootCurrent() ? RiskReason.None : RiskReason.RootUnverified, ReviewPolicy,
-            DateTimeOffset.UtcNow, preview: true);
-        if (check.State != GuardState.Executing) throw new SyncHeldException();
+            DateTimeOffset.UtcNow, chargeAttempt: true);
+        if (check.State != GuardState.Attempted) throw new SyncHeldException();
     }
 
     private (List<string> Files, List<string> Folders) InspectSubtree(string root)
@@ -228,6 +237,23 @@ public sealed partial class CloudSyncEngine
         return true;
     }
 
+    private async Task CheckMoveDestinationAsync(string source, string target)
+    {
+        RequireHealthyScope();
+        var path = target.TrimEnd('/');
+        var slash = path.LastIndexOf('/');
+        try
+        {
+            var items = await _rc!.ListDirectoryAsync(_remote, slash < 0 ? "" : path[..slash],
+                new Services.ListingOptions(WithTimes: false)).ConfigureAwait(false);
+            if (items.Any(i => i.Path != source.TrimEnd('/') &&
+                string.Equals(i.Path.Normalize(), path.Normalize(), StringComparison.OrdinalIgnoreCase)))
+                throw new SyncHeldException();
+            RequireHealthyScope();
+        }
+        catch (Exception error) { throw new SyncHeldException(error); }
+    }
+
     private async Task PropagateDeletionAsync(string remotePath, IReadOnlyList<LocalChange> from, bool moveOut)
     {
         if (IsServerDelete(remotePath)) return;
@@ -235,6 +261,8 @@ public sealed partial class CloudSyncEngine
         if (relative.Length == 0 || !relative.Split('/').All(Migration.MigrationPreflight.ValidName))
             throw new SyncHeldException();
 
+        using var lease = ExclusivePlan();
+        RequireHealthyScope();
         var single = _store.GetByRemotePath(relative);
         var tree = _store.GetTree(relative);
         // Never delete an unknown remote object. A late duplicate notification
@@ -265,7 +293,8 @@ public sealed partial class CloudSyncEngine
             moveOut ? GuardSource.MoveOut : GuardSource.Sync;
         var baseline = _store.TrackedCount();
         var receipt = _store.ReserveImpact(GuardDirection.Outgoing, source, impact, baseline,
-            faults, ReviewPolicy, DateTimeOffset.UtcNow, filesAtRisk: rows.Count(r => !r.IsDirectory));
+            faults, ReviewPolicy, DateTimeOffset.UtcNow, filesAtRisk: rows.Count(r => !r.IsDirectory),
+            plan: new(rows, from.Select(c => c.JournalId)));
         if (receipt.State != GuardState.Executing) throw new SyncHeldException();
 
         long finished = 0;
@@ -282,6 +311,7 @@ public sealed partial class CloudSyncEngine
                 if (DiffersFromServer(row, server))
                 {
                     // Preserve the newer server copy. The next listing restores it.
+                    _store.Advance(receipt.Id, row, StepPhase.Prepared, StepPhase.Preserved);
                     preserved = true;
                 }
                 else
@@ -293,7 +323,10 @@ public sealed partial class CloudSyncEngine
                     var (fs, file) = ResolveRemoteFile(row.RemotePath);
                     try
                     {
+                        _store.Advance(receipt.Id, row, StepPhase.Prepared, StepPhase.Dispatching);
+                        if (!ConfirmAbsent(relative)) throw new SyncHeldException();
                         await _rc.RequestRemovalAsync(fs, file, emptyDirectories: false).ConfigureAwait(false);
+                        _store.Advance(receipt.Id, row, StepPhase.Dispatching, StepPhase.Applied);
                     }
                     catch (UnauthorizedAccessException) when (!folder)
                     {
@@ -311,6 +344,8 @@ public sealed partial class CloudSyncEngine
                 _store.RecordProgress(receipt.Id, ++finished, GuardState.Executing);
             }
 
+            var directories = rows.Where(r => r.IsDirectory).ToList();
+            var removed = false;
             if (folder && !preserved && _remoteKeepsEmptyFolders)
             {
                 if (!ConfirmAbsent(relative)) throw new SyncHeldException();
@@ -327,9 +362,19 @@ public sealed partial class CloudSyncEngine
                     for (int i = suffix.IndexOf('/'); i >= 0; i = suffix.IndexOf('/', i + 1))
                         expected.Add(suffix[..i]);
                 }
-                if (await OnlyKnownEmptyFoldersAsync(relative, expected).ConfigureAwait(false) && ConfirmAbsent(relative))
-                    await _rc.RequestRemovalAsync(fs, directory, emptyDirectories: true).ConfigureAwait(false);
+                var nested = expected.Count != 0;
+                if (await OnlyKnownEmptyFoldersAsync(relative, expected).ConfigureAwait(false))
+                {
+                    foreach (var dir in directories)
+                        _store.Advance(receipt.Id, dir, StepPhase.Prepared, StepPhase.Dispatching);
+                    if (!ConfirmAbsent(relative)) throw new SyncHeldException();
+                    await _rc.RequestRemovalAsync(fs, directory, emptyDirectories: true, recursive: nested).ConfigureAwait(false);
+                    removed = true;
+                }
             }
+            foreach (var dir in directories)
+                _store.Advance(receipt.Id, dir, removed ? StepPhase.Dispatching : StepPhase.Prepared,
+                    removed ? StepPhase.Applied : StepPhase.Preserved);
 
             if (!ConfirmAbsent(relative)) throw new SyncHeldException();
             _store.FinishDeletion(receipt.Id, rows);

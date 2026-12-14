@@ -133,6 +133,25 @@ public sealed partial class SqliteMetadataStore
                 Decision INTEGER NOT NULL, Reasons INTEGER NOT NULL, State INTEGER NOT NULL, Finished INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_guard_stamp ON SyncGuard(Stamp);
+            CREATE TABLE IF NOT EXISTS GuardItem (
+                Plan INTEGER NOT NULL, ObjectId INTEGER NOT NULL, Evidence TEXT NOT NULL,
+                Phase INTEGER NOT NULL, PRIMARY KEY(Plan,ObjectId)
+            );
+            CREATE TABLE IF NOT EXISTS GuardQueue (
+                Plan INTEGER NOT NULL, Notification INTEGER NOT NULL, Evidence TEXT NOT NULL,
+                PRIMARY KEY(Plan,Notification)
+            );
+            CREATE TABLE IF NOT EXISTS GuardContext (
+                Plan INTEGER PRIMARY KEY, Binding TEXT NOT NULL, Policy TEXT NOT NULL,
+                Revision INTEGER NOT NULL DEFAULT 0, Approved INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS GuardMutation (
+                Plan INTEGER PRIMARY KEY, Target TEXT NOT NULL, Expected TEXT NOT NULL,
+                Result TEXT, Observed TEXT
+            );
+            CREATE TABLE IF NOT EXISTS OmissionCheck (
+                Folder TEXT PRIMARY KEY, Evidence TEXT NOT NULL, Checked INTEGER NOT NULL, Stamp INTEGER NOT NULL
+            );
 
             CREATE TABLE IF NOT EXISTS PendingChanges (
                 Id INTEGER PRIMARY KEY AUTOINCREMENT,

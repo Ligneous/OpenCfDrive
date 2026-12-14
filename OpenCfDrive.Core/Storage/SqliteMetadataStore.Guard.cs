@@ -5,7 +5,7 @@ namespace OpenCfDrive.Core.Storage;
 
 internal enum GuardDirection { Incoming, Outgoing }
 internal enum GuardSource { Sync, Replay, MoveOut, Explicit, BackendFailure }
-internal enum GuardState { Executing, Completed, Blocked, Review, Uncertain, Partial, Refused }
+internal enum GuardState { Executing, Completed, Blocked, Review, Uncertain, Partial, Refused, Attempted }
 
 internal sealed record GuardReceipt(long Id, GuardDirection Direction, GuardState State,
     RiskDecision Decision, RiskReason Reasons, long Completed);
@@ -39,25 +39,31 @@ public sealed partial class SqliteMetadataStore
         return Equals(command.ExecuteScalar(), scope);
     }
 
-    private static GuardReceipt? PendingHold(SqliteCommand command)
+    private static GuardReceipt? PendingHold(SqliteCommand command, SqliteMetadataStore? owner = null)
     {
         command.CommandText = """
             SELECT Id, Direction, State, Decision, Reasons, Finished FROM SyncGuard
-            WHERE State NOT IN ($done,$refused) ORDER BY Id LIMIT 1;
+            WHERE State NOT IN ($done,$refused,$attempt) ORDER BY Id;
             """;
         command.Parameters.AddWithValue("$done", (int)GuardState.Completed);
+        command.Parameters.AddWithValue("$attempt", (int)GuardState.Attempted);
         command.Parameters.AddWithValue("$refused", (int)GuardState.Refused);
         using var row = command.ExecuteReader();
-        return row.Read() ? new(row.GetInt64(0), (GuardDirection)row.GetInt32(1),
-            (GuardState)row.GetInt32(2), (RiskDecision)row.GetInt32(3),
-            (RiskReason)row.GetInt32(4), row.GetInt64(5)) : null;
+        while (row.Read())
+        {
+            var id = row.GetInt64(0);
+            if (owner?._activeWrites.ContainsKey(id) == true) continue;
+            return new(id, (GuardDirection)row.GetInt32(1), (GuardState)row.GetInt32(2),
+                (RiskDecision)row.GetInt32(3), (RiskReason)row.GetInt32(4), row.GetInt64(5));
+        }
+        return null;
     }
 
     internal GuardReceipt? PendingHold()
     {
         using var db = Open();
         using var command = db.CreateCommand();
-        return PendingHold(command);
+        return PendingHold(command, this);
     }
 
     // Shown by the existing service status and troubleshooting views. Do
@@ -116,23 +122,29 @@ public sealed partial class SqliteMetadataStore
     }
 
     internal GuardReceipt ReserveImpact(GuardDirection direction, GuardSource source, Impact proposed,
-        long baseline, RiskReason faults, RiskLimits? policy, DateTimeOffset now, bool preview = false, int filesAtRisk = 0)
+        long baseline, RiskReason faults, RiskLimits? policy, DateTimeOffset now, bool preview = false, int filesAtRisk = 0,
+        GuardPlan? plan = null, bool chargeAttempt = false, Mutation? mutation = null)
     {
         using var db = OpenGuard();
         using var transaction = db.BeginTransaction(deferred: false);
         using var command = db.CreateCommand();
         command.Transaction = transaction;
-        if (PendingHold(command) != null)
+        if (PendingHold(command, this) != null)
             throw new InvalidOperationException("An earlier operation needs reconciliation.");
 
         // Completed exposure remains charged for a rolling interval. Count
         // future rows too if the clock moved back. Outstanding work never expires.
         command.CommandText = """
-            DELETE FROM SyncGuard WHERE State IN ($done,$refused) AND Stamp < $retention;
+            DELETE FROM SyncGuard WHERE State IN ($done,$refused,$attempt) AND Stamp < $retention;
+            DELETE FROM GuardItem WHERE Plan NOT IN (SELECT Id FROM SyncGuard);
+            DELETE FROM GuardQueue WHERE Plan NOT IN (SELECT Id FROM SyncGuard);
+            DELETE FROM GuardContext WHERE Plan NOT IN (SELECT Id FROM SyncGuard);
+            DELETE FROM GuardMutation WHERE Plan NOT IN (SELECT Id FROM SyncGuard);
             SELECT Deletes, Overwrites, Moves, Releases, Bytes FROM SyncGuard
-            WHERE Direction=$direction AND Stamp >= $start AND State=$done;
+            WHERE Direction=$direction AND (State=$running OR (Stamp >= $start AND State IN ($done,$attempt)));
             """;
         command.Parameters.AddWithValue("$direction", (int)direction);
+        command.Parameters.AddWithValue("$running", (int)GuardState.Executing);
         command.Parameters.AddWithValue("$retention", now.AddDays(-7).ToUnixTimeMilliseconds());
         command.Parameters.AddWithValue("$start", now.AddHours(-1).ToUnixTimeMilliseconds());
         Impact recent = default;
@@ -164,6 +176,7 @@ public sealed partial class SqliteMetadataStore
         };
         if (preview && state == GuardState.Executing)
             return new(0, direction, state, assessment.Decision, assessment.Reasons, 0);
+        if (chargeAttempt && state == GuardState.Executing) state = GuardState.Attempted;
         command.CommandText = """
             INSERT INTO SyncGuard(Stamp,Direction,Source,Deletes,Overwrites,Moves,Releases,Bytes,
                 Decision,Reasons,State,Finished)
@@ -181,7 +194,15 @@ public sealed partial class SqliteMetadataStore
         command.Parameters.AddWithValue("$reason", (int)assessment.Reasons);
         command.Parameters.AddWithValue("$state", (int)state);
         var id = (long)command.ExecuteScalar()!;
-        transaction.Commit();
+        if (plan != null) SavePlan(command, id, plan, policy);
+        if (mutation != null && state == GuardState.Executing)
+            SaveMutation(command, id, mutation);
+        try { transaction.Commit(); }
+        catch
+        {
+            _activeWrites.TryRemove(id, out _);
+            throw;
+        }
         return new(id, direction, state, assessment.Decision, assessment.Reasons, 0);
     }
 
@@ -216,6 +237,9 @@ public sealed partial class SqliteMetadataStore
         command.Parameters.AddWithValue("$running", (int)GuardState.Executing);
         command.Parameters.AddWithValue("$refused", (int)GuardState.Refused);
         if (command.ExecuteNonQuery() != 1) throw new InvalidOperationException("Stale receipt.");
+        command.CommandText = "UPDATE GuardItem SET Phase=$denied WHERE Plan=$id;";
+        command.Parameters.AddWithValue("$denied", (int)StepPhase.Refused);
+        command.ExecuteNonQuery();
         command.CommandText = "DELETE FROM PendingChanges WHERE Id=$id;";
         foreach (var id in pending)
         {
@@ -251,13 +275,14 @@ public sealed partial class SqliteMetadataStore
         command.Parameters.AddWithValue("$outgoing", (int)GuardDirection.Outgoing);
         command.Parameters.AddWithValue("$count", rows.Count);
         if (command.ExecuteNonQuery() != 1) throw new InvalidOperationException("Stale deletion receipt.");
+        AcknowledgePlan(command, id, rows);
         foreach (var row in rows)
         {
             command.Parameters.Clear();
             command.CommandText = """
                 DELETE FROM Files WHERE Id=$id AND RemotePath=$remote AND LocalPath=$local
                 AND FileId=$file AND FileIdentity=$identity AND Size=$size AND IsDirectory=$folder
-                AND Hash IS $hash AND ModifiedUtc IS $modified AND LocalSize IS $bytes AND LocalWriteUtc IS $time;
+                AND InSync=$synced AND Hash IS $hash AND ModifiedUtc IS $modified AND LocalSize IS $bytes AND LocalWriteUtc IS $time;
                 """;
             command.Parameters.AddWithValue("$id", row.Id);
             command.Parameters.AddWithValue("$remote", row.RemotePath);
@@ -266,6 +291,7 @@ public sealed partial class SqliteMetadataStore
             command.Parameters.AddWithValue("$identity", row.FileIdentity);
             command.Parameters.AddWithValue("$size", row.Size);
             command.Parameters.AddWithValue("$folder", row.IsDirectory);
+            command.Parameters.AddWithValue("$synced", row.InSync);
             command.Parameters.AddWithValue("$hash", (object?)row.Hash ?? DBNull.Value);
             command.Parameters.AddWithValue("$modified", (object?)row.ModifiedUtc ?? DBNull.Value);
             command.Parameters.AddWithValue("$bytes", (object?)row.LocalSize ?? DBNull.Value);
