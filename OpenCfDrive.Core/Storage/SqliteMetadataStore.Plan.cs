@@ -25,10 +25,33 @@ public sealed partial class SqliteMetadataStore
     {
         using var db = OpenGuard();
         using var command = db.CreateCommand();
-        command.CommandText = "DELETE FROM OmissionCheck WHERE Folder=$folder RETURNING Checked,Stamp,Evidence;";
+        using var tx = db.BeginTransaction(deferred: false);
+        command.Transaction = tx;
         command.Parameters.AddWithValue("$folder", Evidence(folder));
-        using var row = command.ExecuteReader();
-        return row.Read() ? (row.GetInt32(0), row.GetInt64(1), row.GetString(2)) : null;
+        command.CommandText = "SELECT Checked,Stamp,Evidence FROM OmissionCheck WHERE Folder=$folder;";
+        (int Count, long Stamp, string Hash) saved;
+        using (var row = command.ExecuteReader())
+        {
+            if (!row.Read()) return null;
+            saved = (row.GetInt32(0), row.GetInt64(1), row.GetString(2));
+        }
+        // Negative cursors carry no reusable evidence. A failed listing
+        // or restart must not restart a timed-out sweep indefinitely.
+        if (saved.Count >= 0)
+        {
+            command.CommandText = "DELETE FROM OmissionCheck WHERE Folder=$folder;";
+            command.ExecuteNonQuery();
+        }
+        tx.Commit();
+        return saved;
+    }
+
+    internal void RestartExpiredChecks()
+    {
+        using var db = OpenGuard();
+        using var command = db.CreateCommand();
+        command.CommandText = "DELETE FROM OmissionCheck WHERE Checked < 0;";
+        command.ExecuteNonQuery();
     }
 
     internal void SaveCheck(string folder, string evidence, int count, long stamp)

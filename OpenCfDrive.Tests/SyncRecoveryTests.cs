@@ -325,6 +325,36 @@ public sealed class SyncRecoveryTests
     }
 
     [Fact]
+    public async Task ExpiredSweepWaitsForFreshEvidenceWithoutAcknowledgingAnything()
+    {
+        await using var f = new Fixture();
+        for (int i = 0; i < 9; i++) Track(f, $"d/{i}");
+        async Task<InvalidDataException> Observe()
+        {
+            var scan = f.Engine.ListNewRemoteEntriesAsync("d", default);
+            await f.Reply("list", """{"list":[]}""");
+            return await Assert.ThrowsAsync<InvalidDataException>(() => scan.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+        await Observe();
+        var cursor = f.Store.TakeCheck("d")!.Value;
+        f.Store.SaveCheck("d", cursor.Hash, 8, cursor.Stamp - 31 * 60_000);
+        Assert.Contains("expired", (await Observe()).Message);
+        var reopened = new SqliteMetadataStore(f.Store.DbPath);
+        Assert.Equal(-1, reopened.TakeCheck("d")!.Value.Count);
+        Assert.Contains("expired", (await Observe()).Message);
+        await f.Engine.ApplyServerChangesAsync("d");
+        Assert.Equal(9, reopened.GetChildren("d").Count);
+        var hold = f.Store.ReserveImpact(GuardDirection.Outgoing, GuardSource.Sync,
+            new Impact(1, 0, 0, 0, 4), 10, RiskReason.RootUnverified, null, DateTimeOffset.UtcNow);
+        await f.Engine.SyncNowAsync();
+        Assert.Equal(hold, reopened.PendingHold());
+        Assert.Null(reopened.TakeCheck("d"));
+        await Observe();
+        Assert.Equal(0, reopened.TakeCheck("d")!.Value.Count);
+        Assert.Equal(9, reopened.GetChildren("d").Count);
+    }
+
+    [Fact]
     public async Task LargeOmissionAdvancesWithoutPublishingPartialDiffs()
     {
         await using var f = new Fixture();

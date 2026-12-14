@@ -987,9 +987,14 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 Scope = _store.GetBinding(), Rows = probes,
                 Server = items.OrderBy(i => i.Path, StringComparer.Ordinal)
             });
+            if (checkpoint is { } previous && previous.Hash == hash &&
+                (previous.Count < 0 || previous.Stamp > stamp || previous.Stamp < stamp - 30 * 60_000))
+            {
+                if (previous.Count >= 0) _store.SaveCheck(directory, hash, -1, stamp);
+                throw ExpiredVerification(probes.Count);
+            }
             if (checkpoint is not { } priorCheck || priorCheck.Hash != hash ||
-                priorCheck.Count < 0 || priorCheck.Count >= probes.Count ||
-                priorCheck.Stamp > stamp || stamp - priorCheck.Stamp > 30 * 60_000)
+                priorCheck.Count >= probes.Count)
             {
                 _store.SaveCheck(directory, hash, 0, stamp);
                 throw InconsistentListing();
@@ -1044,9 +1049,17 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     IsLocalChangePending(row.LocalPath))) throw InconsistentListing();
         }
         var age = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - stamp;
-        if (!RootCurrent() || age < 0 || age > 30 * 60_000) throw InconsistentListing();
+        if (!RootCurrent()) throw InconsistentListing();
+        if (age < 0 || age > 30 * 60_000)
+        {
+            if (hash != null) _store.SaveCheck(directory, hash, -1, stamp);
+            throw ExpiredVerification(probes.Count);
+        }
         return missing;
     }
+
+    private static InvalidDataException ExpiredVerification(int count) =>
+        new($"Verification expired for {count} candidates. Local data retained. Use Sync now to start fresh checks.");
 
     // filesOnly suppresses directories. Check for a same-name namespace
     // independently. Object stores may represent only nonempty prefixes.
@@ -1345,6 +1358,9 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     public Task SyncNowAsync()
     {
+        // Only drop expired probe cursors. Never clear a risk receipt,
+        // a queue notification or a review requirement here.
+        if (RootCurrent()) _store.RestartExpiredChecks();
         _pollSchedule.MakeAllDue();
         _retries.MakeAllDue();
         return _scheduler?.SyncNowAsync() ?? Task.CompletedTask;
