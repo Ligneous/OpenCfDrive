@@ -292,7 +292,8 @@ public sealed class SyncExecutionTests
         var sending = f.Engine.SendLocalChangesAsync(default);
         await f.Reply("stat", Version);
         await f.Reply("deletefile", "{}");
-        await f.Reply("list", """{"list":[{"Path":"d/new","Name":"new","Size":0,"IsDir":true}]}""");
+        var request = await f.Reply("list", """{"list":[{"Path":"d/new","Name":"new","Size":0,"IsDir":true}]}""");
+        Assert.Contains("\"recurse\":false", request);
         await sending.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Empty(f.Store.GetPendingChanges());
         Assert.NotNull(f.Store.GetByRemotePath("other"));
@@ -349,5 +350,21 @@ public sealed class SyncExecutionTests
         Assert.NotNull(f.Store.GetByRemotePath("d/x"));
         Assert.Null(f.Store.PendingHold());
         Assert.Empty(f.Store.GetPendingChanges());
+    }
+
+    [Fact]
+    public async Task MissingKnownRemoteChildCannotAuthorizeDirectoryCleanup()
+    {
+        await using var f = new Fixture();
+        Track(f, "other");
+        f.Store.UpsertFile("d/child/", Path.Combine(f.Folder, "child"), "d/child/", 0, true, true, 0, null);
+        Directory.Delete(f.Folder);
+        Queue(f, "d/");
+        var sending = f.Engine.SendLocalChangesAsync(default);
+        await f.Reply("list", """{"list":[]}""");
+        await Assert.ThrowsAnyAsync<IOException>(() => sending.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.NotNull(f.Store.GetByRemotePath("d/child/"));
+        Assert.Single(f.Store.GetPendingChanges());
+        Assert.NotNull(f.Store.PendingHold());
     }
 }

@@ -181,6 +181,26 @@ public sealed partial class CloudSyncEngine
         return (files, folders);
     }
 
+    // Keep cloud enumeration one folder at a time. Visit only known
+    // descendants, and stop on any unplanned item or unreliable reply.
+    private async Task<bool> OnlyKnownEmptyFoldersAsync(string relative, HashSet<string> expected)
+    {
+        var pending = new Stack<string>();
+        pending.Push(relative);
+        while (pending.TryPop(out var directory))
+        {
+            var children = await _rc!.ListDirectoryAsync(_remote, directory,
+                new Services.ListingOptions(WithTimes: false)).ConfigureAwait(false);
+            foreach (var child in children)
+            {
+                if (!child.IsDirectory || !expected.Remove(child.Path[(relative.Length + 1)..])) return false;
+                pending.Push(child.Path);
+            }
+        }
+        if (expected.Count != 0) throw InconsistentListing();
+        return true;
+    }
+
     private async Task PropagateDeletionAsync(string remotePath, IReadOnlyList<LocalChange> from, bool moveOut)
     {
         if (IsServerDelete(remotePath)) return;
@@ -280,8 +300,7 @@ public sealed partial class CloudSyncEngine
                     for (int i = suffix.IndexOf('/'); i >= 0; i = suffix.IndexOf('/', i + 1))
                         expected.Add(suffix[..i]);
                 }
-                var remaining = await _rc.ListFilesAsync(fs + directory).ConfigureAwait(false);
-                if (remaining.All(item => item.IsDirectory && expected.Contains(item.Path)) && ConfirmAbsent(relative))
+                if (await OnlyKnownEmptyFoldersAsync(relative, expected).ConfigureAwait(false) && ConfirmAbsent(relative))
                     await _rc.RequestRemovalAsync(fs, directory, emptyDirectories: true).ConfigureAwait(false);
             }
 
