@@ -1538,7 +1538,9 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
             ClearStates(from);
         }
-        catch (Exception ex) when (ex is SyncHeldException || sent == null && from.Any(c => c.JournalId != 0))
+        catch (Exception ex) when (ex is SyncHeldException ||
+            (sent == null && ex is not RemovalRefusedException &&
+             from.Any(c => c.JournalId != 0 && c.Kind == LocalChangeKind.Deleted)))
         {
             // A journal entry stays pending until the outcome is known.
             ReportProblem("A pending change could not be confirmed. Synchronization paused.");
@@ -3116,7 +3118,7 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
                                  record?.IsDirectory == true ||
                                  _store.GetTree(oldRelative).Count > 0;
 
-        if (newRelative.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(newRelative))
+        if (OutsideRoot(newRelative))
         {
             await PropagateDeletionAsync(isTrackedDirectory ? oldRelative + "/" : oldRelative, from, moveOut: true).ConfigureAwait(false);
             return true;

@@ -10,6 +10,8 @@ public sealed partial class CloudSyncEngine
     private readonly HashSet<long> _replayed = [];
     internal RiskLimits? ReviewPolicy { get; init; }
 
+    private sealed class RemovalRefusedException() : IOException("Remote deletion refused. The server copy was retained.");
+
     private sealed class SyncHeldException(Exception? cause = null)
         : IOException("Synchronization paused. Reconcile the pending operation before continuing.", cause);
 
@@ -36,13 +38,24 @@ public sealed partial class CloudSyncEngine
         _changes.LoadJournal();
     }
 
+    internal static bool OutsideRoot(string relative) =>
+        relative == ".." || relative.StartsWith("../", StringComparison.Ordinal) || Path.IsPathRooted(relative);
+
     private bool ConfirmAbsent(string relative)
     {
         // File.Exists also returns false on permission and device errors.
         if (!RootCurrent() || !relative.Split('/').All(Migration.MigrationPreflight.ValidName)) return false;
         try
         {
-            _ = File.GetAttributes(LocalPathOf(relative));
+            var current = _syncRootPath;
+            foreach (var segment in relative.Split('/'))
+            {
+                current = Path.Combine(current, segment);
+                var attrs = File.GetAttributes(current);
+                if ((attrs & FileAttributes.Directory) == 0 ||
+                    (attrs & FileAttributes.ReparsePoint) != 0 && !_placeholders.QueryState(current).IsPlaceholder)
+                    return false;
+            }
             return false;
         }
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
@@ -79,9 +92,12 @@ public sealed partial class CloudSyncEngine
         foreach (var move in plan.Moves)
         {
             var target = RelativeOf(move.NewLocalPath);
-            if (target.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(target))
+            if (OutsideRoot(target))
                 Include(move.RemotePath);
             else if (!LocalChanges.Same(move.OldLocalPath, move.NewLocalPath) &&
+                // An untracked editor temporary file goes through UploadAsync,
+                // including its normal conflict and version checks.
+                (_store.GetByLocalPath(move.OldLocalPath) != null || _store.GetTree(move.RemotePath).Count != 0) &&
                 _store.GetByLocalPath(move.NewLocalPath) is { } destination)
             {
                 // A known collision needs a preservation plan, not an overwrite.
@@ -92,7 +108,6 @@ public sealed partial class CloudSyncEngine
         }
         if (records.Count == 0) return;
         var baseline = _store.TrackedCount();
-        if (records.Count >= baseline && replacements == 0) faults |= RiskReason.UnexpectedEmptySource;
         if (!RootCurrent()) faults |= RiskReason.RootUnverified;
         long bytes = 0;
         foreach (var record in records.Values)
@@ -103,7 +118,8 @@ public sealed partial class CloudSyncEngine
         }
         var proposed = new Impact(records.Count - replacements, replacements, 0, 0, bytes);
         var check = _store.ReserveImpact(GuardDirection.Outgoing, GuardSource.Sync, proposed, baseline,
-            faults, ReviewPolicy, DateTimeOffset.UtcNow, preview: true);
+            faults, ReviewPolicy, DateTimeOffset.UtcNow, preview: true,
+            filesAtRisk: records.Values.Count(r => !r.IsDirectory));
         if (check.State != GuardState.Executing) throw new SyncHeldException();
     }
 
@@ -201,9 +217,8 @@ public sealed partial class CloudSyncEngine
         var source = from.Any(c => _replayed.Contains(c.JournalId)) ? GuardSource.Replay :
             moveOut ? GuardSource.MoveOut : GuardSource.Sync;
         var baseline = _store.TrackedCount();
-        if (rows.Count >= baseline) faults |= RiskReason.UnexpectedEmptySource;
         var receipt = _store.ReserveImpact(GuardDirection.Outgoing, source, impact, baseline,
-            faults, ReviewPolicy, DateTimeOffset.UtcNow);
+            faults, ReviewPolicy, DateTimeOffset.UtcNow, filesAtRisk: rows.Count(r => !r.IsDirectory));
         if (receipt.State != GuardState.Executing) throw new SyncHeldException();
 
         long finished = 0;
@@ -225,10 +240,26 @@ public sealed partial class CloudSyncEngine
                 else
                 {
                     if (FileVersions.SameHash(row.Hash, server.Hash) == null &&
-                        (!DateTimeOffset.TryParse(row.ModifiedUtc, out _) || server.ModifiedTime == null))
+                        (row.Hash != null ||
+                         !DateTimeOffset.TryParse(row.ModifiedUtc, out _) || server.ModifiedTime == null))
                         throw new SyncHeldException();
                     var (fs, file) = ResolveRemoteFile(row.RemotePath);
-                    await _rc.RequestRemovalAsync(fs, file, emptyDirectories: false).ConfigureAwait(false);
+                    try
+                    {
+                        await _rc.RequestRemovalAsync(fs, file, emptyDirectories: false).ConfigureAwait(false);
+                    }
+                    catch (UnauthorizedAccessException) when (!folder)
+                    {
+                        // A denial is terminal only after verifying that the
+                        // original still exists. Relist it without retrying deletion.
+                        var retained = await _rc.LookupAsync(_remote, row.RemotePath, Listing(), true, default).ConfigureAwait(false);
+                        if (retained == null || retained.IsDirectory || retained.Size != server.Size ||
+                            retained.ModifiedTime != server.ModifiedTime || retained.Hash != server.Hash ||
+                            !RootCurrent() || !SameRow(row, _store.GetByRemotePath(row.RemotePath)))
+                            throw new SyncHeldException();
+                        _store.RecordRefusal(receipt.Id, from.Select(c => c.JournalId).Where(id => id > 0).Distinct());
+                        throw new RemovalRefusedException();
+                    }
                 }
                 _store.RecordProgress(receipt.Id, ++finished, GuardState.Executing);
             }
@@ -237,12 +268,27 @@ public sealed partial class CloudSyncEngine
             {
                 if (!ConfirmAbsent(relative)) throw new SyncHeldException();
                 var (fs, directory) = ResolveRemoteFile(relative);
-                await _rc.RequestRemovalAsync(fs, directory, emptyDirectories: true).ConfigureAwait(false);
+                // rmdirs walks descendants. Retain a tree containing any new
+                // item, even an empty directory with no tracked children.
+                var expected = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var row in rows)
+                {
+                    var path = row.RemotePath.TrimEnd('/');
+                    if (path == relative) continue;
+                    var suffix = path[(relative.Length + 1)..];
+                    if (row.IsDirectory) expected.Add(suffix);
+                    for (int i = suffix.IndexOf('/'); i >= 0; i = suffix.IndexOf('/', i + 1))
+                        expected.Add(suffix[..i]);
+                }
+                var remaining = await _rc.ListFilesAsync(fs + directory).ConfigureAwait(false);
+                if (remaining.All(item => item.IsDirectory && expected.Contains(item.Path)) && ConfirmAbsent(relative))
+                    await _rc.RequestRemovalAsync(fs, directory, emptyDirectories: true).ConfigureAwait(false);
             }
 
             if (!ConfirmAbsent(relative)) throw new SyncHeldException();
             _store.FinishDeletion(receipt.Id, rows);
         }
+        catch (RemovalRefusedException) { throw; }
         catch (Exception error)
         {
             _store.RecordProgress(receipt.Id, finished, finished == 0 ? GuardState.Uncertain : GuardState.Partial);

@@ -5,7 +5,7 @@ namespace OpenCfDrive.Core.Storage;
 
 internal enum GuardDirection { Incoming, Outgoing }
 internal enum GuardSource { Sync, Replay, MoveOut, Explicit, BackendFailure }
-internal enum GuardState { Executing, Completed, Blocked, Review, Uncertain, Partial }
+internal enum GuardState { Executing, Completed, Blocked, Review, Uncertain, Partial, Refused }
 
 internal sealed record GuardReceipt(long Id, GuardDirection Direction, GuardState State,
     RiskDecision Decision, RiskReason Reasons, long Completed);
@@ -43,9 +43,10 @@ public sealed partial class SqliteMetadataStore
     {
         command.CommandText = """
             SELECT Id, Direction, State, Decision, Reasons, Finished FROM SyncGuard
-            WHERE State <> $done ORDER BY Id LIMIT 1;
+            WHERE State NOT IN ($done,$refused) ORDER BY Id LIMIT 1;
             """;
         command.Parameters.AddWithValue("$done", (int)GuardState.Completed);
+        command.Parameters.AddWithValue("$refused", (int)GuardState.Refused);
         using var row = command.ExecuteReader();
         return row.Read() ? new(row.GetInt64(0), (GuardDirection)row.GetInt32(1),
             (GuardState)row.GetInt32(2), (RiskDecision)row.GetInt32(3),
@@ -60,7 +61,7 @@ public sealed partial class SqliteMetadataStore
     }
 
     internal GuardReceipt ReserveImpact(GuardDirection direction, GuardSource source, Impact proposed,
-        long baseline, RiskReason faults, RiskLimits? policy, DateTimeOffset now, bool preview = false)
+        long baseline, RiskReason faults, RiskLimits? policy, DateTimeOffset now, bool preview = false, int filesAtRisk = 0)
     {
         using var db = OpenGuard();
         using var transaction = db.BeginTransaction(deferred: false);
@@ -72,9 +73,9 @@ public sealed partial class SqliteMetadataStore
         // Completed exposure remains charged for a rolling interval. Count
         // future rows too if the clock moved back. Outstanding work never expires.
         command.CommandText = """
-            DELETE FROM SyncGuard WHERE State=$done AND Stamp < $retention;
+            DELETE FROM SyncGuard WHERE State IN ($done,$refused) AND Stamp < $retention;
             SELECT Deletes, Overwrites, Moves, Releases, Bytes FROM SyncGuard
-            WHERE Direction=$direction AND Stamp >= $start;
+            WHERE Direction=$direction AND Stamp >= $start AND State=$done;
             """;
         command.Parameters.AddWithValue("$direction", (int)direction);
         command.Parameters.AddWithValue("$retention", now.AddDays(-7).ToUnixTimeMilliseconds());
@@ -91,6 +92,14 @@ public sealed partial class SqliteMetadataStore
             }
         }
 
+        // Empty directories alone do not prove that any tracked files
+        // survived. Count earlier removals even if the plan was split.
+        if (filesAtRisk > 0 && (filesAtRisk > 1 || recent.Deletes > 0))
+        {
+            command.CommandText = "SELECT count(*) FROM Files WHERE IsDirectory = 0;";
+            if ((long)command.ExecuteScalar()! <= filesAtRisk)
+                faults |= RiskReason.UnexpectedEmptySource;
+        }
         var assessment = SyncRisk.CheckExecution(baseline, faults, proposed, recent, policy);
         var state = assessment.Decision switch
         {
@@ -139,6 +148,26 @@ public sealed partial class SqliteMetadataStore
         command.Parameters.AddWithValue("$done", (int)GuardState.Completed);
         command.Parameters.AddWithValue("$count", completed);
         if (command.ExecuteNonQuery() != 1) throw new InvalidOperationException("Stale operation receipt.");
+    }
+
+    internal void RecordRefusal(long receipt, IEnumerable<long> pending)
+    {
+        using var db = OpenGuard();
+        using var transaction = db.BeginTransaction(deferred: false);
+        using var command = db.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "UPDATE SyncGuard SET State=$refused WHERE Id=$id AND State=$running AND Finished=0;";
+        command.Parameters.AddWithValue("$id", receipt);
+        command.Parameters.AddWithValue("$running", (int)GuardState.Executing);
+        command.Parameters.AddWithValue("$refused", (int)GuardState.Refused);
+        if (command.ExecuteNonQuery() != 1) throw new InvalidOperationException("Stale receipt.");
+        command.CommandText = "DELETE FROM PendingChanges WHERE Id=$id;";
+        foreach (var id in pending)
+        {
+            command.Parameters["$id"].Value = id;
+            if (command.ExecuteNonQuery() != 1) throw new InvalidOperationException("Stale notification.");
+        }
+        transaction.Commit();
     }
 
     internal long TrackedCount()
