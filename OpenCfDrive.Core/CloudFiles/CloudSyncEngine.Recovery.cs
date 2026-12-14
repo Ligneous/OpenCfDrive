@@ -73,7 +73,8 @@ public sealed partial class CloudSyncEngine
                 continue;
             }
             if (step.Phase is not (StepPhase.Dispatching or StepPhase.Applied or StepPhase.VerifiedAbsent) ||
-                server != null) throw new SyncHeldException();
+                server != null || !await NoDirectoryAtAsync(row.RemotePath, token).ConfigureAwait(false))
+                throw new SyncHeldException();
             var slash = row.RemotePath.LastIndexOf('/');
             var parent = slash < 0 ? "" : row.RemotePath[..slash];
             var listing = await _rc.ListDirectoryAsync(_remote, parent, Listing(), token).ConfigureAwait(false);

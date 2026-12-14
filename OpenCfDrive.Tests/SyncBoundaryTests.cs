@@ -112,7 +112,7 @@ public sealed class SyncBoundaryTests
         Directory.CreateDirectory(f.Sentinel);
         var scan = f.Engine.ListNewRemoteEntriesAsync("d", default);
         await f.Reply("list", """{"list":[]}""");
-        await f.Reply("stat", """{"item":null}""");
+        await f.MissingFile();
         await scan;
         await f.Engine.ApplyServerChangesAsync("d");
         Assert.True(Directory.Exists(f.Sentinel));

@@ -48,6 +48,29 @@ public sealed class RemoteListingSafetyTests
         Assert.Equal("d/x", found!.Path);
         Assert.Null(await rc.LookupAsync(env.RemoteSpec, "d/missing", options, true, default));
         Assert.Null(await rc.LookupAsync(env.RemoteSpec, "missing", options, false, default));
+        Assert.True(await rc.ConfirmsMissingDirectoryAsync(env.RemoteSpec, "missing", default));
+        Assert.Null(await rc.LookupAsync(env.RemoteSpec, "d", options, true, default));
+        Assert.False(await rc.ConfirmsMissingDirectoryAsync(env.RemoteSpec, "d", default));
+    }
+
+    [SkippableFact]
+    public async Task NestedRemovalDoesNotWalkUnplannedDirectories()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        using var env = RcloneTestEnvironment.Start();
+        using var rc = new RcloneRcClient(env.RcUrl);
+        var (fs, prefix) = RcloneRcClient.SplitRemote(env.RemoteSpec);
+        var parent = (prefix + "/tree").TrimStart('/');
+        await rc.MakeDirectoryAsync(fs, parent + "/planned");
+        await rc.MakeDirectoryAsync(fs, parent + "/unexpected");
+        await Assert.ThrowsAsync<HttpRequestException>(() => rc.RequestRemovalAsync(fs, parent, true, ["planned"]));
+        var retained = await rc.ListDirectoryAsync(env.RemoteSpec, "tree");
+        Assert.Equal("tree/unexpected", Assert.Single(retained).Path);
+        await rc.RequestRemovalAsync(fs, parent, true, ["unexpected"]);
+        Assert.True(await rc.ConfirmsMissingDirectoryAsync(env.RemoteSpec, "tree", default));
+        await rc.MakeDirectoryAsync(fs, parent + "/a space");
+        await rc.RequestRemovalAsync(fs, parent, true, ["a space"]);
+        Assert.True(await rc.ConfirmsMissingDirectoryAsync(env.RemoteSpec, "tree", default));
     }
 
     // No engine startup, registration, watcher, external remote or shell.
@@ -101,6 +124,21 @@ public sealed class RemoteListingSafetyTests
             await response.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(json));
             Assert.Equal("/operations/" + route, context.Request.Url!.AbsolutePath);
             return request;
+        }
+
+        public async Task MissingFile()
+        {
+            var request = await Reply("stat", Missing);
+            using var body = JsonDocument.Parse(request);
+            var remote = body.RootElement.GetProperty("remote").GetString();
+            Assert.True(body.RootElement.GetProperty("opt").GetProperty("filesOnly").GetBoolean());
+            var confirmation = await Reply("list", JsonSerializer.Serialize(new
+            {
+                status = 404, error = "error in ListJSON: directory not found",
+                input = new { fs = "test:", remote }, path = "operations/list"
+            }), 404);
+            using var probe = JsonDocument.Parse(confirmation);
+            Assert.Equal(remote, probe.RootElement.GetProperty("remote").GetString());
         }
 
         public async ValueTask DisposeAsync()
@@ -177,7 +215,7 @@ public sealed class RemoteListingSafetyTests
         f.Seed();
         var first = f.Engine.ListNewRemoteEntriesAsync("d", default);
         await f.Reply("list", Empty);
-        await f.Reply("stat", Missing);
+        await f.MissingFile();
         Assert.Empty(await first);
         var next = f.Engine.ListNewRemoteEntriesAsync("d", default);
         await f.Reply("list", "{}");

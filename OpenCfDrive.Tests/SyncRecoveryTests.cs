@@ -46,6 +46,7 @@ public sealed class SyncRecoveryTests
         {
             child.StandardInput.WriteLine(id.ToString("N"));
             child.StandardInput.WriteLine(f.Port);
+            child.StandardInput.WriteLine(barrier);
             child.StandardInput.Close();
             var exited = child.WaitForExitAsync();
             async Task<HttpListenerContext> Request()
@@ -65,9 +66,27 @@ public sealed class SyncRecoveryTests
                     await f.Reply("deletefile", "{}");
                 }
             }
+            if (barrier == "move") await f.Reply("list", """{"list":[]}""");
+            if (barrier == "overwrite")
+            {
+                await f.Reply("stat", Version);
+                await f.Reply("stat", Missing);
+            }
             var pending = await Request();
-            Assert.Equal("/operations/" + (barrier == "after" ? "deletefile" : "stat"),
-                pending.Request.Url!.AbsolutePath);
+            var expected = barrier switch
+            {
+                "after" => "deletefile",
+                "move" => "movefile",
+                "overwrite" => "uploadfile",
+                _ => "stat"
+            };
+            Assert.Equal("/operations/" + expected, pending.Request.Url!.AbsolutePath);
+            if (barrier is "move" or "overwrite")
+            {
+                using var body = new StreamReader(pending.Request.InputStream);
+                var sent = await body.ReadToEndAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Contains(barrier == "move" ? "d/y" : "synthetic edit", sent);
+            }
             if (barrier == "after") Assert.True(remote.Remove("x"));
             child.Kill();
             await exited.WaitAsync(TimeSpan.FromSeconds(20));
@@ -78,6 +97,35 @@ public sealed class SyncRecoveryTests
             if (!child.HasExited) child.Kill();
             await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(20));
         }
+    }
+
+    [Theory]
+    [InlineData("move")]
+    [InlineData("overwrite")]
+    public async Task InterruptedWriteIsHeldAfterProcessExit(string operation)
+    {
+        var id = Guid.NewGuid();
+        await using var f = new Fixture(probe: id);
+        Track(f, "d/x");
+        var target = operation == "move" ? Path.Combine(f.Folder, "y") : f.Sentinel;
+        File.WriteAllText(target, "synthetic edit");
+        if (operation == "move")
+            f.Store.AddPendingChange(PendingChangeKind.Rename, "d/x", f.Sentinel, target);
+        var remote = new HashSet<string> { "x" };
+        await Interrupt(f, id, operation, remote);
+        var reopened = new SqliteMetadataStore(f.Store.DbPath);
+        var hold = reopened.PendingHold()!;
+        var plan = reopened.ReadPlan(hold.Id);
+        Assert.Equal(StepPhase.Dispatching, Assert.Single(plan.Steps).Phase);
+        Assert.Equal(operation == "move" ? 1 : 0, plan.Impact.Moves);
+        Assert.Equal(operation == "overwrite" ? 1 : 0, plan.Impact.Overwrites);
+        Assert.Equal(RecoveryState.Uncertain, f.Engine.InspectRecovery().State);
+        await Assert.ThrowsAnyAsync<IOException>(() => f.Engine.PrepareRecoveryAsync(default));
+        await Assert.ThrowsAnyAsync<IOException>(() => f.Engine.SendLocalChangesAsync(default));
+        Assert.Equal(hold, reopened.PendingHold());
+        Assert.Equal("synthetic edit", File.ReadAllText(target));
+        Assert.NotNull(reopened.GetByRemotePath("d/x"));
+        if (operation == "move") Assert.Equal(target, Assert.Single(reopened.GetPendingChanges()).NewLocalPath);
     }
 
     [Theory]
@@ -111,11 +159,13 @@ public sealed class SyncRecoveryTests
         await Interrupt(f, id, "rechecking", remote);
         Assert.Equal(hold, reopened.PendingHold());
         var preparing = f.Engine.PrepareRecoveryAsync(default);
-        await f.Reply("stat", applied ? Missing : Version);
+        if (applied) await f.MissingFile();
+        else await f.Reply("stat", Version);
         if (applied) await f.Reply("list", Sibling);
         var ticket = (await preparing).Ticket!.Value;
         var confirming = f.Engine.ConfirmRecoveryAsync(ticket, default);
-        await f.Reply("stat", applied ? Missing : Version);
+        if (applied) await f.MissingFile();
+        else await f.Reply("stat", Version);
         if (applied) await f.Reply("list", Sibling);
         else
         {
@@ -258,7 +308,7 @@ public sealed class SyncRecoveryTests
         {
             var scan = f.Engine.ListNewRemoteEntriesAsync("d", default);
             await f.Reply("list", """{"list":[]}""");
-            for (int i = 0; i < count; i++) await f.Reply("stat", Missing);
+            for (int i = 0; i < count; i++) await f.MissingFile();
             await Assert.ThrowsAsync<InvalidDataException>(() => scan.WaitAsync(TimeSpan.FromSeconds(5)));
             if (count == 8) Track(f, "d/new");
             await f.Engine.ApplyServerChangesAsync("d");
@@ -287,6 +337,72 @@ public sealed class SyncRecoveryTests
     }
 
     [Fact]
+    public async Task FilesOnlyCannotAuthorizeDeletionOfAReplacedPath()
+    {
+        await using var f = new Fixture();
+        f.Seed();
+        var scan = f.Engine.ListNewRemoteEntriesAsync("d", default);
+        await f.Reply("list", """{"list":[]}""");
+        await f.Reply("stat", Missing);
+        await f.Reply("list", """{"list":[]}""");
+        await Assert.ThrowsAsync<InvalidDataException>(() => scan);
+        await f.AssertRetained();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SustainedProbesRequireAFinalUnchangedScope(bool stable)
+    {
+        await using var f = new Fixture();
+        const string empty = """{"list":[]}""";
+        for (int i = 0; i < 33; i++) Track(f, $"d/{i}");
+        var first = f.Engine.ListNewRemoteEntriesAsync("d", default);
+        await f.Reply("list", empty);
+        await Assert.ThrowsAsync<InvalidDataException>(() => first);
+
+        var scan = f.Engine.ListNewRemoteEntriesAsync("d", default);
+        await f.Reply("list", empty);
+        for (int i = 0; i < 33; i++) await f.MissingFile();
+        Assert.Equal(33, f.Store.GetChildren("d").Count);
+        await f.Reply("list", stable ? empty : Sibling);
+        if (stable) await scan;
+        else await Assert.ThrowsAsync<InvalidDataException>(() => scan);
+        await f.Engine.ApplyServerChangesAsync("d");
+        Assert.Equal(stable ? 0 : 33, f.Store.GetChildren("d").Count);
+    }
+
+    [Fact]
+    public async Task ExpiredSweepWaitsForFreshEvidenceWithoutAcknowledgingAnything()
+    {
+        await using var f = new Fixture();
+        for (int i = 0; i < 9; i++) Track(f, $"d/{i}");
+        async Task<InvalidDataException> Observe()
+        {
+            var scan = f.Engine.ListNewRemoteEntriesAsync("d", default);
+            await f.Reply("list", """{"list":[]}""");
+            return await Assert.ThrowsAsync<InvalidDataException>(() => scan.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+        await Observe();
+        var cursor = f.Store.TakeCheck("d")!.Value;
+        f.Store.SaveCheck("d", cursor.Hash, 8, cursor.Stamp - 31 * 60_000);
+        Assert.Contains("expired", (await Observe()).Message);
+        var reopened = new SqliteMetadataStore(f.Store.DbPath);
+        Assert.Equal(-1, reopened.TakeCheck("d")!.Value.Count);
+        Assert.Contains("expired", (await Observe()).Message);
+        await f.Engine.ApplyServerChangesAsync("d");
+        Assert.Equal(9, reopened.GetChildren("d").Count);
+        var hold = f.Store.ReserveImpact(GuardDirection.Outgoing, GuardSource.Sync,
+            new Impact(1, 0, 0, 0, 4), 10, RiskReason.RootUnverified, null, DateTimeOffset.UtcNow);
+        await f.Engine.SyncNowAsync();
+        Assert.Equal(hold, reopened.PendingHold());
+        Assert.Null(reopened.TakeCheck("d"));
+        await Observe();
+        Assert.Equal(0, reopened.TakeCheck("d")!.Value.Count);
+        Assert.Equal(9, reopened.GetChildren("d").Count);
+    }
+
+    [Fact]
     public async Task LargeOmissionAdvancesWithoutPublishingPartialDiffs()
     {
         await using var f = new Fixture();
@@ -296,7 +412,7 @@ public sealed class SyncRecoveryTests
             var listing = f.Engine.ListNewRemoteEntriesAsync("d", default);
             await f.Reply("list", """{"list":[]}""");
             for (int i = 0; i < count; i++)
-                await f.Reply("stat", Missing);
+                await f.MissingFile();
             if (count == 1) await listing;
             else await Assert.ThrowsAsync<InvalidDataException>(() => listing);
             await f.Engine.ApplyServerChangesAsync("d");

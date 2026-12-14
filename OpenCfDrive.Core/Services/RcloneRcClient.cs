@@ -76,15 +76,20 @@ public sealed partial class RcloneRcClient : IDisposable
         var opt = ListingOpt(new ListingOptions(WithTimes: false), false);
         using var body = new StringContent(JsonSerializer.Serialize(new { fs, remote, opt }), System.Text.Encoding.UTF8, "application/json");
         using var response = await _httpClient.PostAsync($"{_rcUrl}/operations/list", body, token).ConfigureAwait(false);
-        if (response.StatusCode != System.Net.HttpStatusCode.NotFound) return false;
-        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token).ConfigureAwait(false));
+        if (response.StatusCode != System.Net.HttpStatusCode.NotFound || response.Content.Headers.ContentRange != null)
+            return false;
+        using var doc = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false),
+            new JsonDocumentOptions { AllowDuplicateProperties = false });
         var obj = doc.RootElement;
         return obj.ValueKind == JsonValueKind.Object &&
             obj.EnumerateObject().Select(p => p.Name).Distinct().Count() == obj.GetPropertyCount() &&
-            obj.TryGetProperty("error", out var error) && error.GetString() == "directory not found" &&
+            obj.TryGetProperty("error", out var error) &&
+            error.GetString() is "directory not found" or "error in ListJSON: directory not found" &&
             obj.TryGetProperty("status", out var status) && status.GetInt32() == 404 &&
             obj.TryGetProperty("path", out var route) && route.GetString() == "operations/list" &&
-            obj.TryGetProperty("input", out var input) && input.GetProperty("fs").GetString() == fs &&
+            obj.TryGetProperty("input", out var input) && input.ValueKind == JsonValueKind.Object &&
+            input.EnumerateObject().Select(p => p.Name).Distinct().Count() == input.GetPropertyCount() &&
+            input.GetProperty("fs").GetString() == fs &&
             input.GetProperty("remote").GetString() == remote;
     }
 
@@ -836,10 +841,37 @@ public sealed partial class RcloneRcClient : IDisposable
         }
     }
 
-    internal async Task RequestRemovalAsync(string fs, string remote, bool emptyDirectories, bool recursive = false)
+    internal async Task RequestRemovalAsync(string fs, string remote, bool emptyDirectories,
+        IReadOnlyCollection<string>? descendants = null)
     {
-        object payload = emptyDirectories && recursive ? new { fs, remote, leaveRoot = false } : new { fs, remote };
-        var method = emptyDirectories ? (recursive ? "rmdirs" : "rmdir") : "deletefile";
+        object payload = new { fs, remote };
+        var method = emptyDirectories ? "rmdir" : "deletefile";
+        if (descendants is { Count: > 0 })
+        {
+            if (!emptyDirectories || remote.Length == 0) throw InvalidInventory();
+            // Only literal directory rules. A glob, escaped path or oversized
+            // rule set cannot safely be sent to the filter parser.
+            var paths = descendants.Select(d => remote + "/" + d).ToArray();
+            if (paths.Length > 4096 || paths.Any(path =>
+                path.Split('/').Any(part => part is "" or "." or "..") ||
+                path.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '/' or '-' or '_' or '.'))))
+            {
+                // No lossy quoting and no unfiltered fallback. Each request
+                // names one directory and must succeed before its parent.
+                if (paths.Any(path => path.Split('/').Any(part => part is "" or "." or ".." || part.Contains('\\'))))
+                    throw InvalidInventory();
+                foreach (var path in paths.OrderByDescending(path => path.Count(c => c == '/')))
+                    await RequestRemovalAsync(fs, path, true).ConfigureAwait(false);
+                await RequestRemovalAsync(fs, remote, true).ConfigureAwait(false);
+                return;
+            }
+            // Rmdirs also tests each directory with a trailing slash
+            // against FILE rules. Include its direct files (including a
+            // zero-length suffix), never arbitrary subtrees.
+            var rules = paths.Append(remote).Select(path => "+ /" + path + "/*").Append("- **").ToArray();
+            payload = new { fs, remote, leaveRoot = false, _filter = new { FilterRule = rules, IgnoreCase = false } };
+            method = "rmdirs";
+        }
         using var body = new StringContent(JsonSerializer.Serialize(payload), System.Text.Encoding.UTF8, "application/json");
         using var response = await _httpClient.PostAsync($"{_rcUrl}/operations/{method}", body).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
