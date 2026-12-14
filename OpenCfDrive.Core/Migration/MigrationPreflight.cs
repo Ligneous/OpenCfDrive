@@ -92,12 +92,15 @@ public static class MigrationPreflight
 
         // A digest computed against stale metadata is not reusable. Re-list once per
         // directory with definitive findings, never once per file. Keep only this batch.
-        private async Task<bool> ConfirmAsync(string path, Dictionary<string, Group> groups)
+        private async Task<bool> ConfirmAsync(string path, Dictionary<string, Group> groups, bool observation)
         {
             try
             {
                 var listing = await source.ListAsync(path, token).ConfigureAwait(false);
-                if (!listing.Complete || listing.ObservationOnly || listing.LimitReached || listing.Items.Count != groups.Values.Sum(g => g.Remote.Count))
+                var valid = observation
+                    ? listing.ObservationOnly && listing.TrustedObservations
+                    : listing.Complete && !listing.ObservationOnly;
+                if (!valid || listing.LimitReached || listing.Items.Count != groups.Values.Sum(g => g.Remote.Count))
                     return false;
                 var seen = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var item in listing.Items)
@@ -134,6 +137,8 @@ public static class MigrationPreflight
             var remoteComplete = true;
             var overflow = false;
             var observe = folder.Observe;
+            var fileEvidence = false;
+            var invalidEntries = false;
             try
             {
                 if (folder.Depth == 0 || folder.Local.HasValue)
@@ -167,6 +172,7 @@ public static class MigrationPreflight
                     {
                         var listing = await source.ListAsync(path, token).ConfigureAwait(false);
                         overflow |= listing.LimitReached;
+                        fileEvidence = listing.ObservationOnly && listing.TrustedObservations;
                         observe |= listing.ObservationOnly;
                         remoteComplete = listing.Complete && !observe;
                         var count = 0;
@@ -178,6 +184,7 @@ public static class MigrationPreflight
                             if (string.IsNullOrEmpty(item.Name) || item.Path != (path.Length == 0 ? item.Name : path + "/" + item.Name) ||
                                 item.Name.IndexOfAny(['/', '\\']) >= 0 || item.Name is "" or "." or "..")
                             {
+                                invalidEntries = true;
                                 remoteComplete = false;
                                 Emit(new(null, item.Path, null, item.IsDirectory, null, null, Finding.Conflict, "invalid-path"));
                                 continue;
@@ -193,6 +200,7 @@ public static class MigrationPreflight
                     }
                     catch (Exception ex) when (ListingFailure(ex))
                     {
+                        fileEvidence = false;
                         remoteComplete = false;
                     }
                 }
@@ -212,6 +220,9 @@ public static class MigrationPreflight
                     catch (IOException) { localComplete = false; }
                 }
                 if (groups.Values.Any(g => g.Remote.Count > 1)) remoteComplete = false;
+                // Malformed paths or ambiguous siblings invalidate the observed namespace.
+                if (fileEvidence && (groups.Values.Any(g => g.Remote.Count > 1) || invalidEntries))
+                    fileEvidence = false;
                 if (groups.Values.Any(g => g.Local.Count > 1)) localComplete = false;
                 if (!localComplete || !remoteComplete)
                 {
@@ -241,19 +252,21 @@ public static class MigrationPreflight
                     }
                     var left = group.Local.FirstOrDefault();
                     var right = group.Remote.FirstOrDefault();
-                    var row = await CompareAsync(folder, left, right, localComplete, remoteComplete && !observe).ConfigureAwait(false);
+                    var row = await CompareAsync(folder, left, right, localComplete, (remoteComplete && !observe) || (fileEvidence && left != null && right != null)).ConfigureAwait(false);
                     pending.Add((left, right, row));
                 }
 
                 // Defer absence decisions too. A partial second page or a changed
                 // sibling invalidates the directory that supplied this evidence.
-                if (localComplete && remoteComplete && !observe && folder.Remote &&
+                if (localComplete && (remoteComplete || fileEvidence) && folder.Remote &&
                     pending.Any(p => p.Row.LocalHash != null || p.Row.Finding is Finding.LocalOnly or Finding.RemoteOnly or Finding.Directory))
                 {
-                    remoteComplete &= await ConfirmAsync(path, groups).ConfigureAwait(false);
+                    var confirmed = await ConfirmAsync(path, groups, fileEvidence).ConfigureAwait(false);
+                    remoteComplete &= confirmed;
+                    fileEvidence &= confirmed;
                     try { localComplete &= local?.Unchanged() ?? true; }
                     catch (IOException) { localComplete = false; }
-                    if (!localComplete || !remoteComplete) _report.IncompleteScopes++;
+                    if (!observe && (!localComplete || !remoteComplete)) _report.IncompleteScopes++;
                     _report.LocalComplete &= localComplete;
                     _report.RemoteComplete &= remoteComplete;
                 }
@@ -263,14 +276,19 @@ public static class MigrationPreflight
                     var row = candidate;
                     if (row.Finding is not (Finding.Unknown or Finding.Conflict))
                     {
-                        if (observe || !localComplete || !remoteComplete)
-                            row = row with { Finding = Finding.Unknown, Reason = "changed-or-incomplete-list" };
+                        if (!localComplete || (!remoteComplete && !fileEvidence))
+                            row = row with { Finding = Finding.Unknown, Reason = "changed-or-incomplete-list", Content = ContentEvidence.Unverified };
                         else if (left != null && !LocalInventory.Current(root, left))
                         {
                             _report.LocalComplete = false;
-                            row = row with { Finding = Finding.Unknown, Reason = "changed-or-unreadable" };
+                            row = row with { Finding = Finding.Unknown, Reason = "changed-or-unreadable", Content = ContentEvidence.Unverified };
                         }
                     }
+                    if (observe && row.Finding is not (Finding.Unknown or Finding.Conflict))
+                        row = row with { Finding = Finding.Unknown, Reason = row.Content == ContentEvidence.Unverified
+                            ? "changed-or-incomplete-list" : "path-not-proven" };
+                    row = row with { Scope = !localComplete ? ScopeEvidence.Incomplete :
+                        observe ? ScopeEvidence.Observed : remoteComplete ? ScopeEvidence.Complete : ScopeEvidence.Incomplete };
                     if (left?.Directory != true && right?.IsDirectory != true)
                     {
                         Emit(row);
@@ -348,7 +366,16 @@ public static class MigrationPreflight
                 : local.Size != remote.Size
                     ? Result(Finding.Unknown, "inconsistent-size")
                     : Result(Finding.Identical, "matching-hash");
-            return row with { LocalHash = digest, RemoteHash = remote.Hash };
+            return row with
+            {
+                LocalHash = digest, RemoteHash = remote.Hash,
+                Content = row.Finding switch
+                {
+                    Finding.Identical => ContentEvidence.Match,
+                    Finding.Different => ContentEvidence.Mismatch,
+                    _ => ContentEvidence.Unverified
+                }
+            };
         }
     }
 }

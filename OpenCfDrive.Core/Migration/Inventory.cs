@@ -10,13 +10,18 @@ public interface IRemoteInventory
 }
 
 public sealed record InventoryListing(IReadOnlyList<CloudItem> Items, bool Complete,
-    bool ObservationOnly = false, bool LimitReached = false);
+    bool ObservationOnly = false, bool LimitReached = false, bool TrustedObservations = false);
+
+// A digest describes the observed bytes, never namespace uniqueness or authority to mutate.
+public enum ContentEvidence { Unverified, Match, Mismatch }
+public enum ScopeEvidence { Incomplete, Observed, Complete }
 
 public enum Finding { Identical, Different, LocalOnly, RemoteOnly, Conflict, Unknown, Directory }
 
 public sealed record PreflightRow(string? LocalPath, string? RemotePath, bool? LocalDirectory,
     bool? RemoteDirectory, long? LocalBytes, long? RemoteBytes, Finding Finding, string Reason,
-    string? LocalHash = null, string? RemoteHash = null);
+    string? LocalHash = null, string? RemoteHash = null,
+    ContentEvidence Content = ContentEvidence.Unverified, ScopeEvidence Scope = ScopeEvidence.Incomplete);
 
 public sealed record ScanProgress(string Directory, long Entries, long BytesHashed,
     long LocalFiles, long RemoteFiles, long LocalDirectories, long RemoteDirectories);
@@ -38,6 +43,10 @@ public sealed class PreflightReport
     public long LocalBytes { get; internal set; }
     public long RemoteBytes { get; internal set; }
     public long ReusableBytes { get; private set; }
+    public long MatchedBytes { get; private set; }
+    public long MatchedFiles { get; private set; }
+    public long UncertainLocalBytes => LocalBytes - _resolvedBytes;
+    private long _resolvedBytes;
     public long BytesHashed { get; internal set; }
     public bool LocalComplete { get; internal set; } = true;
     public bool RemoteComplete { get; internal set; } = true;
@@ -51,6 +60,13 @@ public sealed class PreflightReport
     {
         Entries++;
         _counts[row.Finding]++;
+        if (row.Content == ContentEvidence.Match)
+        {
+            MatchedFiles++;
+            MatchedBytes = checked(MatchedBytes + row.LocalBytes!.Value);
+        }
+        if (row.Finding is Finding.Identical or Finding.Different or Finding.LocalOnly)
+            _resolvedBytes = checked(_resolvedBytes + (row.LocalBytes ?? 0));
         if (row.Finding == Finding.Identical)
             ReusableBytes = checked(ReusableBytes + row.LocalBytes!.Value);
         if (_rows.Count < limit)
