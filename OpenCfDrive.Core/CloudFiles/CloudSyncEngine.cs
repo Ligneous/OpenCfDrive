@@ -923,7 +923,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         var missing = known.Values.Where(row => !listed.Contains(row.RemotePath) &&
-            !IsEmptyFolderTheServerCannotKeep(row) && !IsOwnChangeInFlight(row.LocalPath, row.RemotePath, listedAt) &&
+            // Object stores need not represent empty prefixes, even after
+            // unregister removed their local placeholders. Preserve these rows.
+            !(!_remoteKeepsEmptyFolders && row.IsDirectory && !_store.GetTree(row.RemotePath).Any(r => !r.IsDirectory)) &&
+            !IsOwnChangeInFlight(row.LocalPath, row.RemotePath, listedAt) &&
             !IsLocalChangePending(row.LocalPath)).ToList();
         if (missing.Count == 0) return missing;
         // A valid empty array alone cannot distinguish an empty mount from a lost one.
@@ -2600,10 +2603,16 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     // A missing or invalid response after a write must not mark the local
     // version in sync. The retry path rechecks the remote before sending.
-    private async Task<CloudItem> GetServerMetadataAsync(string relative, CancellationToken cancellationToken)
+    private async Task<CloudItem> GetServerMetadataAsync(string relative, string? restoredParent, CancellationToken cancellationToken)
     {
         _rc ??= new RcloneRcClient(_rclone);
-        var item = await _rc.StatAsync(_remote, relative, Listing(), cancellationToken).ConfigureAwait(false);
+        // Restoring a missing file can recreate a whole folder. For a small
+        // known sibling set, read back the namespace and uploaded version in
+        // one request. Omitted siblings still require direct object checks.
+        var item = restoredParent == null
+            ? await _rc.StatAsync(_remote, relative, Listing(), cancellationToken).ConfigureAwait(false)
+            : (await _rc.ListDirectoryAsync(_remote, restoredParent, Listing(), cancellationToken)
+                .ConfigureAwait(false)).SingleOrDefault(i => i.Path == relative);
         return item is { IsDirectory: false } ? item : throw InconsistentListing();
     }
 
@@ -3562,7 +3571,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
             // A plain file still as it was last synced (unregistering leaves
             // downloaded files so): made a placeholder again, not sent again.
-            if (!state.IsPlaceholder && record is { IsDirectory: false, SyncedLocalState: not null } && MatchesLastSync(localPath, record))
+            if (!state.IsPlaceholder && record is { IsDirectory: false, InSync: true, SyncedLocalState: not null } && MatchesLastSync(localPath, record))
             {
                 _placeholders.ConvertToPlaceholder(localPath, CloudPlaceholderService.BuildFileIdentity(record.RemotePath), markInSync: true);
                 ClearState(localPath);
@@ -3583,11 +3592,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // a file it deleted is uploaded again.
         _rc ??= new RcloneRcClient(_rclone);
         var server = await _rc.StatAsync(_remote, relative, Listing(), cancellationToken).ConfigureAwait(false);
+        string? restoredParent = null;
         if (ServerMovedOn(record, server))
         {
             if (server is null)
             {
-                _store.DeleteByRemotePath(record!.RemotePath);
+                var slash = relative.LastIndexOf('/');
+                if (slash > 0 && _store.GetChildren(relative[..slash]).Count is > 1 and <= MaxTimeLookups)
+                    restoredParent = relative[..slash];
                 _log?.Invoke($"Server deleted '{relative}', which has local changes: they are kept and uploaded again.");
                 record = null;
             }
@@ -3671,7 +3683,20 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         try
         {
             await _rc.UploadFileAsync(fs, remoteDirectory, localPath, cancellationToken, UploadGroup(transfer)).ConfigureAwait(false);
-            arrived = await GetServerMetadataAsync(relative, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                arrived = await GetServerMetadataAsync(relative, restoredParent, cancellationToken).ConfigureAwait(false);
+            }
+            catch (HttpRequestException error) when (restoredParent == null)
+            {
+                // A successful transfer and an unverified version are distinct.
+                // Keep the local bytes. Do not mark in sync or dehydrate.
+                ReportProblem($"Could not read server metadata for '{relative}': {error.Message}");
+                RememberOwnUpload(localPath, relative, record, state, new CloudItem { Size = sent.Length });
+                _transfers.Done(transfer);
+                _log?.Invoke($"Uploaded '{relative}' but server metadata remains unverified.");
+                return true;
+            }
             if (await FindWhatArrivedWrongAsync(localPath, sent, arrived).ConfigureAwait(false) is { } wrong)
             {
                 if (arrived is not null && await IsOwnUploadAsync(localPath, relative, sent, arrived, cancellationToken).ConfigureAwait(false))

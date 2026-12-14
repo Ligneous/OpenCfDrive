@@ -16,6 +16,6 @@ The v0.7.0 build and guarded test entry point are documented. The fork's [initia
 | P2 | Evaluate usability improvements | Branding, native UI, provider setup, sharing, versions, caching, transfer policies and multiple roots |
 | P3 | Research only | Additional backends, encryption and unified management as needs emerge |
 
-P0.2 has an [independent risk assessment](docs/custom/sync-risk.md) under review. Engine gates, persistent pause, approval and audit remain pending.
+P0.2 has an accepted [independent risk assessment](docs/custom/sync-risk.md). Engine gates, persistent pause, approval and audit remain pending.
 
 Record evidence, outstanding risks and the relevant baseline after each significant change. Keep proposals separate from verified results.

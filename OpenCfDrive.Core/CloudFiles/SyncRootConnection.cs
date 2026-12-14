@@ -783,7 +783,8 @@ public sealed class SyncRootConnection : IDisposable
                 // Keep offline cache access, but an invalid reply cannot
                 // promote a previous listing to a fresh complete observation.
                 _listedOk.TryRemove(directory, out _);
-                return ([], false, null, ServerConnection.IsUnreachable(ex) && WasListedBefore(directory));
+                var cached = WasListedBefore(directory);
+                return ([], false, null, cached && ex is not (InvalidDataException or System.Text.Json.JsonException));
             }
             finally
             {
