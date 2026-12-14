@@ -830,11 +830,20 @@ internal sealed class TrayApp : ApplicationContext, IDriveApp
                 return notStopped;
             }
 
+            if (syncChanged && (!CanSwitch(before.SyncRoot.Value) || !CanSwitch(after.SyncRoot.Value)))
+                return "Sync settings cannot change while a journal is missing, unreadable or has pending work.";
+
+            static bool CanSwitch(string root) => SqliteMetadataStore.MayChangeDrive(
+                SyncStatePaths.DatabasePath(root), SyncStatePaths.FallbackDatabasePath(root));
+
             // First, while nothing else has changed yet: the state of a folder
             // that held another remote's drive no longer applies.
             if (change.DiscardOldState)
             {
-                SqliteMetadataStore.Delete(SyncStatePaths.DatabasePath(after.SyncRoot.Value));
+                var state = SyncStatePaths.DatabasePath(after.SyncRoot.Value);
+                if (!SqliteMetadataStore.CanDiscardState(state))
+                    return "Cannot discard previous sync state. Check pending operations and database access first.";
+                SqliteMetadataStore.DiscardSettled(state);
             }
 
             if (change.OldSyncRootToUnregister is { } oldRoot && SyncRootRegistrar.IsSyncRoot(oldRoot))

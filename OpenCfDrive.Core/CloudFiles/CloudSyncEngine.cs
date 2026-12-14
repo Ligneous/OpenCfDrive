@@ -540,12 +540,37 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         return false;
     }
 
+    // No registration, cleanup or materialization before this check.
+    // A backend description detects drift, not ownership.
+    internal async Task VerifyEndpointAsync(CancellationToken token)
+    {
+        _rc ??= new RcloneRcClient(_rclone);
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                _capabilities = await _rc.GetCapabilitiesAsync(_remote, token).ConfigureAwait(false);
+                if (_rc.BackendStamp is not { } backend || !_store.BindEvidence("GuardBackend", backend))
+                    throw new SyncHeldException();
+                _remoteKeepsEmptyFolders = _capabilities.CanHaveEmptyDirectories;
+                return;
+            }
+            catch (Exception ex) when (attempt < 12 && IsRcStartUpTransient(ex))
+            {
+                await Task.Delay(TimeSpan.FromSeconds(1), token).ConfigureAwait(false);
+            }
+        }
+    }
+
     public async Task<SyncRootStatus> InitializeAsync(CancellationToken cancellationToken = default)
     {
-        var missingRoot = !Directory.Exists(_syncRootPath);
+        if (!_store.StillCurrent(ExpectedGeneration)) throw new SyncHeldException();
+        var missingRoot = !KnownPath(_syncRootPath, directory: true);
         _store.Initialize();
         if (missingRoot && (_store.TrackedCount() != 0 || _store.GetPendingChanges().Count != 0))
             throw new SyncHeldException();
+        if (_store.PendingHold() != null) throw new SyncHeldException();
+        await VerifyEndpointAsync(cancellationToken).ConfigureAwait(false);
         Directory.CreateDirectory(_syncRootPath);
         BindExecutionRoot();
         RequireHealthyScope();
@@ -561,7 +586,7 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             // Mock mode still needs the rclone clients so hydration + upload
             // exercise the same code paths as the real mount.
-            _rc = new RcloneRcClient(_rclone);
+            _rc ??= new RcloneRcClient(_rclone);
             _serve = new RcloneServeClient(_rclone, _remote);
             _scheduler = new SyncScheduler(RunAsync, SyncScheduler.ConfiguredInterval());
             _log?.Invoke("MOCK MODE: no sync root registration; using a plain directory.");
@@ -574,7 +599,7 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
             if (registered)
             {
-                _rc = new RcloneRcClient(_rclone);
+                _rc ??= new RcloneRcClient(_rclone);
                 _serve = new RcloneServeClient(_rclone, _remote);
 
                 // Checked with a request for one name in the drive's top
@@ -689,8 +714,6 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             try
             {
-                _capabilities = await _rc.GetCapabilitiesAsync(_remote, cancellationToken).ConfigureAwait(false);
-                _remoteKeepsEmptyFolders = _capabilities.CanHaveEmptyDirectories;
                 if (!_remoteKeepsEmptyFolders)
                 {
                     _log?.Invoke($"'{_remote}' keeps no empty folders (folders are parts of file names there): an empty folder made here stays only here until a file is put in it.");
@@ -714,7 +737,7 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
             catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or System.Text.Json.JsonException)
             {
-                // Assume folders are kept and no hashes, as on most remotes.
+                // Optional discovery cannot authorize a different backend.
             }
         }
 
@@ -1539,6 +1562,7 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
             ClearStates(from);
         }
         catch (Exception ex) when (ex is SyncHeldException ||
+            (sent == null && from.Any(c => c.JournalId != 0 && c.Kind == LocalChangeKind.Renamed)) ||
             (sent == null && ex is not RemovalRefusedException &&
              from.Any(c => c.JournalId != 0 && c.Kind == LocalChangeKind.Deleted)))
         {
@@ -2079,6 +2103,8 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private void ApplyServerFileDelete(FileRecord record)
     {
+        if (!RootCurrent() || !SameRow(record, _store.GetByRemotePath(record.RemotePath))) throw new SyncHeldException();
+        var existed = KnownPath(record.LocalPath, directory: false);
         if (HasUnsyncedLocalChanges(record.LocalPath))
         {
             RestoreToServer(record, "deleted it");
@@ -2088,11 +2114,14 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _serverDeletes[record.RemotePath] = DateTimeOffset.UtcNow;
         try
         {
-            if (File.Exists(record.LocalPath))
+            if (KnownPath(record.LocalPath, directory: false))
             {
+                if (!existed || !RootCurrent() || _changes.HasChangeFor(record.LocalPath) ||
+                    HasUnsyncedLocalChanges(record.LocalPath)) throw new SyncHeldException();
                 File.Delete(record.LocalPath);
             }
 
+            if (!RootCurrent() || KnownPath(record.LocalPath, directory: false)) throw new SyncHeldException();
             _store.DeleteByRemotePath(record.RemotePath);
             _log?.Invoke($"Server deleted '{record.RemotePath}'; removed the local file.");
         }
@@ -2140,7 +2169,7 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         var edited = new List<string>();
         var (files, folders) = InspectSubtree(record.LocalPath);
-        if (Directory.Exists(record.LocalPath))
+        if (KnownPath(record.LocalPath, directory: true))
         {
             // Only enumerations by other processes are forwarded to the
             // provider, so this sees exactly what is on disk.
@@ -2168,7 +2197,7 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _serverDeletes[prefix] = DateTimeOffset.UtcNow;
         try
         {
-            if (Directory.Exists(record.LocalPath))
+            if (KnownPath(record.LocalPath, directory: true))
             {
                 // A new arrival must prevent removal, never be swept up.
                 foreach (var file in files)
@@ -2181,6 +2210,7 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 Directory.Delete(record.LocalPath);
             }
 
+            if (!RootCurrent() || KnownPath(record.LocalPath, directory: true)) throw new SyncHeldException();
             _store.DeleteTree(prefix);
             _store.DeleteByRemotePath(record.RemotePath);
             _log?.Invoke($"Server deleted folder '{prefix}'; removed the local folder.");

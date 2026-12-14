@@ -7,6 +7,16 @@ namespace OpenCfDrive.Core.CloudFiles;
 public sealed partial class CloudSyncEngine
 {
     private string? _boundRoot;
+    private string? _configStamp;
+    public string? ManagedConfigPath { private get; init; }
+    public string? ExpectedGeneration { private get; init; }
+
+    private string ConfigStamp()
+    {
+        if (string.IsNullOrWhiteSpace(ManagedConfigPath)) return "unmanaged";
+        using var stream = new FileStream(ManagedConfigPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        return Convert.ToHexString(SHA256.HashData(stream));
+    }
     private readonly HashSet<long> _replayed = [];
     internal RiskLimits? ReviewPolicy { get; init; }
 
@@ -17,15 +27,32 @@ public sealed partial class CloudSyncEngine
 
     internal void BindExecutionRoot()
     {
+        _boundRoot = null;
         var identity = CloudPlaceholderService.RootIdentity(_syncRootPath) ?? throw new SyncHeldException();
         var scope = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
             identity + "\0" + Path.GetFullPath(_syncRootPath).ToUpperInvariant() + "\0" + _remote)));
         if (!_store.BindScope(scope)) throw new SyncHeldException();
+        _configStamp = ConfigStamp();
+        if (!_store.BindEvidence("GuardConfig", _configStamp)) throw new SyncHeldException();
         _boundRoot = identity;
     }
 
-    private bool RootCurrent() => _boundRoot != null &&
-        CloudPlaceholderService.RootIdentity(_syncRootPath) == _boundRoot;
+    private static bool KnownPath(string path, bool directory)
+    {
+        try
+        {
+            var attributes = File.GetAttributes(path);
+            if (attributes.HasFlag(FileAttributes.Directory) != directory) throw new SyncHeldException();
+            return true;
+        }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return false;
+        }
+    }
+
+    private bool RootCurrent() => _boundRoot != null && _store.StillCurrent(ExpectedGeneration) &&
+        CloudPlaceholderService.RootIdentity(_syncRootPath) == _boundRoot && ConfigStamp() == _configStamp;
 
     private void RequireHealthyScope()
     {

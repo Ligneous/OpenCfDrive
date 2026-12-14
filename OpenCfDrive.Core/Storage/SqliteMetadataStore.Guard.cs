@@ -60,6 +60,61 @@ public sealed partial class SqliteMetadataStore
         return PendingHold(command);
     }
 
+    // Shown by the existing service status and troubleshooting views. Do
+    // not load object paths, transfer details or the entire plan for a pulse.
+    public string? PauseSummary()
+    {
+        using var db = Open();
+        using var command = db.CreateCommand();
+        using var transaction = db.BeginTransaction(deferred: true);
+        command.Transaction = transaction;
+        if (PendingHold(command) is not { } hold) return null;
+        command.CommandText = """
+            SELECT Deletes,Overwrites,Moves,Releases,Bytes FROM SyncGuard WHERE Id=$id;
+            """;
+        command.Parameters.AddWithValue("$id", hold.Id);
+        using var row = command.ExecuteReader();
+        if (!row.Read()) throw new InvalidOperationException("Missing sync plan.");
+        var reason = hold.State switch
+        {
+            GuardState.Blocked => "evidence blocked",
+            GuardState.Review => "review required",
+            GuardState.Partial => "partially completed",
+            _ => "outcome pending verification"
+        };
+        return $"Sync paused for this drive ({reason}, {hold.Reasons}). {hold.Direction} plan #{hold.Id}: " +
+               $"{row.GetInt64(0)} deletions, {row.GetInt64(1)} replacements, {row.GetInt64(2)} moves, " +
+               $"{row.GetInt64(3)} releases, {row.GetInt64(4)} bytes. Keep the journal for reconciliation.";
+    }
+
+    // The settings path can discard a previous database. Check after the
+    // service has stopped, without creating or upgrading a missing database.
+    public static bool CanDiscardState(string path)
+    {
+        try
+        {
+            try { File.GetAttributes(path); }
+            catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
+            {
+                return false;
+            }
+            using var db = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = path, Mode = SqliteOpenMode.ReadOnly, Pooling = false
+            }.ToString());
+            db.Open();
+            using var command = db.CreateCommand();
+            command.CommandText = "SELECT count(*) FROM PendingChanges;";
+            if ((long)command.ExecuteScalar()! != 0) return false;
+            command.CommandText = "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='SyncGuard';";
+            return (long)command.ExecuteScalar()! == 0 || PendingHold(command) == null;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or SqliteException)
+        {
+            return false;
+        }
+    }
+
     internal GuardReceipt ReserveImpact(GuardDirection direction, GuardSource source, Impact proposed,
         long baseline, RiskReason faults, RiskLimits? policy, DateTimeOffset now, bool preview = false, int filesAtRisk = 0)
     {

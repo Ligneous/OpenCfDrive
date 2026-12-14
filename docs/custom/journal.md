@@ -1,0 +1,7 @@
+# State continuity (draft)
+
+A service opens one primary database. A prior alternate database requires investigation. Never substitute an empty store on access failure. Existing journals with the expected legacy schema acquire a random generation on first use. A matching sidecar is required thereafter. Preserve the database, its SQLite side files and the generation together. Loss of either half, a failed initial write, ambiguous storage, a pending hold or a changed remote stops startup. Do not delete evidence to resume. Settings changes check both roots after stopping the worker. Pending notifications prevent discarding state.
+
+Startup checks the RC description before registration, cleanup and population. Root identity and the managed configuration digest are checked before registration and again at execution gates. A digest detects drift, including legitimate token refresh, without proving account ownership. This does not detect rollback of an entire matching snapshot or loss of all state, registration and local content together. A legacy empty root with no history cannot prove previous ownership. External configuration and changes inside a running RC instance need provider-specific evidence.
+
+The execution draft alone retains aggregate receipts. A failed rename retains its notification. Keeping it is insufficient for safe replay after a lost response. The dependent reconciliation draft must be reviewed together with these changes before rollout. No production review thresholds or override are enabled.
