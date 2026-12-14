@@ -46,6 +46,7 @@ public sealed class SyncRecoveryTests
         {
             child.StandardInput.WriteLine(id.ToString("N"));
             child.StandardInput.WriteLine(f.Port);
+            child.StandardInput.WriteLine(barrier);
             child.StandardInput.Close();
             var exited = child.WaitForExitAsync();
             async Task<HttpListenerContext> Request()
@@ -65,9 +66,27 @@ public sealed class SyncRecoveryTests
                     await f.Reply("deletefile", "{}");
                 }
             }
+            if (barrier == "move") await f.Reply("list", """{"list":[]}""");
+            if (barrier == "overwrite")
+            {
+                await f.Reply("stat", Version);
+                await f.Reply("stat", Missing);
+            }
             var pending = await Request();
-            Assert.Equal("/operations/" + (barrier == "after" ? "deletefile" : "stat"),
-                pending.Request.Url!.AbsolutePath);
+            var expected = barrier switch
+            {
+                "after" => "deletefile",
+                "move" => "movefile",
+                "overwrite" => "uploadfile",
+                _ => "stat"
+            };
+            Assert.Equal("/operations/" + expected, pending.Request.Url!.AbsolutePath);
+            if (barrier is "move" or "overwrite")
+            {
+                using var body = new StreamReader(pending.Request.InputStream);
+                var sent = await body.ReadToEndAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Contains(barrier == "move" ? "d/y" : "synthetic edit", sent);
+            }
             if (barrier == "after") Assert.True(remote.Remove("x"));
             child.Kill();
             await exited.WaitAsync(TimeSpan.FromSeconds(20));
@@ -78,6 +97,35 @@ public sealed class SyncRecoveryTests
             if (!child.HasExited) child.Kill();
             await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(20));
         }
+    }
+
+    [Theory]
+    [InlineData("move")]
+    [InlineData("overwrite")]
+    public async Task InterruptedWriteIsHeldAfterProcessExit(string operation)
+    {
+        var id = Guid.NewGuid();
+        await using var f = new Fixture(probe: id);
+        Track(f, "d/x");
+        var target = operation == "move" ? Path.Combine(f.Folder, "y") : f.Sentinel;
+        File.WriteAllText(target, "synthetic edit");
+        if (operation == "move")
+            f.Store.AddPendingChange(PendingChangeKind.Rename, "d/x", f.Sentinel, target);
+        var remote = new HashSet<string> { "x" };
+        await Interrupt(f, id, operation, remote);
+        var reopened = new SqliteMetadataStore(f.Store.DbPath);
+        var hold = reopened.PendingHold()!;
+        var plan = reopened.ReadPlan(hold.Id);
+        Assert.Equal(StepPhase.Dispatching, Assert.Single(plan.Steps).Phase);
+        Assert.Equal(operation == "move" ? 1 : 0, plan.Impact.Moves);
+        Assert.Equal(operation == "overwrite" ? 1 : 0, plan.Impact.Overwrites);
+        Assert.Equal(RecoveryState.Uncertain, f.Engine.InspectRecovery().State);
+        await Assert.ThrowsAnyAsync<IOException>(() => f.Engine.PrepareRecoveryAsync(default));
+        await Assert.ThrowsAnyAsync<IOException>(() => f.Engine.SendLocalChangesAsync(default));
+        Assert.Equal(hold, reopened.PendingHold());
+        Assert.Equal("synthetic edit", File.ReadAllText(target));
+        Assert.NotNull(reopened.GetByRemotePath("d/x"));
+        if (operation == "move") Assert.Equal(target, Assert.Single(reopened.GetPendingChanges()).NewLocalPath);
     }
 
     [Theory]

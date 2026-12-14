@@ -34,9 +34,24 @@ The [engine](../../OpenCfDrive.Core/CloudFiles/CloudSyncEngine.Recovery.cs) and 
 
 Keep production numeric limits off until all holds have safe recovery. Evaluate inclusive one-hour windows per root and direction. Start removal review at 64 actions, 8 GiB across at least two actions, or 20 percent of a known baseline with at least eight actions. For replacement evaluate 128 actions, 16 GiB over four or more actions, or 30 percent with at least sixteen. These are hypotheses for synthetic replay, not measured usage percentiles. Floors avoid flagging one large edit or a small normal batch. Eight of forty removals or two groups of 32 reach review. A missing source or unprotected edit still blocks immediately. Exclude additions. Keep non-replacing moves and verified release separate from deletion. A replacing move pays the replacement cost. Implement separate and mixed windows before enabling policy. An hour catches split bursts but misses slow loss. Keep seven days of settled local audit for diagnosis, never expire pending work. A long hold needs fresh accounting at recovery.
 
-Run SyncExecutionTests, SyncRiskTests and RemoteListingSafetyTests with synthetic roots and the complete disposable Cloud and Mock matrix. Include lost roots, partial directory requests, unexpected HTTP responses, split batches, competing database connections and process interruptions. SyncRecoveryTests kills only a dedicated synthetic probe at request barriers and checks the reopened journal, queue, sibling and observed requests. Include changed evidence, interrupted rechecks and rollback. This is process loss, not physical power loss.
+Run SyncExecutionTests, SyncRiskTests and RemoteListingSafetyTests with synthetic roots and the complete disposable Cloud and Mock matrix. Include lost roots, partial directory requests, unexpected HTTP responses, split batches, competing database connections and process interruptions. SyncRecoveryTests kills only a dedicated synthetic probe at request barriers and checks the reopened journal, queue, sibling and observed requests. Include changed evidence, interrupted rechecks and rollback. The synthetic worker also stops after the listener receives a move or overwrite body and before the response. Reopening must expose the dispatch, preserve the edit and prevent deletion recovery from approving a different operation. This is process loss, not physical power loss.
 
 The first execution matrix caught an overbroad collision check on editor temporary saves (C13), an empty-folder false alarm and regressions in refusal handling. Keep the original contracts. The preceding listing candidate passed all 17 jobs on retry. The C19 first attempt included two preceding conflict reads in its byte count. Retain the request budgets.
+
+## Joint acceptance
+
+The [execution candidate](https://github.com/Ligneous/OpenCfDrive/actions/runs/49337660333) passed 17 jobs with 754 unit and contract tests after a [failed rename denial contract](https://github.com/Ligneous/OpenCfDrive/actions/runs/49334378936). The [dependent reconciliation candidate](https://github.com/Ligneous/OpenCfDrive/actions/runs/49339109618) passed 17 jobs with 770 tests. Evaluate the omission follow-up on top of both. Do not deploy the execution draft alone. It lacks durable write intent and same-name namespace checks. Test each new merge candidate again after updating the base.
+
+Use the following recovery boundaries pending further review.
+
+| Operation | Current boundary and next step |
+| --- | --- |
+| Flat removal | Synthetic one-use review and settlement. Check the source, local absence and unchanged sibling before settling. Never resend an unknown dispatch |
+| Tree, move out or complete empty transition | Keep the hold. Reconcile each child, preserve changed objects, require fresh scope evidence and replan only remaining work |
+| Overwrite and rename | Record dispatch, retain unresolved outcomes and replan corroborated conflicts or denials. A complete endpoint comparison and safe production settlement are outstanding |
+| Incoming replacement and release | Preserve unsent edits and recompute against current state. No automatic replay of a release. Incoming attempt counts do not provide per-item recovery |
+
+Before an adoption experiment, prove recoverable conversion intent, local identity and resident byte preservation, refusal of automatic release and sync, and a safe response to missing state. Real adoption also requires separate scope and live backend acceptance. Keep numeric policy and production approvals disabled until verified settlement is reachable.
 
 ## Original upstream mutation boundaries
 
