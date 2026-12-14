@@ -997,6 +997,11 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
             start = priorCheck.Count;
             stamp = priorCheck.Stamp;
         }
+        // For larger batches make progress independently of the normal
+        // polling interval. Keep one request stream, yield between groups
+        // and return the listing lock periodically. No partial publication.
+        var sustained = probes.Count > 32;
+        var began = System.Diagnostics.Stopwatch.StartNew();
         var budget = probeBudget;
         for (int i = start; i < probes.Count; i++)
         {
@@ -1005,12 +1010,20 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
             budget -= leaf ? 2 : 1;
             if (budget < 0)
             {
-                _store.SaveCheck(directory, hash!, i, stamp);
-                throw InconsistentListing();
+                if (!sustained || began.Elapsed >= TimeSpan.FromSeconds(30))
+                {
+                    _store.SaveCheck(directory, hash!, i, stamp);
+                    throw new InvalidDataException($"Checking remote omissions ({i} of {probes.Count}). Local files retained.");
+                }
+                await Task.Delay(TimeSpan.FromSeconds(1), token).ConfigureAwait(false);
+                RequireHealthyScope();
+                budget = probeBudget - (leaf ? 2 : 1);
             }
             var path = row.RemotePath.TrimEnd('/');
             if (await _rc!.LookupAsync(_remote, path, new ListingOptions(WithTimes: false),
                 filesOnly: !row.IsDirectory, token).ConfigureAwait(false) is not null)
+                throw InconsistentListing();
+            if (!row.IsDirectory && !await NoDirectoryAtAsync(path, token).ConfigureAwait(false))
                 throw InconsistentListing();
             // A directory stat may itself use the same parent listing. Also
             // require a known surviving sibling and a typed child-list error.
@@ -1019,9 +1032,31 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 !await _rc.ConfirmsMissingDirectoryAsync(_remote, path, token).ConfigureAwait(false)))
                 throw InconsistentListing();
         }
-        if (!RootCurrent() || DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - stamp > 30 * 60_000)
-            throw InconsistentListing();
+        if (sustained)
+        {
+            var final = await _rc!.ListDirectoryAsync(_remote, directory,
+                Listing(withTimes: !_capabilities.ListsWithoutTimes), token).ConfigureAwait(false);
+            if (_capabilities.ListsWithoutTimes)
+                final = await WithTimesWhereNeededAsync(directory, final, known, token).ConfigureAwait(false);
+            if (SqliteMetadataStore.Evidence(items.OrderBy(x => x.Path, StringComparer.Ordinal)) !=
+                SqliteMetadataStore.Evidence(final.OrderBy(x => x.Path, StringComparer.Ordinal)) ||
+                probes.Any(row => !SameRow(row, _store.GetByRemotePath(row.RemotePath)) ||
+                    IsLocalChangePending(row.LocalPath))) throw InconsistentListing();
+        }
+        var age = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - stamp;
+        if (!RootCurrent() || age < 0 || age > 30 * 60_000) throw InconsistentListing();
         return missing;
+    }
+
+    // filesOnly suppresses directories. Check for a same-name namespace
+    // independently. Object stores may represent only nonempty prefixes.
+    private async Task<bool> NoDirectoryAtAsync(string path, CancellationToken token)
+    {
+        if (_remoteKeepsEmptyFolders)
+            return await _rc!.ConfirmsMissingDirectoryAsync(_remote, path, token).ConfigureAwait(false);
+        var children = await _rc!.ListDirectoryAsync(_remote, path,
+            new ListingOptions(WithTimes: false), token).ConfigureAwait(false);
+        return children.Count == 0;
     }
 
     private static void CheckSupplement(CloudItem original, CloudItem? timed)

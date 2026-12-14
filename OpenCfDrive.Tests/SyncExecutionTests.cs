@@ -213,7 +213,7 @@ public sealed class SyncExecutionTests
         var scan = f.Engine.ListNewRemoteEntriesAsync("", default);
         await f.Reply("list", """{"list":[{"Name":"other","Path":"other","IsDir":true,"Size":0}]}""");
         await f.Reply("stat", """{"item":null}""");
-        await f.Reply("stat", """{"item":null}""");
+        await f.MissingFile();
         await scan;
         await f.Engine.ApplyServerChangesAsync("");
         Assert.Equal("local", File.ReadAllText(extra));

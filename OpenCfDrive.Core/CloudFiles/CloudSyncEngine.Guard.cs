@@ -362,13 +362,16 @@ public sealed partial class CloudSyncEngine
                     for (int i = suffix.IndexOf('/'); i >= 0; i = suffix.IndexOf('/', i + 1))
                         expected.Add(suffix[..i]);
                 }
-                var nested = expected.Count != 0;
+                var nested = expected.ToArray();
                 if (await OnlyKnownEmptyFoldersAsync(relative, expected).ConfigureAwait(false))
                 {
                     foreach (var dir in directories)
                         _store.Advance(receipt.Id, dir, StepPhase.Prepared, StepPhase.Dispatching);
                     if (!ConfirmAbsent(relative)) throw new SyncHeldException();
-                    await _rc.RequestRemovalAsync(fs, directory, emptyDirectories: true, recursive: nested).ConfigureAwait(false);
+                    await _rc.RequestRemovalAsync(fs, directory, emptyDirectories: true, descendants: nested).ConfigureAwait(false);
+                    if (nested.Length != 0 &&
+                        !await _rc.ConfirmsMissingDirectoryAsync(_remote, relative, default).ConfigureAwait(false))
+                        throw new SyncHeldException();
                     removed = true;
                 }
             }

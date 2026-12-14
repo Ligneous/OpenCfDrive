@@ -111,11 +111,13 @@ public sealed class SyncRecoveryTests
         await Interrupt(f, id, "rechecking", remote);
         Assert.Equal(hold, reopened.PendingHold());
         var preparing = f.Engine.PrepareRecoveryAsync(default);
-        await f.Reply("stat", applied ? Missing : Version);
+        if (applied) await f.MissingFile();
+        else await f.Reply("stat", Version);
         if (applied) await f.Reply("list", Sibling);
         var ticket = (await preparing).Ticket!.Value;
         var confirming = f.Engine.ConfirmRecoveryAsync(ticket, default);
-        await f.Reply("stat", applied ? Missing : Version);
+        if (applied) await f.MissingFile();
+        else await f.Reply("stat", Version);
         if (applied) await f.Reply("list", Sibling);
         else
         {
@@ -258,7 +260,7 @@ public sealed class SyncRecoveryTests
         {
             var scan = f.Engine.ListNewRemoteEntriesAsync("d", default);
             await f.Reply("list", """{"list":[]}""");
-            for (int i = 0; i < count; i++) await f.Reply("stat", Missing);
+            for (int i = 0; i < count; i++) await f.MissingFile();
             await Assert.ThrowsAsync<InvalidDataException>(() => scan.WaitAsync(TimeSpan.FromSeconds(5)));
             if (count == 8) Track(f, "d/new");
             await f.Engine.ApplyServerChangesAsync("d");
@@ -287,6 +289,42 @@ public sealed class SyncRecoveryTests
     }
 
     [Fact]
+    public async Task FilesOnlyCannotAuthorizeDeletionOfAReplacedPath()
+    {
+        await using var f = new Fixture();
+        f.Seed();
+        var scan = f.Engine.ListNewRemoteEntriesAsync("d", default);
+        await f.Reply("list", """{"list":[]}""");
+        await f.Reply("stat", Missing);
+        await f.Reply("list", """{"list":[]}""");
+        await Assert.ThrowsAsync<InvalidDataException>(() => scan);
+        await f.AssertRetained();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SustainedProbesRequireAFinalUnchangedScope(bool stable)
+    {
+        await using var f = new Fixture();
+        const string empty = """{"list":[]}""";
+        for (int i = 0; i < 33; i++) Track(f, $"d/{i}");
+        var first = f.Engine.ListNewRemoteEntriesAsync("d", default);
+        await f.Reply("list", empty);
+        await Assert.ThrowsAsync<InvalidDataException>(() => first);
+
+        var scan = f.Engine.ListNewRemoteEntriesAsync("d", default);
+        await f.Reply("list", empty);
+        for (int i = 0; i < 33; i++) await f.MissingFile();
+        Assert.Equal(33, f.Store.GetChildren("d").Count);
+        await f.Reply("list", stable ? empty : Sibling);
+        if (stable) await scan;
+        else await Assert.ThrowsAsync<InvalidDataException>(() => scan);
+        await f.Engine.ApplyServerChangesAsync("d");
+        Assert.Equal(stable ? 0 : 33, f.Store.GetChildren("d").Count);
+    }
+
+    [Fact]
     public async Task LargeOmissionAdvancesWithoutPublishingPartialDiffs()
     {
         await using var f = new Fixture();
@@ -296,7 +334,7 @@ public sealed class SyncRecoveryTests
             var listing = f.Engine.ListNewRemoteEntriesAsync("d", default);
             await f.Reply("list", """{"list":[]}""");
             for (int i = 0; i < count; i++)
-                await f.Reply("stat", Missing);
+                await f.MissingFile();
             if (count == 1) await listing;
             else await Assert.ThrowsAsync<InvalidDataException>(() => listing);
             await f.Engine.ApplyServerChangesAsync("d");
