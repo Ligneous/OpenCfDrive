@@ -67,6 +67,32 @@ public sealed partial class RcloneRcClient : IDisposable
 
     public string RcUrl => _rcUrl;
 
+    internal string? BackendStamp { get; private set; }
+
+    internal async Task<bool> ConfirmsMissingDirectoryAsync(string remotePath, string path, CancellationToken token)
+    {
+        var (fs, prefix) = SplitRemote(remotePath);
+        var remote = prefix.Length == 0 ? path : prefix + "/" + path;
+        var opt = ListingOpt(new ListingOptions(WithTimes: false), false);
+        using var body = new StringContent(JsonSerializer.Serialize(new { fs, remote, opt }), System.Text.Encoding.UTF8, "application/json");
+        using var response = await _httpClient.PostAsync($"{_rcUrl}/operations/list", body, token).ConfigureAwait(false);
+        if (response.StatusCode != System.Net.HttpStatusCode.NotFound || response.Content.Headers.ContentRange != null)
+            return false;
+        using var doc = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false),
+            new JsonDocumentOptions { AllowDuplicateProperties = false });
+        var obj = doc.RootElement;
+        return obj.ValueKind == JsonValueKind.Object &&
+            obj.EnumerateObject().Select(p => p.Name).Distinct().Count() == obj.GetPropertyCount() &&
+            obj.TryGetProperty("error", out var error) &&
+            error.GetString() is "directory not found" or "error in ListJSON: directory not found" &&
+            obj.TryGetProperty("status", out var status) && status.GetInt32() == 404 &&
+            obj.TryGetProperty("path", out var route) && route.GetString() == "operations/list" &&
+            obj.TryGetProperty("input", out var input) && input.ValueKind == JsonValueKind.Object &&
+            input.EnumerateObject().Select(p => p.Name).Distinct().Count() == input.GetPropertyCount() &&
+            input.GetProperty("fs").GetString() == fs &&
+            input.GetProperty("remote").GetString() == remote;
+    }
+
     public static (string Fs, string Remote) SplitRemote(string remotePath)
     {
         var value = remotePath.Trim();
@@ -672,6 +698,10 @@ public sealed partial class RcloneRcClient : IDisposable
 
         if (!response.IsSuccessStatusCode)
         {
+            if (response.StatusCode == System.Net.HttpStatusCode.Forbidden ||
+                (response.StatusCode == System.Net.HttpStatusCode.InternalServerError &&
+                 ErrorOf(body).Contains("403 Forbidden", StringComparison.OrdinalIgnoreCase)))
+                throw new UnauthorizedAccessException("Remote move denied.");
             throw new InvalidOperationException(
                 $"operations/movefile failed ({(int)response.StatusCode}): {body}");
         }
@@ -694,6 +724,19 @@ public sealed partial class RcloneRcClient : IDisposable
         using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false));
+        var root = doc.RootElement;
+        BackendStamp = null;
+        if (root.ValueKind == JsonValueKind.Object &&
+            root.TryGetProperty("Name", out var name) && name.ValueKind == JsonValueKind.String &&
+            !string.IsNullOrWhiteSpace(name.GetString()) &&
+            root.TryGetProperty("Root", out var folder) && folder.ValueKind == JsonValueKind.String &&
+            root.TryGetProperty("String", out var description) && description.ValueKind == JsonValueKind.String &&
+            !string.IsNullOrWhiteSpace(description.GetString()))
+            BackendStamp = Storage.SqliteMetadataStore.Evidence(new
+            {
+                name, folder, description,
+                Backend = root.TryGetProperty("Type", out var type) ? type.ToString() : null
+            });
         return RemoteCapabilities.FromFsInfo(doc.RootElement);
     }
 
@@ -779,6 +822,12 @@ public sealed partial class RcloneRcClient : IDisposable
     /// A directory that still holds files is left alone, so this never
     /// deletes anything the client has not seen. Missing paths are fine.
     /// </summary>
+    internal async Task TryRemoveOneDirectoryAsync(string fs, string remote)
+    {
+        try { await PostAsync("operations/rmdir", new { fs, remote }, default).ConfigureAwait(false); }
+        catch (InvalidOperationException) { /* Missing or nonempty. No recursive fallback. */ }
+    }
+
     public async Task RemoveEmptyDirectoriesAsync(string fs, string remoteDirectory, CancellationToken cancellationToken = default)
     {
         try
@@ -790,6 +839,55 @@ public sealed partial class RcloneRcClient : IDisposable
             // Best effort: missing, not a directory, or not empty all mean
             // there is nothing more to remove.
         }
+    }
+
+    internal async Task RequestRemovalAsync(string fs, string remote, bool emptyDirectories,
+        IReadOnlyCollection<string>? descendants = null)
+    {
+        object payload = new { fs, remote };
+        var method = emptyDirectories ? "rmdir" : "deletefile";
+        if (descendants is { Count: > 0 })
+        {
+            if (!emptyDirectories || remote.Length == 0) throw InvalidInventory();
+            // Only literal directory rules. A glob, escaped path or oversized
+            // rule set cannot safely be sent to the filter parser.
+            var paths = descendants.Select(d => remote + "/" + d).ToArray();
+            if (paths.Length > 4096 || paths.Any(path =>
+                path.Split('/').Any(part => part is "" or "." or "..") ||
+                path.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '/' or '-' or '_' or '.'))))
+            {
+                // No lossy quoting and no unfiltered fallback. Each request
+                // names one directory and must succeed before its parent.
+                if (paths.Any(path => path.Split('/').Any(part => part is "" or "." or ".." || part.Contains('\\'))))
+                    throw InvalidInventory();
+                foreach (var path in paths.OrderByDescending(path => path.Count(c => c == '/')))
+                    await RequestRemovalAsync(fs, path, true).ConfigureAwait(false);
+                await RequestRemovalAsync(fs, remote, true).ConfigureAwait(false);
+                return;
+            }
+            // Rmdirs also tests each directory with a trailing slash
+            // against FILE rules. Include its direct files (including a
+            // zero-length suffix), never arbitrary subtrees.
+            var rules = paths.Append(remote).Select(path => "+ /" + path + "/*").Append("- **").ToArray();
+            payload = new { fs, remote, leaveRoot = false, _filter = new { FilterRule = rules, IgnoreCase = false } };
+            method = "rmdirs";
+        }
+        using var body = new StringContent(JsonSerializer.Serialize(payload), System.Text.Encoding.UTF8, "application/json");
+        using var response = await _httpClient.PostAsync($"{_rcUrl}/operations/{method}", body).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            // Some RC versions wrap the backend HTTP denial in an RC 500.
+            // The caller must still reconcile against the original version.
+            if (response.StatusCode == System.Net.HttpStatusCode.Forbidden ||
+                (response.StatusCode == System.Net.HttpStatusCode.InternalServerError &&
+                 ErrorOf(await response.Content.ReadAsStringAsync().ConfigureAwait(false))
+                     .Contains("403 Forbidden", StringComparison.OrdinalIgnoreCase)))
+                throw new UnauthorizedAccessException("The server refused removal.");
+            response.EnsureSuccessStatusCode();
+        }
+        using var receipt = await ReadInventoryAsync(response, default).ConfigureAwait(false);
+        if (receipt.RootElement.ValueKind != JsonValueKind.Object || receipt.RootElement.GetPropertyCount() != 0)
+            throw new InvalidDataException("Unconfirmed remote operation.");
     }
 
     private async Task PostAsync(string command, object payload, CancellationToken cancellationToken)

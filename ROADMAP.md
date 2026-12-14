@@ -9,7 +9,7 @@ The v0.7.0 build and guarded test entry point are documented. The fork's [initia
 | Priority | Planned work | Acceptance criteria |
 | --- | --- | --- |
 | P0.1 | [Read-only core API](docs/custom/design.md#read-only-preflight) with bounded inventory, offline digest replay, synthetic scale and native zero-recall contracts. Sample-only preview accepted. Full report, separate content evidence and [native backend fixtures](docs/custom/koofr.md) accepted for synthetic inputs. Live libraries remain disabled | Detect equal-size, equal-time differences. Report uncertainty and collisions. No remote content reads, writes, deletes or placeholder changes |
-| P0.2 | [Incoming listing validation](docs/custom/design.md#sync-listing-validation) accepted. Execution and reconciliation are interdependent drafts | Test empty listings, bulk removal or overwrite, replay, truncation and recovery. Block unconfirmed operations |
+| P0.2 | [Incoming listing validation](docs/custom/design.md#sync-listing-validation) accepted. [Execution and recovery](docs/custom/sync-risk.md) under joint review | Test empty listings, bulk removal or overwrite, replay, truncation and recovery. Block unconfirmed operations |
 | P0.3 | Explicit adoption and restart recovery | Convert only verified, unchanged files. Preserve content without duplicate transfers. Check database consistency, idempotence, pinning, release and recall |
 | P1.1 | Live tray activity and durable operation history | Local history, filters, space reclaimed and prominent errors |
 | P1.2 | Native Koofr trash and versions | Verify mount support, retention, restoration and conflicts |
@@ -20,6 +20,8 @@ The v0.7.0 build and guarded test entry point are documented. The fork's [initia
 
 P0.2 has an accepted [independent risk assessment](docs/custom/sync-risk.md). Use operation-specific reconciliation, settlement, safe replanning or a hold. Enable review limits only with a usable recovery path. See [Koofr capability tests](docs/custom/koofr.md). Live validation needs separate permission.
 
-P0.3 starts with synthetic files only after conversion safety and interruption gates are verified. No normal sync, remote writes or automatic release. Defer Emoji encoding to a separate future rclone project. [AeroFTP](https://github.com/axpdev-lab/aeroftp/blob/main/src-tauri/src/providers/koofr.rs) is a research reference for future recovery work.
+P0.2 combines the original execution, reconciliation and omission drafts for joint review. Troubleshooting can inspect a held plan and settle a narrow set of local bookkeeping outcomes. Numeric policies and live recovery writes remain disabled. Recheck service startup, registration and settings bindings when integrating upstream Explorer naming changes.
+
+The [isolated synthetic prototype](https://github.com/Ligneous/OpenCfDrive/pull/13) proceeds independently. Production adoption requires verified conversion, recovery and backend identity. No normal sync, remote writes or automatic release. Defer Emoji encoding to a separate future rclone project. [AeroFTP](https://github.com/axpdev-lab/aeroftp/blob/main/src-tauri/src/providers/koofr.rs) is a research reference for future recovery work.
 
 Record evidence, outstanding risks and the relevant baseline after each significant change. Keep proposals separate from verified results.

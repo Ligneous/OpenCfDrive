@@ -1,5 +1,6 @@
 using System.IO.Pipes;
 using System.Text.Json;
+using OpenCfDrive.Core.Storage;
 
 namespace OpenCfDrive.Core.Control;
 
@@ -26,6 +27,7 @@ public sealed class ServiceControlServer : IAsyncDisposable
     private readonly List<SemaphoreSlim> _watchers = [];
     private readonly CancellationTokenSource _stopping = new();
     private Task? _loop;
+    private readonly Func<int, Guid?, PlanReview>? _review;
 
     /// <param name="syncNow">A sync run with the server; the request is answered when it has finished.</param>
     /// <param name="pulse">What a watching app is sent, at once and after each <see cref="NotifyChanged"/>.</param>
@@ -39,7 +41,8 @@ public sealed class ServiceControlServer : IAsyncDisposable
         Func<Task>? syncNow = null,
         Func<ServicePulse>? pulse = null,
         Func<Task>? scheduledSync = null,
-        Func<CancellationToken, Task<TransferList>>? transfers = null)
+        Func<CancellationToken, Task<TransferList>>? transfers = null,
+        Func<int, Guid?, PlanReview>? review = null)
     {
         _pipeName = pipeName;
         _getStatus = getStatus;
@@ -49,6 +52,7 @@ public sealed class ServiceControlServer : IAsyncDisposable
         _scheduledSync = scheduledSync;
         _pulse = pulse;
         _transfers = transfers;
+        _review = review;
     }
 
     public void Start() => _loop ??= Task.Run(AcceptLoopAsync);
@@ -136,6 +140,16 @@ public sealed class ServiceControlServer : IAsyncDisposable
             else if (string.Equals(request, ServiceControl.TransfersRequest, StringComparison.OrdinalIgnoreCase) && _transfers is not null)
             {
                 answer = JsonSerializer.Serialize(await _transfers(timeout.Token).ConfigureAwait(false), ServiceControl.Json);
+            }
+            else if (_review != null && request?.StartsWith(ServiceControl.ReviewPrefix, StringComparison.Ordinal) == true)
+            {
+                try
+                {
+                    var query = JsonSerializer.Deserialize<ServiceControl.ReviewRequest>(
+                        request[ServiceControl.ReviewPrefix.Length..], ServiceControl.Json);
+                    answer = JsonSerializer.Serialize(_review(query!.Offset, query.Confirm), ServiceControl.Json);
+                }
+                catch { answer = """{"error":"review unavailable"}"""; }
             }
             else if (SyncFor(request) is { } sync)
             {

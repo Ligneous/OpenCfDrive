@@ -856,6 +856,28 @@ public sealed class CloudPlaceholderService
     /// The NTFS file id cfapi reports in callbacks, read without touching file
     /// data so a dehydrated placeholder stays dehydrated.
     /// </summary>
+    internal static string? RootIdentity(string path)
+    {
+        var handle = CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+        if (handle == INVALID_HANDLE_VALUE) return null;
+        try
+        {
+            if (!GetFileInformationByHandle(handle, out var info) ||
+                (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+                (info.FileIndexHigh | info.FileIndexLow) == 0) return null;
+            if ((info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            {
+                var tag = new FILE_ATTRIBUTE_TAG_INFO();
+                if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, ref tag,
+                    (uint)Marshal.SizeOf<FILE_ATTRIBUTE_TAG_INFO>()) || (tag.ReparseTag & 0xFFFF0FFF) != 0x9000001A)
+                    return null;
+            }
+            return $"{info.VolumeSerialNumber:X8}{info.FileIndexHigh:X8}{info.FileIndexLow:X8}{info.CreationTimeHigh:X8}{info.CreationTimeLow:X8}";
+        }
+        finally { CloseHandle(handle); }
+    }
+
     private static long GetNtfsFileId(string path)
     {
         var handle = CreateFileW(

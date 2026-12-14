@@ -4,7 +4,7 @@ using OpenCfDrive.Core.Control;
 
 namespace OpenCfDrive.Core.Storage;
 
-public sealed class SqliteMetadataStore
+public sealed partial class SqliteMetadataStore
 {
     private readonly string _dbPath;
 
@@ -123,6 +123,36 @@ public sealed class SqliteMetadataStore
         // Nextcloud's journal, until they are sent.
         using var pendingTable = connection.CreateCommand();
         pendingTable.CommandText = @"
+            CREATE TABLE IF NOT EXISTS SyncScope (
+                Id INTEGER PRIMARY KEY CHECK(Id=1), Binding TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS SyncGuard (
+                Id INTEGER PRIMARY KEY AUTOINCREMENT, Stamp INTEGER NOT NULL, Direction INTEGER NOT NULL,
+                Source INTEGER NOT NULL, Deletes INTEGER NOT NULL, Overwrites INTEGER NOT NULL,
+                Moves INTEGER NOT NULL, Releases INTEGER NOT NULL, Bytes INTEGER NOT NULL,
+                Decision INTEGER NOT NULL, Reasons INTEGER NOT NULL, State INTEGER NOT NULL, Finished INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_guard_stamp ON SyncGuard(Stamp);
+            CREATE TABLE IF NOT EXISTS GuardItem (
+                Plan INTEGER NOT NULL, ObjectId INTEGER NOT NULL, Evidence TEXT NOT NULL,
+                Phase INTEGER NOT NULL, PRIMARY KEY(Plan,ObjectId)
+            );
+            CREATE TABLE IF NOT EXISTS GuardQueue (
+                Plan INTEGER NOT NULL, Notification INTEGER NOT NULL, Evidence TEXT NOT NULL,
+                PRIMARY KEY(Plan,Notification)
+            );
+            CREATE TABLE IF NOT EXISTS GuardContext (
+                Plan INTEGER PRIMARY KEY, Binding TEXT NOT NULL, Policy TEXT NOT NULL,
+                Revision INTEGER NOT NULL DEFAULT 0, Approved INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS GuardMutation (
+                Plan INTEGER PRIMARY KEY, Target TEXT NOT NULL, Expected TEXT NOT NULL,
+                Result TEXT, Observed TEXT
+            );
+            CREATE TABLE IF NOT EXISTS OmissionCheck (
+                Folder TEXT PRIMARY KEY, Evidence TEXT NOT NULL, Checked INTEGER NOT NULL, Stamp INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS PendingChanges (
                 Id INTEGER PRIMARY KEY AUTOINCREMENT,
                 Kind TEXT NOT NULL,
@@ -219,6 +249,12 @@ public sealed class SqliteMetadataStore
         using var transaction = connection.BeginTransaction();
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
+        WriteRows(command, rows);
+        transaction.Commit();
+    }
+
+    private static void WriteRows(SqliteCommand command, IReadOnlyCollection<FileRow> rows)
+    {
         command.CommandText = @"
             INSERT INTO Files(RemotePath, LocalPath, FileIdentity, FileId, IsPlaceholder, IsDirectory, Size, ModifiedUtc, InSync, LocalSize, LocalWriteUtc, Hash)
             VALUES (@remotePath, @localPath, @fileIdentity, @fileId, @isPlaceholder, @isDirectory, @size, @modifiedUtc, @inSync, @localSize, @localWriteUtc, @hash)
@@ -264,8 +300,6 @@ public sealed class SqliteMetadataStore
             localWriteUtc.Value = row.LocalWriteUtc?.ToUniversalTime().Ticks ?? (object)DBNull.Value;
             command.ExecuteNonQuery();
         }
-
-        transaction.Commit();
     }
 
     public FileRecord? GetByRemotePath(string remotePath)
@@ -461,13 +495,18 @@ public sealed class SqliteMetadataStore
     /// </summary>
     public int RenameTree(string oldDirectory, string newDirectory, string oldLocalDirectory, string newLocalDirectory)
     {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        return RenameTree(command, oldDirectory, newDirectory, oldLocalDirectory, newLocalDirectory);
+    }
+
+    private static int RenameTree(SqliteCommand command, string oldDirectory, string newDirectory, string oldLocalDirectory, string newLocalDirectory)
+    {
         var oldPrefix = oldDirectory.TrimEnd('/') + "/";
         var newPrefix = newDirectory.TrimEnd('/') + "/";
         var oldLocal = oldLocalDirectory.TrimEnd('\\');
         var newLocal = newLocalDirectory.TrimEnd('\\');
 
-        using var connection = Open();
-        using var command = connection.CreateCommand();
         command.CommandText = @"
             UPDATE Files
                SET RemotePath = @newPrefix || substr(RemotePath, length(@oldPrefix) + 1),
@@ -508,6 +547,11 @@ public sealed class SqliteMetadataStore
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
+        return RenameRemotePath(command, oldRemotePath, newRemotePath, newLocalPath, newFileIdentity);
+    }
+
+    private static bool RenameRemotePath(SqliteCommand command, string oldRemotePath, string newRemotePath, string newLocalPath, string newFileIdentity)
+    {
         command.CommandText = @"
             UPDATE Files
                SET RemotePath = @newRemotePath,
@@ -747,7 +791,7 @@ public sealed class FileRecord
                 ? (Size, modified.ToUniversalTime())
                 : null;
 
-    internal static FileRecord FromReader(Microsoft.Data.Sqlite.SqliteDataReader reader) => new()
+    internal static FileRecord FromReader(Microsoft.Data.Sqlite.SqliteDataReader reader, bool? priorHydration = null) => new()
     {
         Id = reader.GetInt64(reader.GetOrdinal("Id")),
         RemotePath = reader.GetString(reader.GetOrdinal("RemotePath")),
@@ -755,7 +799,7 @@ public sealed class FileRecord
         FileIdentity = reader.GetString(reader.GetOrdinal("FileIdentity")),
         FileId = reader.GetInt64(reader.GetOrdinal("FileId")),
         IsPlaceholder = reader.GetInt64(reader.GetOrdinal("IsPlaceholder")) != 0,
-        IsHydrated = reader.GetInt64(reader.GetOrdinal("IsHydrated")) != 0,
+        IsHydrated = priorHydration ?? (reader.GetInt64(reader.GetOrdinal("IsHydrated")) != 0),
         InSync = reader.GetInt64(reader.GetOrdinal("InSync")) != 0,
         IsDirectory = reader.GetInt64(reader.GetOrdinal("IsDirectory")) != 0,
         Size = reader.GetInt64(reader.GetOrdinal("Size")),
