@@ -654,8 +654,8 @@ public sealed class SyncRootConnection : IDisposable
             var localDirectory = normalized.Length == 0 ? _syncRootPath : ToLocalPath(normalized);
             var (entries, listed, notListed, fromDisk) = ListCoalesced(directory, localDirectory, requester);
 
-            // Offline, or a listing that failed: a folder that was listed
-            // before is marked populated again and shows what is already on
+            // Offline, a folder that was listed before is marked populated
+            // again and shows what is already on
             // disk. What it keeps (downloaded files included) stays, and a new
             // file can still be made in it. A folder never listed shows what
             // is local and stays unlisted, so opening it once the server
@@ -780,9 +780,11 @@ public sealed class SyncRootConnection : IDisposable
                 _log?.Invoke($"[{DateTimeOffset.Now:HH:mm:ss.fff}] FETCH_PLACEHOLDERS '{directory}' for {requester}: remote listing failed, showing local entries: {reason}");
                 ReportFailedListing(directory, ex);
 
-                // Listed before: keep the folder populated with what is on
-                // disk instead of letting Windows ask again in a loop.
-                return ([], false, null, WasListedBefore(directory));
+                // Keep offline cache access, but an invalid reply cannot
+                // promote a previous listing to a fresh complete observation.
+                _listedOk.TryRemove(directory, out _);
+                var cached = WasListedBefore(directory);
+                return ([], false, null, cached && ex is not (InvalidDataException or System.Text.Json.JsonException));
             }
             finally
             {
