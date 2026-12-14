@@ -49,30 +49,11 @@ internal static class Program
         Directory.CreateDirectory(SyncStatePaths.StateRoot);
         var dbPath = SyncStatePaths.DatabasePath(syncRoot);
 
-        if (resetState)
-        {
-            foreach (var path in new[] { dbPath, dbPath + "-journal", dbPath + "-wal", dbPath + "-shm" })
-            {
-                try { File.Delete(path); } catch (IOException) { }
-            }
-
-            Log($"MOCK: reset state at '{dbPath}'");
-        }
-
-        SqliteMetadataStore store;
-        try
-        {
-            store = new SqliteMetadataStore(dbPath);
-            store.Initialize();
-        }
-        catch (Exception ex)
-        {
-            dbPath = SyncStatePaths.FallbackDatabasePath(syncRoot);
-            Log($"MOCK: LocalAppData state is not writable ({ex.Message}); using '{dbPath}'.");
-            Directory.CreateDirectory(Path.GetDirectoryName(dbPath)!);
-            store = new SqliteMetadataStore(dbPath);
-            store.Initialize();
-        }
+        if (resetState && File.Exists(dbPath))
+            SqliteMetadataStore.DiscardSettled(dbPath);
+        var store = SqliteMetadataStore.OpenPrimary(dbPath, SyncStatePaths.FallbackDatabasePath(syncRoot),
+            () => !Directory.EnumerateFileSystemEntries(syncRoot).Any());
+        if (store.PauseSummary() != null) return 2;
 
         // Explicit environment values win so scripted runs stay deterministic.
         if (string.IsNullOrWhiteSpace(envRoot))
@@ -80,7 +61,7 @@ internal static class Program
             var persistedRoot = store.GetConfig("OpenCfDriveRoot");
             if (!string.IsNullOrWhiteSpace(persistedRoot))
             {
-                syncRoot = persistedRoot;
+                if (!string.Equals(syncRoot, persistedRoot, StringComparison.OrdinalIgnoreCase)) return 2;
             }
         }
 
@@ -95,6 +76,7 @@ internal static class Program
             rcUrl = "http://127.0.0.1:5572";
         }
 
+        if (store.GetConfig("RcloneFs", remote) != remote) return 2;
         store.SetConfig("OpenCfDriveRoot", syncRoot);
         store.SetConfig("RcloneFs", remote);
         store.SetConfig("RcloneRcUrl", rcUrl);
@@ -120,7 +102,7 @@ internal static class Program
             endpoint,
             dbPath,
             Log,
-            forceSimulation: true);
+            forceSimulation: true) { ExpectedGeneration = store.ExpectedGeneration };
 
         try
         {

@@ -28,6 +28,12 @@ internal sealed partial class MainForm
         var service = new Card(2);
         service.AddRow(Theme.Caption("Service"), _service);
         service.AddRow(Theme.Caption("State"), _state);
+        var review = Theme.Button("Review pause");
+        review.Click += (_, _) =>
+        {
+            if (_snapshot?.Settings.SyncRoot.Value is { } root) ShowPlanReview(root);
+        };
+        service.AddRow(Theme.Caption("Recovery"), review);
 
         var rclone = new Card(2);
         rclone.AddRow(Theme.Caption("Run by"), _rcloneRunBy);
@@ -72,6 +78,60 @@ internal sealed partial class MainForm
             Heading("Report a problem"), reporting);
         _troubleshootingPage = page;
         return page;
+    }
+
+    private void ShowPlanReview(string root)
+    {
+        using var dialog = new Form
+        {
+            Text = "Review paused operations", StartPosition = FormStartPosition.CenterParent,
+            AutoScaleMode = AutoScaleMode.Dpi, Font = Font, MinimumSize = new Size(560, 380),
+            ClientSize = new Size(800, 510), Padding = new Padding(16), ShowInTaskbar = false
+        };
+        var details = new TextBox { ReadOnly = true, Multiline = true, Dock = DockStyle.Fill,
+            ScrollBars = ScrollBars.Vertical, BackColor = SystemColors.Window };
+        var check = Theme.Button("Recheck");
+        var previous = Theme.Button("Previous");
+        var next = Theme.Button("Next");
+        var apply = Theme.Button("Confirm");
+        var close = Theme.Button("Close");
+        var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Bottom };
+        buttons.Controls.AddRange([check, previous, next, apply, close]);
+        dialog.Controls.Add(details);
+        dialog.Controls.Add(buttons);
+        close.DialogResult = DialogResult.Cancel;
+        dialog.CancelButton = close;
+        Core.Storage.PlanReview? current = null;
+
+        async Task RefreshReview(int offset, Guid? ticket = null)
+        {
+            buttons.Enabled = false;
+            details.Text = "Checking local evidence...";
+            try { current = await ServiceControl.ReviewAsync(root, offset, ticket); }
+            catch { current = null; }
+            if (dialog.IsDisposed) return;
+            details.Text = current == null
+                ? "No verified response. Recheck service status before any further action."
+                : current.Summary + "\r\n\r\n" + string.Join("\r\n", current.Items);
+            previous.Enabled = current?.Offset > 0;
+            next.Enabled = current != null && current.Offset + current.Items.Length < current.Total;
+            apply.Visible = current?.Ticket != null;
+            apply.Text = current?.Action ?? "Confirm";
+            buttons.Enabled = true;
+        }
+
+        check.Click += async (_, _) => await RefreshReview(0);
+        previous.Click += async (_, _) => await RefreshReview(Math.Max(0, current!.Offset - 50));
+        next.Click += async (_, _) => await RefreshReview(current!.Offset + 50);
+        apply.Click += async (_, _) =>
+        {
+            if (current?.Ticket is Guid ticket && MessageBox.Show(dialog,
+                current.Summary + "\r\n\r\n" + current.Action + "? The service will remain stopped for this drive.",
+                dialog.Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
+                await RefreshReview(0, ticket);
+        };
+        dialog.Shown += async (_, _) => await RefreshReview(0);
+        dialog.ShowDialog(this);
     }
 
     private void ShowTroubleshooting(DriveSnapshot snapshot)

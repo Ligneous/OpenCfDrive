@@ -30,6 +30,21 @@ public static class ServiceControl
     /// <summary>The files on their way and lately sent or downloaded (a <see cref="TransferList"/>).</summary>
     public const string TransfersRequest = "transfers";
 
+    internal const string ReviewPrefix = "review:";
+    internal sealed record ReviewRequest(int Offset, Guid? Confirm);
+
+    public static async Task<PlanReview?> ReviewAsync(string root, int offset = 0, Guid? confirm = null)
+    {
+        var request = ReviewPrefix + JsonSerializer.Serialize(new ReviewRequest(offset, confirm), Json);
+        var reply = await SendAsync(PipeName(root), request, TimeSpan.FromSeconds(15), default).ConfigureAwait(false);
+        try
+        {
+            return reply != null && JsonSerializer.Deserialize<PlanReview>(reply, Json) is
+                { Summary: not null, Items: not null } view ? view : null;
+        }
+        catch (JsonException) { return null; }
+    }
+
     /// <summary>A <see cref="ServicePulse"/> line now and at every change, until either side leaves.</summary>
     public const string WatchRequest = "watch";
 

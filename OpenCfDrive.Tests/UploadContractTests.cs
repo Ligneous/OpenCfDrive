@@ -88,6 +88,9 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         await copySent.WaitAsync(Timeout);
 
         AssertBothAreKept(env, drive);
+        var journal = new SqliteMetadataStore(Path.Combine(Path.GetDirectoryName(drive.Root)!, "state.db"));
+        Assert.NotNull(journal.PendingHold());
+        Assert.Equal(2, server.Uploads.Count(path => path == "/note.txt"));
     }
 
     /// <summary>
@@ -991,6 +994,19 @@ public sealed class UploadContractTests(ITestOutputHelper output)
     }
 
     /// <summary>A WebDAV remote that takes streams and keeps times (ownCloud's kind), unlike the environment's own; or a plain one ("other").</summary>
+    [SkippableFact]
+    public async Task GuardedRemovalRecognizesARealWebDavDenial()
+    {
+        Skip.IfNot(Prerequisites.RcloneEnvironmentAvailable, "rclone.exe unavailable.");
+        using var env = RcloneTestEnvironment.Start(new Dictionary<string, byte[]> { ["safe"] = "safe"u8.ToArray() });
+        using var server = new TamperingServer(env.WebDavUrl) { Refuses = "DELETE" };
+        await AddRemoteAsync(env.RcUrl, "probe", server.Url);
+        using var rc = new RcloneRcClient(env.RcUrl);
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => rc.RequestRemovalAsync("probe:", "safe", false));
+        Assert.NotNull(await rc.LookupAsync("probe:", "safe", ListingOptions.Default, true, default));
+        Assert.Equal("safe", RcloneTestEnvironment.GetFile(env.WebDavUrl, "safe"));
+    }
+
     private static async Task AddRemoteAsync(string rcUrl, string name, string url, string vendor = "owncloud")
     {
         using var client = new HttpClient();
