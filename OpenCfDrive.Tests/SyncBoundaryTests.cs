@@ -120,6 +120,41 @@ public sealed class SyncBoundaryTests
         Assert.Single(f.Store.GetPendingChanges());
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DeniedMoveRequiresTheUnchangedSource(bool retained)
+    {
+        await using var f = new Fixture();
+        var target = Path.Combine(f.Folder, "y");
+        File.WriteAllText(target, "safe");
+        f.Store.UpsertFile("d/x", f.Sentinel, "d/x", 0, true, false, 4, DateTimeOffset.UnixEpoch, true);
+        f.Store.AddPendingChange(PendingChangeKind.Rename, "d/x", f.Sentinel, target);
+        f.Engine.LoadPendingOperations();
+        var problems = new List<string>();
+        f.Engine.ProblemReported += problems.Add;
+        var sending = f.Engine.SendLocalChangesAsync(default);
+        await f.Reply("list", """{"list":[]}""");
+        await f.Reply("movefile", """{"error":"403 Forbidden"}""", 500);
+        await f.Reply("stat", retained ?
+            """{"item":{"Path":"d/x","Name":"x","Size":4,"IsDir":false,"ModTime":"1970-01-01T00:00:00Z"}}""" :
+            """{"item":null}""");
+        if (retained)
+        {
+            await f.Reply("stat", """{"item":null}""");
+            await sending;
+            Assert.Contains("Rename propagation failed", Assert.Single(problems));
+            Assert.Empty(f.Store.GetPendingChanges());
+        }
+        else
+        {
+            await Assert.ThrowsAnyAsync<IOException>(() => sending);
+            Assert.Single(f.Store.GetPendingChanges());
+        }
+        Assert.NotNull(f.Store.GetByRemotePath("d/x"));
+        Assert.Equal("safe", File.ReadAllText(target));
+    }
+
     [Fact]
     public async Task FailedRenameKeepsItsJournalAndLocalContent()
     {

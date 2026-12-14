@@ -1601,7 +1601,8 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
             ClearStates(from);
         }
         catch (Exception ex) when (ex is SyncHeldException ||
-            (sent == null && from.Any(c => c.JournalId != 0 && c.Kind == LocalChangeKind.Renamed)) ||
+            (sent == null && ex is not MoveRefusedException &&
+             from.Any(c => c.JournalId != 0 && c.Kind == LocalChangeKind.Renamed)) ||
             (sent == null && ex is not RemovalRefusedException &&
              from.Any(c => c.JournalId != 0 && c.Kind == LocalChangeKind.Deleted)))
         {
@@ -3245,7 +3246,7 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         try
         {
             await CheckMoveDestinationAsync(oldRelative, newRelative).ConfigureAwait(false);
-            await _rc.MoveFileAsync(fs, oldRemote, newRemote).ConfigureAwait(false);
+            await MoveOrPreserveAsync(fs, oldRemote, newRemote, record, newRelative, newLocalPath).ConfigureAwait(false);
 
             _store.RenameRemotePath(oldRelative, newRelative, newLocalPath, newRelative);
             _localChangeAt[newRelative] = DateTimeOffset.UtcNow;
