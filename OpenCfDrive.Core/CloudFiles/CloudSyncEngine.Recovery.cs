@@ -13,6 +13,7 @@ public sealed partial class CloudSyncEngine
     // This interface is for a stopped, exclusively owned engine, before
     // watchers and journal replay. No reusable grant is saved on disk.
     private sealed record Approval(Guid Ticket, long Start, string Evidence);
+    internal bool AllowFixtureRecovery { get; init; }
     private Approval? _approval;
     private int _checking;
 
@@ -38,7 +39,7 @@ public sealed partial class CloudSyncEngine
     private HeldPlan ReadRecoverable()
     {
         var hold = _store.PendingHold() ?? throw new SyncHeldException();
-        if (!_forceSimulation || !new Uri(_rclone.BaseUrl).IsLoopback || !RootCurrent() ||
+        if (!AllowFixtureRecovery || !_forceSimulation || !new Uri(_rclone.BaseUrl).IsLoopback || !RootCurrent() ||
             hold.Decision == RiskDecision.Block || hold.Direction != GuardDirection.Outgoing ||
             hold.State is not (GuardState.Executing or GuardState.Review or GuardState.Partial or GuardState.Uncertain))
             throw new SyncHeldException();

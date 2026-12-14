@@ -18,6 +18,9 @@ public sealed class SyncWorker(
     private SqliteMetadataStore? _store;
     private ServiceControlServer? _control;
     private EffectiveSettings? _settings;
+    private volatile LocalPlanReview? _review;
+    private const string JournalHelp = "Keep sync stopped. Preserve the original database, WAL and .generation together. " +
+        "Check permissions and remote settings. Do not delete or recreate a missing or mismatched marker.";
     private SyncRootStatus? _initialized;
     private RcloneDaemon? _daemon;
     private RcloneStatus? _rcloneStatus;
@@ -75,7 +78,8 @@ public sealed class SyncWorker(
             syncNow: () => _engine?.SyncNowAsync() ?? Task.CompletedTask,
             pulse: BuildPulse,
             scheduledSync: () => _engine?.ScheduledSyncAsync() ?? Task.CompletedTask,
-            transfers: cancellationToken => _engine?.GetTransfersAsync(cancellationToken) ?? Task.FromResult(TransferList.Empty));
+            transfers: cancellationToken => _engine?.GetTransfersAsync(cancellationToken) ?? Task.FromResult(TransferList.Empty),
+            review: (offset, ticket) => _review?.Check(offset, ticket) ?? new(JournalHelp, []));
         _control.Start();
 
         // Never bypass an inaccessible journal by opening a blank one.
@@ -91,6 +95,7 @@ public sealed class SyncWorker(
             _store = store;
             if (store.PauseSummary() is { } pause)
             {
+                _review = new(store, syncRoot, remote, settings.ManageRclone ? settings.RcloneConfig : null, true);
                 SetState((ServiceState.Failed, pause));
                 await WaitUntilStoppedAsync(stoppingToken).ConfigureAwait(false);
                 return;
@@ -100,10 +105,11 @@ public sealed class SyncWorker(
             store.SetConfig("OpenCfDriveRoot", syncRoot);
             store.SetConfig("RcloneFs", remote);
             store.SetConfig("RcloneRcUrl", rcUrl);
+            _review = new(store, syncRoot, remote, settings.ManageRclone ? settings.RcloneConfig : null, false);
         }
         catch (Exception error) when (error is UnauthorizedAccessException or IOException or Microsoft.Data.Sqlite.SqliteException)
         {
-            SetState((ServiceState.Failed, "Sync paused. Verify the original state database and remote before restarting."));
+            SetState((ServiceState.Failed, "Sync paused. " + JournalHelp));
             await WaitUntilStoppedAsync(stoppingToken).ConfigureAwait(false);
             return;
         }

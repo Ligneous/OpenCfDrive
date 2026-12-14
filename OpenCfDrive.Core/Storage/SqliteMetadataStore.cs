@@ -249,6 +249,12 @@ public sealed partial class SqliteMetadataStore
         using var transaction = connection.BeginTransaction();
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
+        WriteRows(command, rows);
+        transaction.Commit();
+    }
+
+    private static void WriteRows(SqliteCommand command, IReadOnlyCollection<FileRow> rows)
+    {
         command.CommandText = @"
             INSERT INTO Files(RemotePath, LocalPath, FileIdentity, FileId, IsPlaceholder, IsDirectory, Size, ModifiedUtc, InSync, LocalSize, LocalWriteUtc, Hash)
             VALUES (@remotePath, @localPath, @fileIdentity, @fileId, @isPlaceholder, @isDirectory, @size, @modifiedUtc, @inSync, @localSize, @localWriteUtc, @hash)
@@ -294,8 +300,6 @@ public sealed partial class SqliteMetadataStore
             localWriteUtc.Value = row.LocalWriteUtc?.ToUniversalTime().Ticks ?? (object)DBNull.Value;
             command.ExecuteNonQuery();
         }
-
-        transaction.Commit();
     }
 
     public FileRecord? GetByRemotePath(string remotePath)

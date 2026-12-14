@@ -265,6 +265,12 @@ public sealed partial class SqliteMetadataStore
         using var transaction = db.BeginTransaction(deferred: false);
         using var command = db.CreateCommand();
         command.Transaction = transaction;
+        FinishDeletion(command, id, rows);
+        transaction.Commit();
+    }
+
+    private static void FinishDeletion(SqliteCommand command, long id, IReadOnlyList<FileRecord> rows)
+    {
         command.CommandText = """
             UPDATE SyncGuard SET State=$done, Finished=Deletes
             WHERE Id=$id AND State=$running AND Direction=$outgoing AND Deletes=$count;
@@ -298,6 +304,5 @@ public sealed partial class SqliteMetadataStore
             command.Parameters.AddWithValue("$time", (object?)row.LocalWriteUtc?.Ticks ?? DBNull.Value);
             if (command.ExecuteNonQuery() != 1) throw new InvalidOperationException("Stale deletion plan.");
         }
-        transaction.Commit();
     }
 }

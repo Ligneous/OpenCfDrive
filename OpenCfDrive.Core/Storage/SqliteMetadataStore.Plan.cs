@@ -110,6 +110,11 @@ public sealed partial class SqliteMetadataStore
         using var transaction = db.BeginTransaction(deferred: true);
         using var command = db.CreateCommand();
         command.Transaction = transaction;
+        return ReadPlan(command, id);
+    }
+
+    private static HeldPlan ReadPlan(SqliteCommand command, long id)
+    {
         command.Parameters.AddWithValue("$plan", id);
         command.CommandText = """
             SELECT Revision,Binding,Policy,Source,Deletes,Overwrites,Moves,Releases,Bytes

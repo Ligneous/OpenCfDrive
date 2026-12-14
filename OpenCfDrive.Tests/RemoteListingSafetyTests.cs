@@ -103,7 +103,7 @@ public sealed class RemoteListingSafetyTests
             var url = $"http://{IPAddress.Loopback}:{RcloneTestEnvironment.GetFreePort()}/";
             _listener.Prefixes.Add(url);
             _listener.Start();
-            Engine = new CloudSyncEngine(Root, "test:", url, Store.DbPath, forceSimulation: true) { ReviewPolicy = limits };
+            Engine = new CloudSyncEngine(Root, "test:", url, Store.DbPath, forceSimulation: true) { ReviewPolicy = limits, AllowFixtureRecovery = true };
             Engine.BindExecutionRoot();
         }
 

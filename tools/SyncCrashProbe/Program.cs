@@ -39,7 +39,7 @@ public static class Probe
         else if (queue is not [{ Kind: PendingChangeKind.Delete, RemotePath: "d/x" or "d/" }])
             return 4;
         await using var engine = new CloudSyncEngine(root, "test:", $"http://{IPAddress.Loopback}:{port}/",
-            path, forceSimulation: true);
+            path, forceSimulation: true) { AllowFixtureRecovery = true };
         engine.BindExecutionRoot();
         if (store.PendingHold() != null)
         {

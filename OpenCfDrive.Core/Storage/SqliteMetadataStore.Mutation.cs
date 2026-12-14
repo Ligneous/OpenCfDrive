@@ -30,7 +30,7 @@ public sealed partial class SqliteMetadataStore
 
     // Keep a failure unresolved unless the caller actually observed a
     // terminal result. In particular, transaction failure is never success.
-    internal void SettleMutation(long id, MutationResult result, string observation)
+    internal void SettleMutation(long id, MutationResult result, string observation, FileRow? replacement = null)
     {
         if (!_activeWrites.ContainsKey(id)) throw ChangedPlan();
         try
@@ -40,6 +40,23 @@ public sealed partial class SqliteMetadataStore
             using var command = db.CreateCommand();
             command.Transaction = tx;
             command.Parameters.AddWithValue("$plan", id);
+            if (replacement != null)
+            {
+                if (result != MutationResult.Accepted) throw ChangedPlan();
+                command.CommandText = """
+                    SELECT Files.*, Evidence, Target FROM GuardItem
+                    JOIN GuardMutation USING(Plan) JOIN Files ON Files.Id=ObjectId WHERE Plan=$plan;
+                    """;
+                using (var row = command.ExecuteReader())
+                {
+                    if (!row.Read() || Evidence(FileRecord.FromReader(row)) != (string)row["Evidence"] ||
+                        replacement.RemotePath != (string)row["RemotePath"] ||
+                        Evidence(replacement.RemotePath) != (string)row["Target"] || row.Read()) throw ChangedPlan();
+                }
+                using var write = db.CreateCommand();
+                write.Transaction = tx;
+                WriteRows(write, [replacement]);
+            }
             command.Parameters.AddWithValue("$result", result.ToString());
             command.Parameters.AddWithValue("$observed", observation);
             command.CommandText = "UPDATE GuardMutation SET Result=$result,Observed=$observed WHERE Plan=$plan AND Result IS NULL;";

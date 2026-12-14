@@ -11,12 +11,18 @@ public sealed partial class CloudSyncEngine
     public string? ManagedConfigPath { private get; init; }
     public string? ExpectedGeneration { private get; init; }
 
-    private string ConfigStamp()
+    private string ConfigStamp() => ConfigStamp(ManagedConfigPath);
+
+    internal static string ConfigStamp(string? path)
     {
-        if (string.IsNullOrWhiteSpace(ManagedConfigPath)) return "unmanaged";
-        using var stream = new FileStream(ManagedConfigPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (string.IsNullOrWhiteSpace(path)) return "unmanaged";
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         return Convert.ToHexString(SHA256.HashData(stream));
     }
+
+    internal static string ScopeDigest(string identity, string root, string remote) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+            identity + "\0" + Path.GetFullPath(root).ToUpperInvariant() + "\0" + remote)));
 
     private FileStream ExclusivePlan() =>
         new(_store.DbPath + ".plan-lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
@@ -32,8 +38,7 @@ public sealed partial class CloudSyncEngine
     {
         _boundRoot = null;
         var identity = CloudPlaceholderService.RootIdentity(_syncRootPath) ?? throw new SyncHeldException();
-        var scope = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
-            identity + "\0" + Path.GetFullPath(_syncRootPath).ToUpperInvariant() + "\0" + _remote)));
+        var scope = ScopeDigest(identity, _syncRootPath, _remote);
         if (!_store.BindScope(scope)) throw new SyncHeldException();
         _configStamp = ConfigStamp();
         if (!_store.BindEvidence("GuardConfig", _configStamp)) throw new SyncHeldException();

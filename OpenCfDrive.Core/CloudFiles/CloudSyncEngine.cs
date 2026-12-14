@@ -3733,12 +3733,31 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 }
                 throw new InvalidOperationException(wrong);
             }
+            // Most remotes stamp their own modification time on upload, so the
+            // local one would read as a server-side change. The file's own size
+            // and time as sent are kept beside the server's: what an edit is told
+            // by from now on. Taken before the upload, so a write during it still
+            // counts as an edit.
+            var uploaded = new FileRow(
+                RemotePath: relative,
+                LocalPath: localPath,
+                FileIdentity: relative,
+                FileId: state.FileId != 0 ? state.FileId : record?.FileId ?? 0,
+                IsPlaceholder: true,
+                IsDirectory: false,
+                Size: arrived?.Size ?? sent.Length,
+                ModifiedUtc: arrived?.ModifiedTime ?? new DateTimeOffset(sent.WriteUtc, TimeSpan.Zero),
+                InSync: true,
+                LocalSize: sent.Length,
+                LocalWriteUtc: sent.WriteUtc,
+                Hash: arrived?.Hash);
             if (intent is long sentId)
             {
                 if (!RootCurrent() || arrived == null) throw new SyncHeldException();
-                _store.SettleMutation(sentId, MutationResult.Accepted, SqliteMetadataStore.Evidence(arrived));
+                _store.SettleMutation(sentId, MutationResult.Accepted, SqliteMetadataStore.Evidence(arrived), uploaded);
                 intent = null;
             }
+            else _store.UpsertFiles([uploaded]);
         }
         catch (Exception error)
         {
@@ -3746,14 +3765,13 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
             if (intent is not long pending) throw;
             try
             {
-                // Re-plan a definite size refusal or a new conflicting
-                // version. Do not reissue a write after an ambiguous reply.
+                // A different version alone cannot rule out a delayed write.
                 if (error is UploadFailedException && RootCurrent())
                 {
                     var current = await _rc.StatAsync(_remote, relative, Listing(), cancellationToken).ConfigureAwait(false);
-                    if (RootCurrent() && (error.Message.Contains("413 Request Entity Too Large", StringComparison.Ordinal) ||
-                        error.Message.Contains("413 Payload Too Large", StringComparison.Ordinal) ||
-                        current is { IsDirectory: false } && DiffersFromServer(record!, current)))
+                    if (RootCurrent() && error is UploadFailedException { Answered: true } &&
+                        (error.Message.Contains("413 Request Entity Too Large", StringComparison.Ordinal) ||
+                         error.Message.Contains("413 Payload Too Large", StringComparison.Ordinal)))
                     {
                         _store.SettleMutation(pending, MutationResult.Replan, SqliteMetadataStore.Evidence(current));
                         intent = null;
@@ -3767,25 +3785,6 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         _transfers.Done(transfer);
-
-        // Most remotes stamp their own modification time on upload, so the
-        // local one would read as a server-side change. The file's own size
-        // and time as sent are kept beside the server's: what an edit is told
-        // by from now on. Taken before the upload, so a write during it still
-        // counts as an edit.
-        _store.UpsertFile(
-            remotePath: relative,
-            localPath: localPath,
-            fileIdentity: relative,
-            fileId: state.FileId != 0 ? state.FileId : record?.FileId ?? 0,
-            isPlaceholder: true,
-            isDirectory: false,
-            size: arrived?.Size ?? sent.Length,
-            modifiedUtc: arrived?.ModifiedTime ?? new DateTimeOffset(sent.WriteUtc, TimeSpan.Zero),
-            inSync: true,
-            localSize: sent.Length,
-            localWriteUtc: sent.WriteUtc,
-            hash: arrived?.Hash);
         _localChangeAt[relative] = DateTimeOffset.UtcNow;
         RememberSyncedState(localPath);
         ClearState(localPath);
