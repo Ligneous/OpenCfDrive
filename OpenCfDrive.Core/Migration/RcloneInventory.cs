@@ -113,7 +113,7 @@ internal sealed class RcloneInventory : IRemoteInventory, IDisposable
         var names = new HashSet<string>(items.Select(i => i.Name), StringComparer.Ordinal);
         complete &= names.Count == items.Count;
         var verified = complete && expected != null && expected.Count == names.Count && names.SetEquals(expected);
-        return new(items, verified, ObservationOnly: complete && !verified);
+        return new(items, verified, ObservationOnly: complete && !verified, TrustedObservations: complete && md5);
     }
 
     public void Dispose() => _http.Dispose();
