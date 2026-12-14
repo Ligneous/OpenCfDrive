@@ -59,8 +59,17 @@ internal static class SyncRisk
         if (scope.ObservedItems == 0 && scope.BaselineItems > 0)
             reasons |= RiskReason.UnexpectedEmptySource;
 
-        if (!proposed.Valid || !recent.Valid || scope.BaselineItems <= 0 || scope.ObservedItems < 0 ||
-            limits.Actions <= 0 || limits.Bytes <= 0 || limits.BasisPoints is <= 0 or > 10000)
+        return CheckExecution(scope.BaselineItems, reasons, proposed, recent, limits,
+            scope.ObservedItems < 0);
+    }
+
+    // The execution path submits concrete evidence failures for the operation
+    // under review. No numeric policy is enabled by default.
+    internal static RiskAssessment CheckExecution(long baselineItems, RiskReason reasons, Impact proposed,
+        Impact recent, RiskLimits? policy, bool invalid = false)
+    {
+        if (!proposed.Valid || !recent.Valid || baselineItems <= 0 || invalid ||
+            policy is { Actions: <= 0 } or { Bytes: <= 0 } or { BasisPoints: <= 0 or > 10000 })
             return new(RiskDecision.Block, reasons | RiskReason.InvalidInput, default);
 
         try
@@ -70,13 +79,15 @@ internal static class SyncRisk
             var total = proposed.Plus(recent);
             var actions = total.Actions;
             var blocked = reasons != RiskReason.None;
+            if (policy is not { } limits)
+                return new(blocked ? RiskDecision.Block : RiskDecision.BelowThreshold, reasons, total);
             if (total.Deletes >= limits.Actions) reasons |= RiskReason.BulkDeletion;
             if (total.Overwrites >= limits.Actions) reasons |= RiskReason.BulkOverwrite;
             if (total.Moves + total.Releases >= limits.Actions) reasons |= RiskReason.BulkMoveOrRelease;
             if (actions >= limits.Actions) reasons |= RiskReason.BulkCombined;
             if (total.Bytes >= limits.Bytes) reasons |= RiskReason.LargeVolume;
             // Compare without rounding or overflowing a 64-bit product.
-            if (actions * 10000m >= scope.BaselineItems * (decimal)limits.BasisPoints)
+            if (actions * 10000m >= baselineItems * (decimal)limits.BasisPoints)
                 reasons |= RiskReason.HighFraction;
             return new(blocked ? RiskDecision.Block :
                 reasons != RiskReason.None ? RiskDecision.RequireReview : RiskDecision.BelowThreshold, reasons, total);

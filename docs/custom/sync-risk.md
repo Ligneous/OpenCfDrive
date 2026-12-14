@@ -1,8 +1,19 @@
 # P0.2 sync risk review
 
-[SyncRisk](../../OpenCfDrive.Core/CloudFiles/SyncRisk.cs) is an isolated, deterministic assessment with [synthetic tests](../../OpenCfDrive.Tests/SyncRiskTests.cs). No engine, service, queue or database calls it yet. It does not protect an active installation or grant approval.
+[SyncRisk](../../OpenCfDrive.Core/CloudFiles/SyncRisk.cs) provides deterministic assessment with [synthetic tests](../../OpenCfDrive.Tests/SyncRiskTests.cs). The execution draft uses it for selected sync paths. A decision never grants approval. No real library has been tested.
 
-## Mutation boundaries in the upstream engine
+## Execution draft
+
+- Bind the state database to the local volume, directory ID, creation time, path and remote specification on first use. Verify the binding before starting, processing queued changes and applying listings. A lost populated root, different scope or unresolved receipt stops this root. No other drive database is held. First binding cannot authenticate a legacy database or a backend account behind a remote name.
+- Preview the planned outgoing removals before planner drops. Count tracked descendants and affected bytes. Block a known move collision and a plan removing every tracked row. No volume policy is enabled in the product. The internal test policy exercises rolling totals. The whole-inventory rule can also stop a legitimate last deletion. A remaining directory row can hide loss of the last files. Additions do not need a deletion baseline.
+- For journaled deletes, including moves out, reserve impact under an immediate SQLite transaction before mutation. Keep pending events and version rows through direct object checks, removal and acknowledgement. A changed server version is preserved for relisting. Empty-directory cleanup uses rclone rmdirs and may remove untracked empty directories. Unknown file notifications cannot authorize a remote delete. Successful reconciliation and removal of exact version rows commit together. Pending notifications are acknowledged afterwards.
+- SyncGuard stores local IDs, direction, source, counts, proposed bytes, UTC time, decision, reasons, state and steps reconciled. Completed exposure includes preserved items conservatively. Count the last hour per direction. Prune completed receipts older than seven days on the next reservation. A held, executing, partial or uncertain operation survives restart without automatic replay. Review and Block have no override. No confirmation is accepted or stored yet.
+- Incoming deletion and version batches get a pre-execution review. Stale rows and untracked disk children stop removal. Enumerate checked children and remove directories non-recursively. Incoming previews do not charge a durable rolling window. File identity races, newly arriving work, incomplete subtrees, conditional remote writes, strong content evidence, incoming partial receipts, upload overwrites, untracked move targets and pin changes still need separate coverage.
+- The draft deliberately has no resume UI. Before release, add a local reconciliation workflow for stuck receipts and distinguish confirmed intent from observed watcher activity. Re-read both versions and the root before replay. Bind any one-shot review to the immutable plan, scope, policy and expiry. Never auto-clear uncertainty. The local journal remains sensitive and must stay out of logs and artifacts.
+
+Run SyncExecutionTests, SyncRiskTests and RemoteListingSafetyTests with synthetic roots and the complete disposable Cloud and Mock matrix. Include lost roots, partial directory requests, unexpected HTTP responses, split batches, competing database connections and process interruptions. Opening a database again exercises persistence, not power loss.
+
+## Original upstream mutation boundaries
 
 Review [CloudSyncEngine](../../OpenCfDrive.Core/CloudFiles/CloudSyncEngine.cs), [LocalChanges](../../OpenCfDrive.Core/CloudFiles/LocalChanges.cs), [RC](../../OpenCfDrive.Core/Services/RcloneRcClient.cs) and [state storage](../../OpenCfDrive.Core/Storage/SqliteMetadataStore.cs) again when integrating upstream.
 
@@ -26,9 +37,9 @@ Evaluate each direction and verified scope separately. Supply a positive baselin
 
 RiskWindow serializes in-process reservations against one fixed baseline and policy. Carry prior impact into each planning window. Duplicate operation IDs and changed baselines block. A hold cannot be cleared by submitting a smaller batch. This does not implement durable reservations across processes or restarts. Engine integration still requires a transaction around persisted window accounting and decisions.
 
-## Integration order
+## Remaining integration checklist
 
-1. First harden incoming list validation. Inject missing arrays, malformed entries, duplicates, permissions, empty success, truncation and stale diffs. Require zero deletions, replacements, queue acknowledgements and state loss on uncertainty.
+1. Retest incoming list validation. Inject missing arrays, malformed entries, duplicates, permissions, empty success, truncation and stale diffs. Require zero deletions, replacements, queue acknowledgements and state loss on uncertainty.
 2. Build immutable plans before dispatch in both directions. Reserve per-root impact atomically across workers and a persisted rolling window. Deduplicate stable operation IDs. Re-evaluate on any scope, version, baseline or policy change.
 3. Persist pause state and intent before mutation. Stop scheduling risky work while preserving notifications. Never acknowledge a blocked item as successful. Reconcile receipts after crashes and uncertain responses before retry. Bind one-use confirmation to the exact plan, root, account, limit revision and expiry.
 4. Audit only local operation IDs, counts, reason flags, decisions and outcomes with limited retention. Verify pause, resume, duplicate replay, in-flight changes and failure recovery in disposable Cloud and Mock environments. Keep real storage out of testing.

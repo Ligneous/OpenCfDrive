@@ -60,7 +60,7 @@ public sealed class RemoteListingSafetyTests
         public string Root => Path.Combine(_temp.FullName, "root");
         public string Folder => Path.Combine(Root, "d");
         public string Sentinel => Path.Combine(Folder, "x");
-        public Fixture()
+        public Fixture(RiskLimits? limits = null)
         {
             Directory.CreateDirectory(Folder);
             Store = new SqliteMetadataStore(Path.Combine(_temp.FullName, "test.db"));
@@ -69,7 +69,8 @@ public sealed class RemoteListingSafetyTests
             var url = $"http://{IPAddress.Loopback}:{RcloneTestEnvironment.GetFreePort()}/";
             _listener.Prefixes.Add(url);
             _listener.Start();
-            Engine = new CloudSyncEngine(Root, "test:", url, Store.DbPath, forceSimulation: true);
+            Engine = new CloudSyncEngine(Root, "test:", url, Store.DbPath, forceSimulation: true) { ReviewPolicy = limits };
+            Engine.BindExecutionRoot();
         }
 
         public void Seed()

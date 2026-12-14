@@ -792,6 +792,18 @@ public sealed partial class RcloneRcClient : IDisposable
         }
     }
 
+    internal async Task RequestRemovalAsync(string fs, string remote, bool emptyDirectories)
+    {
+        object payload = emptyDirectories ? new { fs, remote, leaveRoot = false } : new { fs, remote };
+        var method = emptyDirectories ? "rmdirs" : "deletefile";
+        using var body = new StringContent(JsonSerializer.Serialize(payload), System.Text.Encoding.UTF8, "application/json");
+        using var response = await _httpClient.PostAsync($"{_rcUrl}/operations/{method}", body).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        using var receipt = await ReadInventoryAsync(response, default).ConfigureAwait(false);
+        if (receipt.RootElement.ValueKind != JsonValueKind.Object || receipt.RootElement.GetPropertyCount() != 0)
+            throw new InvalidDataException("Unconfirmed remote operation.");
+    }
+
     private async Task PostAsync(string command, object payload, CancellationToken cancellationToken)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, $"{_rcUrl}/{command}")

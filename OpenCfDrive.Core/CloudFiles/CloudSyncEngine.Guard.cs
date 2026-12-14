@@ -1,0 +1,252 @@
+using System.Security.Cryptography;
+using System.Text;
+using OpenCfDrive.Core.Storage;
+
+namespace OpenCfDrive.Core.CloudFiles;
+
+public sealed partial class CloudSyncEngine
+{
+    private string? _boundRoot;
+    private readonly HashSet<long> _replayed = [];
+    internal RiskLimits? ReviewPolicy { get; init; }
+
+    private sealed class SyncHeldException(Exception? cause = null)
+        : IOException("Synchronization paused. Reconcile the pending operation before continuing.", cause);
+
+    internal void BindExecutionRoot()
+    {
+        var identity = CloudPlaceholderService.RootIdentity(_syncRootPath) ?? throw new SyncHeldException();
+        var scope = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+            identity + "\0" + Path.GetFullPath(_syncRootPath).ToUpperInvariant() + "\0" + _remote)));
+        if (!_store.BindScope(scope)) throw new SyncHeldException();
+        _boundRoot = identity;
+    }
+
+    private bool RootCurrent() => _boundRoot != null &&
+        CloudPlaceholderService.RootIdentity(_syncRootPath) == _boundRoot;
+
+    private void RequireHealthyScope()
+    {
+        if (!RootCurrent() || _store.PendingHold() != null) throw new SyncHeldException();
+    }
+
+    internal void LoadPendingOperations()
+    {
+        foreach (var row in _store.GetPendingChanges()) _replayed.Add(row.Id);
+        _changes.LoadJournal();
+    }
+
+    private bool ConfirmAbsent(string relative)
+    {
+        // File.Exists also returns false on permission and device errors.
+        if (!RootCurrent() || !relative.Split('/').All(Migration.MigrationPreflight.ValidName)) return false;
+        try
+        {
+            _ = File.GetAttributes(LocalPathOf(relative));
+            return false;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return RootCurrent();
+        }
+    }
+
+    private static bool SameRow(FileRecord row, FileRecord? current) =>
+        current != null && current.Id == row.Id && current.FileId == row.FileId &&
+        current.LocalPath == row.LocalPath && current.RemotePath == row.RemotePath &&
+        current.FileIdentity == row.FileIdentity && current.Size == row.Size &&
+        current.ModifiedUtc == row.ModifiedUtc && current.Hash == row.Hash &&
+        current.IsDirectory == row.IsDirectory && current.InSync == row.InSync;
+
+    // Check all planned deletions together before dropping redundant child
+    // events. Then re-reserve each real step under a SQLite write transaction.
+    private void CheckPlan(LocalChangePlan plan)
+    {
+        if (plan.Deletes.Count == 0 && plan.Moves.Count == 0) return;
+        var records = new Dictionary<long, FileRecord>();
+        var faults = RiskReason.None;
+        var replacements = 0;
+        void Include(string path)
+        {
+            var relative = path.TrimEnd('/');
+            if (relative.Length == 0 || !relative.Split('/').All(Migration.MigrationPreflight.ValidName))
+                throw new SyncHeldException();
+            if (_store.GetByRemotePath(relative) is { } row) records[row.Id] = row;
+            foreach (var child in _store.GetTree(relative)) records[child.Id] = child;
+        }
+        foreach (var delete in plan.Deletes)
+            if (!IsServerDelete(delete.RemotePath)) Include(delete.RemotePath);
+        foreach (var move in plan.Moves)
+        {
+            var target = RelativeOf(move.NewLocalPath);
+            if (target.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(target))
+                Include(move.RemotePath);
+            else if (!LocalChanges.Same(move.OldLocalPath, move.NewLocalPath) &&
+                _store.GetByLocalPath(move.NewLocalPath) is { } destination)
+            {
+                // A known collision needs a preservation plan, not an overwrite.
+                faults |= RiskReason.UnprotectedChanges;
+                records[destination.Id] = destination;
+                replacements++;
+            }
+        }
+        if (records.Count == 0) return;
+        var baseline = _store.TrackedCount();
+        if (records.Count >= baseline && replacements == 0) faults |= RiskReason.UnexpectedEmptySource;
+        if (!RootCurrent()) faults |= RiskReason.RootUnverified;
+        long bytes = 0;
+        foreach (var record in records.Values)
+        {
+            if (record.Size < 0) faults |= RiskReason.IncompleteInventory;
+            try { bytes = checked(bytes + record.Size); }
+            catch (OverflowException) { faults |= RiskReason.InvalidInput; }
+        }
+        var proposed = new Impact(records.Count - replacements, replacements, 0, 0, bytes);
+        var check = _store.ReserveImpact(GuardDirection.Outgoing, GuardSource.Sync, proposed, baseline,
+            faults, ReviewPolicy, DateTimeOffset.UtcNow, preview: true);
+        if (check.State != GuardState.Executing) throw new SyncHeldException();
+    }
+
+    // Incoming checks are a preview only. Do not claim that a deferred
+    // replacement or preservation of a conflict copy actually deleted bytes.
+    private void CheckIncoming(DirectoryDiff diff)
+    {
+        var records = new Dictionary<long, FileRecord>();
+        foreach (var row in diff.Deleted)
+        {
+            records.Add(row.Id, row);
+            if (row.IsDirectory)
+                foreach (var child in _store.GetTree(row.RemotePath))
+                    records.TryAdd(child.Id, child);
+        }
+        var deletes = records.Count;
+        foreach (var change in diff.Changed) records.Add(change.Record.Id, change.Record);
+        long bytes = 0;
+        foreach (var row in records.Values)
+        {
+            if (row.Size < 0 || !LocalChanges.Same(row.LocalPath, LocalPathOf(row.RemotePath)) ||
+                !SameRow(row, _store.GetByRemotePath(row.RemotePath))) throw InconsistentListing();
+            bytes = checked(bytes + row.Size);
+        }
+        var check = _store.ReserveImpact(GuardDirection.Incoming, GuardSource.Sync,
+            new Impact(deletes, diff.Changed.Count, 0, 0, bytes), _store.TrackedCount(),
+            RootCurrent() ? RiskReason.None : RiskReason.RootUnverified, ReviewPolicy,
+            DateTimeOffset.UtcNow, preview: true);
+        if (check.State != GuardState.Executing) throw new SyncHeldException();
+    }
+
+    private (List<string> Files, List<string> Folders) InspectSubtree(string root)
+    {
+        var files = new List<string>();
+        var folders = new List<string>();
+        var pending = new Stack<string>();
+        if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0 && !_placeholders.QueryState(root).IsPlaceholder)
+            throw InconsistentListing();
+        pending.Push(root);
+        while (pending.TryPop(out var folder))
+        {
+            foreach (var path in Directory.EnumerateFileSystemEntries(folder))
+            {
+                var attrs = File.GetAttributes(path);
+                bool directory = (attrs & FileAttributes.Directory) != 0;
+                if (_store.GetByLocalPath(path) is not { } row || row.IsDirectory != directory ||
+                    row.RemotePath != RelativeOf(path) + (directory ? "/" : "") ||
+                    ((attrs & FileAttributes.ReparsePoint) != 0 && !_placeholders.QueryState(path).IsPlaceholder))
+                    throw InconsistentListing();
+                if (directory)
+                {
+                    pending.Push(path);
+                    folders.Add(path);
+                }
+                else files.Add(path);
+            }
+        }
+        folders.Reverse();
+        return (files, folders);
+    }
+
+    private async Task PropagateDeletionAsync(string remotePath, IReadOnlyList<LocalChange> from, bool moveOut)
+    {
+        if (IsServerDelete(remotePath)) return;
+        var relative = remotePath.TrimEnd('/');
+        if (relative.Length == 0 || !relative.Split('/').All(Migration.MigrationPreflight.ValidName))
+            throw new SyncHeldException();
+
+        var single = _store.GetByRemotePath(relative);
+        var tree = _store.GetTree(relative);
+        // Never delete an unknown remote object. A late duplicate notification
+        // after completion has no remaining tracked rows.
+        if (single == null && tree.Count == 0) return;
+        var folder = tree.Count != 0;
+        IReadOnlyList<FileRecord> rows = folder ? tree : [single!];
+        var faults = RiskReason.None;
+        if (folder && single != null || !folder && remotePath.EndsWith('/')) faults |= RiskReason.StalePlan;
+        if (!ConfirmAbsent(relative)) faults |= RiskReason.RootUnverified;
+        if (from.Count == 0 || !from.Any(change => change.JournalId > 0 &&
+            LocalChanges.Same(change.LocalPath, LocalPathOf(relative)))) faults |= RiskReason.StalePlan;
+        long bytes = 0;
+        foreach (var row in rows)
+        {
+            if (row.Size < 0 || !row.RemotePath.TrimEnd('/').Split('/').All(Migration.MigrationPreflight.ValidName) ||
+                !LocalChanges.Same(LocalPathOf(row.RemotePath), row.LocalPath)) faults |= RiskReason.IncompleteInventory;
+            if (!row.IsDirectory)
+            {
+                if ((!IsSimulated && !row.InSync) || (row.Hash == null && row.ModifiedUtc == null)) faults |= RiskReason.StalePlan;
+                try { bytes = checked(bytes + row.Size); }
+                catch (OverflowException) { faults |= RiskReason.InvalidInput; }
+            }
+        }
+
+        var impact = new Impact(rows.Count, 0, 0, 0, bytes);
+        var source = from.Any(c => _replayed.Contains(c.JournalId)) ? GuardSource.Replay :
+            moveOut ? GuardSource.MoveOut : GuardSource.Sync;
+        var baseline = _store.TrackedCount();
+        if (rows.Count >= baseline) faults |= RiskReason.UnexpectedEmptySource;
+        var receipt = _store.ReserveImpact(GuardDirection.Outgoing, source, impact, baseline,
+            faults, ReviewPolicy, DateTimeOffset.UtcNow);
+        if (receipt.State != GuardState.Executing) throw new SyncHeldException();
+
+        long finished = 0;
+        try
+        {
+            _rc ??= new Services.RcloneRcClient(_rclone);
+            var preserved = false;
+            foreach (var row in rows.Where(r => !r.IsDirectory))
+            {
+                var server = await _rc.LookupAsync(_remote, row.RemotePath, Listing(), true, default).ConfigureAwait(false);
+                if (server == null || server.IsDirectory || !ConfirmAbsent(relative) ||
+                    !SameRow(row, _store.GetByRemotePath(row.RemotePath))) throw new SyncHeldException();
+
+                if (DiffersFromServer(row, server))
+                {
+                    // Preserve the newer server copy. The next listing restores it.
+                    preserved = true;
+                }
+                else
+                {
+                    if (FileVersions.SameHash(row.Hash, server.Hash) == null &&
+                        (!DateTimeOffset.TryParse(row.ModifiedUtc, out _) || server.ModifiedTime == null))
+                        throw new SyncHeldException();
+                    var (fs, file) = ResolveRemoteFile(row.RemotePath);
+                    await _rc.RequestRemovalAsync(fs, file, emptyDirectories: false).ConfigureAwait(false);
+                }
+                _store.RecordProgress(receipt.Id, ++finished, GuardState.Executing);
+            }
+
+            if (folder && !preserved && _remoteKeepsEmptyFolders)
+            {
+                if (!ConfirmAbsent(relative)) throw new SyncHeldException();
+                var (fs, directory) = ResolveRemoteFile(relative);
+                await _rc.RequestRemovalAsync(fs, directory, emptyDirectories: true).ConfigureAwait(false);
+            }
+
+            if (!ConfirmAbsent(relative)) throw new SyncHeldException();
+            _store.FinishDeletion(receipt.Id, rows);
+        }
+        catch (Exception error)
+        {
+            _store.RecordProgress(receipt.Id, finished, finished == 0 ? GuardState.Uncertain : GuardState.Partial);
+            throw new SyncHeldException(error);
+        }
+    }
+}

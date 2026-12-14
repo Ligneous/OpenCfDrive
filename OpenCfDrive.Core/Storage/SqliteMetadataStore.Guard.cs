@@ -1,0 +1,193 @@
+using Microsoft.Data.Sqlite;
+using OpenCfDrive.Core.CloudFiles;
+
+namespace OpenCfDrive.Core.Storage;
+
+internal enum GuardDirection { Incoming, Outgoing }
+internal enum GuardSource { Sync, Replay, MoveOut, Explicit, BackendFailure }
+internal enum GuardState { Executing, Completed, Blocked, Review, Uncertain, Partial }
+
+internal sealed record GuardReceipt(long Id, GuardDirection Direction, GuardState State,
+    RiskDecision Decision, RiskReason Reasons, long Completed);
+
+public sealed partial class SqliteMetadataStore
+{
+    // One database belongs to one root. Unsettled work outlives both the
+    // accounting window and the service. No paths or content in the audit.
+    private SqliteConnection OpenGuard()
+    {
+        var db = Open();
+        try
+        {
+            using var command = db.CreateCommand();
+            command.CommandText = "PRAGMA synchronous=FULL;";
+            command.ExecuteNonQuery();
+            return db;
+        }
+        catch { db.Dispose(); throw; }
+    }
+
+    internal bool BindScope(string scope)
+    {
+        using var db = OpenGuard();
+        using var command = db.CreateCommand();
+        command.CommandText = """
+            INSERT OR IGNORE INTO SyncScope(Id, Binding) VALUES(1, $scope);
+            SELECT Binding FROM SyncScope WHERE Id=1;
+            """;
+        command.Parameters.AddWithValue("$scope", scope);
+        return Equals(command.ExecuteScalar(), scope);
+    }
+
+    private static GuardReceipt? PendingHold(SqliteCommand command)
+    {
+        command.CommandText = """
+            SELECT Id, Direction, State, Decision, Reasons, Finished FROM SyncGuard
+            WHERE State <> $done ORDER BY Id LIMIT 1;
+            """;
+        command.Parameters.AddWithValue("$done", (int)GuardState.Completed);
+        using var row = command.ExecuteReader();
+        return row.Read() ? new(row.GetInt64(0), (GuardDirection)row.GetInt32(1),
+            (GuardState)row.GetInt32(2), (RiskDecision)row.GetInt32(3),
+            (RiskReason)row.GetInt32(4), row.GetInt64(5)) : null;
+    }
+
+    internal GuardReceipt? PendingHold()
+    {
+        using var db = Open();
+        using var command = db.CreateCommand();
+        return PendingHold(command);
+    }
+
+    internal GuardReceipt ReserveImpact(GuardDirection direction, GuardSource source, Impact proposed,
+        long baseline, RiskReason faults, RiskLimits? policy, DateTimeOffset now, bool preview = false)
+    {
+        using var db = OpenGuard();
+        using var transaction = db.BeginTransaction(deferred: false);
+        using var command = db.CreateCommand();
+        command.Transaction = transaction;
+        if (PendingHold(command) != null)
+            throw new InvalidOperationException("An earlier operation needs reconciliation.");
+
+        // Completed exposure remains charged for a rolling interval. Count
+        // future rows too if the clock moved back. Outstanding work never expires.
+        command.CommandText = """
+            DELETE FROM SyncGuard WHERE State=$done AND Stamp < $retention;
+            SELECT Deletes, Overwrites, Moves, Releases, Bytes FROM SyncGuard
+            WHERE Direction=$direction AND Stamp >= $start;
+            """;
+        command.Parameters.AddWithValue("$direction", (int)direction);
+        command.Parameters.AddWithValue("$retention", now.AddDays(-7).ToUnixTimeMilliseconds());
+        command.Parameters.AddWithValue("$start", now.AddHours(-1).ToUnixTimeMilliseconds());
+        Impact recent = default;
+        using (var rows = command.ExecuteReader())
+        {
+            while (rows.Read())
+            {
+                var prior = new Impact(rows.GetInt64(0), rows.GetInt64(1), rows.GetInt64(2), rows.GetInt64(3), rows.GetInt64(4));
+                if (!prior.Valid) faults |= RiskReason.InvalidInput;
+                try { recent = recent.Plus(prior); }
+                catch (OverflowException) { faults |= RiskReason.InvalidInput; }
+            }
+        }
+
+        var assessment = SyncRisk.CheckExecution(baseline, faults, proposed, recent, policy);
+        var state = assessment.Decision switch
+        {
+            RiskDecision.BelowThreshold => GuardState.Executing,
+            RiskDecision.RequireReview => GuardState.Review,
+            _ => GuardState.Blocked
+        };
+        if (preview && state == GuardState.Executing)
+            return new(0, direction, state, assessment.Decision, assessment.Reasons, 0);
+        command.CommandText = """
+            INSERT INTO SyncGuard(Stamp,Direction,Source,Deletes,Overwrites,Moves,Releases,Bytes,
+                Decision,Reasons,State,Finished)
+            VALUES($now,$direction,$source,$d,$o,$m,$r,$b,$decision,$reason,$state,0);
+            SELECT last_insert_rowid();
+            """;
+        command.Parameters.AddWithValue("$now", now.ToUnixTimeMilliseconds());
+        command.Parameters.AddWithValue("$source", (int)source);
+        command.Parameters.AddWithValue("$d", proposed.Deletes);
+        command.Parameters.AddWithValue("$o", proposed.Overwrites);
+        command.Parameters.AddWithValue("$m", proposed.Moves);
+        command.Parameters.AddWithValue("$r", proposed.Releases);
+        command.Parameters.AddWithValue("$b", proposed.Bytes);
+        command.Parameters.AddWithValue("$decision", (int)assessment.Decision);
+        command.Parameters.AddWithValue("$reason", (int)assessment.Reasons);
+        command.Parameters.AddWithValue("$state", (int)state);
+        var id = (long)command.ExecuteScalar()!;
+        transaction.Commit();
+        return new(id, direction, state, assessment.Decision, assessment.Reasons, 0);
+    }
+
+    internal void RecordProgress(long id, long completed, GuardState state)
+    {
+        if (state is not (GuardState.Executing or GuardState.Completed or GuardState.Uncertain or GuardState.Partial))
+            throw new ArgumentOutOfRangeException(nameof(state));
+        using var db = OpenGuard();
+        using var command = db.CreateCommand();
+        command.CommandText = """
+            UPDATE SyncGuard SET State=$state, Finished=$count
+            WHERE Id=$id AND State=$running AND Finished <= $count
+            AND $count <= Deletes+Overwrites+Moves+Releases
+            AND ($state <> $done OR $count = Deletes+Overwrites+Moves+Releases);
+            """;
+        command.Parameters.AddWithValue("$id", id);
+        command.Parameters.AddWithValue("$state", (int)state);
+        command.Parameters.AddWithValue("$running", (int)GuardState.Executing);
+        command.Parameters.AddWithValue("$done", (int)GuardState.Completed);
+        command.Parameters.AddWithValue("$count", completed);
+        if (command.ExecuteNonQuery() != 1) throw new InvalidOperationException("Stale operation receipt.");
+    }
+
+    internal long TrackedCount()
+    {
+        using var db = Open();
+        using var command = db.CreateCommand();
+        command.CommandText = "SELECT count(*) FROM Files;";
+        return (long)command.ExecuteScalar()!;
+    }
+
+    // Forget only the rows actually reconciled. The outcome and metadata
+    // commit together. A failure leaves the original versions and journal.
+    internal void FinishDeletion(long id, IReadOnlyList<FileRecord> rows)
+    {
+        using var db = OpenGuard();
+        using var transaction = db.BeginTransaction(deferred: false);
+        using var command = db.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            UPDATE SyncGuard SET State=$done, Finished=Deletes
+            WHERE Id=$id AND State=$running AND Direction=$outgoing AND Deletes=$count;
+            """;
+        command.Parameters.AddWithValue("$id", id);
+        command.Parameters.AddWithValue("$done", (int)GuardState.Completed);
+        command.Parameters.AddWithValue("$running", (int)GuardState.Executing);
+        command.Parameters.AddWithValue("$outgoing", (int)GuardDirection.Outgoing);
+        command.Parameters.AddWithValue("$count", rows.Count);
+        if (command.ExecuteNonQuery() != 1) throw new InvalidOperationException("Stale deletion receipt.");
+        foreach (var row in rows)
+        {
+            command.Parameters.Clear();
+            command.CommandText = """
+                DELETE FROM Files WHERE Id=$id AND RemotePath=$remote AND LocalPath=$local
+                AND FileId=$file AND FileIdentity=$identity AND Size=$size AND IsDirectory=$folder
+                AND Hash IS $hash AND ModifiedUtc IS $modified AND LocalSize IS $bytes AND LocalWriteUtc IS $time;
+                """;
+            command.Parameters.AddWithValue("$id", row.Id);
+            command.Parameters.AddWithValue("$remote", row.RemotePath);
+            command.Parameters.AddWithValue("$local", row.LocalPath);
+            command.Parameters.AddWithValue("$file", row.FileId);
+            command.Parameters.AddWithValue("$identity", row.FileIdentity);
+            command.Parameters.AddWithValue("$size", row.Size);
+            command.Parameters.AddWithValue("$folder", row.IsDirectory);
+            command.Parameters.AddWithValue("$hash", (object?)row.Hash ?? DBNull.Value);
+            command.Parameters.AddWithValue("$modified", (object?)row.ModifiedUtc ?? DBNull.Value);
+            command.Parameters.AddWithValue("$bytes", (object?)row.LocalSize ?? DBNull.Value);
+            command.Parameters.AddWithValue("$time", (object?)row.LocalWriteUtc?.Ticks ?? DBNull.Value);
+            if (command.ExecuteNonQuery() != 1) throw new InvalidOperationException("Stale deletion plan.");
+        }
+        transaction.Commit();
+    }
+}

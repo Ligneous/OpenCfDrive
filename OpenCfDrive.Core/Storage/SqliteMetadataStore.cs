@@ -4,7 +4,7 @@ using OpenCfDrive.Core.Control;
 
 namespace OpenCfDrive.Core.Storage;
 
-public sealed class SqliteMetadataStore
+public sealed partial class SqliteMetadataStore
 {
     private readonly string _dbPath;
 
@@ -123,6 +123,17 @@ public sealed class SqliteMetadataStore
         // Nextcloud's journal, until they are sent.
         using var pendingTable = connection.CreateCommand();
         pendingTable.CommandText = @"
+            CREATE TABLE IF NOT EXISTS SyncScope (
+                Id INTEGER PRIMARY KEY CHECK(Id=1), Binding TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS SyncGuard (
+                Id INTEGER PRIMARY KEY AUTOINCREMENT, Stamp INTEGER NOT NULL, Direction INTEGER NOT NULL,
+                Source INTEGER NOT NULL, Deletes INTEGER NOT NULL, Overwrites INTEGER NOT NULL,
+                Moves INTEGER NOT NULL, Releases INTEGER NOT NULL, Bytes INTEGER NOT NULL,
+                Decision INTEGER NOT NULL, Reasons INTEGER NOT NULL, State INTEGER NOT NULL, Finished INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_guard_stamp ON SyncGuard(Stamp);
+
             CREATE TABLE IF NOT EXISTS PendingChanges (
                 Id INTEGER PRIMARY KEY AUTOINCREMENT,
                 Kind TEXT NOT NULL,
