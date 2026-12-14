@@ -1,4 +1,6 @@
 using System.Security.Cryptography;
+using System.Runtime.InteropServices;
+using OpenCfDrive.Core.Interop;
 using OpenCfDrive.Core.CloudFiles;
 
 namespace AdoptionProbe;
@@ -11,8 +13,64 @@ public static class Probe
     public static bool Hosted => Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true" &&
         Environment.GetEnvironmentVariable("ADOPTION_RUNNER") == "github-hosted";
 
-    // No arbitrary path, client startup, database or provider connection in this process.
+    // The converting process owns the connection. A callback is always a test failure.
+    public sealed class Connection : IDisposable
+    {
+        private readonly CF_CALLBACK _callback;
+        private readonly CF_CONNECTION_KEY _key;
+        private int _fetches;
+
+        public Connection(string root)
+        {
+            _callback = new CF_CALLBACK((i, p) =>
+            {
+                Interlocked.Increment(ref _fetches);
+                var info = Marshal.PtrToStructure<CF_CALLBACK_INFO>(i);
+                var data = Marshal.PtrToStructure<CF_CALLBACK_PARAMETERS>(p).FetchData;
+                var op = new CF_OPERATION_INFO
+                {
+                    StructSize = 48, Type = CF_OPERATION_TYPE.CF_OPERATION_TYPE_TRANSFER_DATA,
+                    ConnectionKey = info.ConnectionKey, TransferKey = info.TransferKey
+                };
+                var args = new CF_OPERATION_PARAMETERS
+                {
+                    ParamSize = 40, TransferData = new() { Offset = data.RequiredFileOffset, Length = data.RequiredLength,
+                        CompletionStatus = unchecked((int)0xC0000001) }
+                };
+                CfApi.CfExecute(ref op, ref args);
+            });
+            CF_CALLBACK_REGISTRATION[] callbacks =
+            [
+                new() { Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_FETCH_DATA, Callback = Marshal.GetFunctionPointerForDelegate(_callback) },
+                new() { Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_NONE }
+            ];
+            Marshal.ThrowExceptionForHR(CfApi.CfConnectSyncRoot(root, callbacks, IntPtr.Zero,
+                CF_CONNECT_FLAGS.CF_CONNECT_FLAG_NONE, out _key));
+        }
+
+        public int Requests => Volatile.Read(ref _fetches);
+
+        private bool _closed;
+        public void Dispose()
+        {
+            if (_closed) return;
+            _closed = true;
+            Marshal.ThrowExceptionForHR(CfApi.CfDisconnectSyncRoot(_key));
+            GC.KeepAlive(_callback);
+        }
+    }
+
     public static int Main()
+    {
+        try { return ConvertOne(); }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"probe-error {ex.GetType().Name} {ex.HResult:X8}");
+            return 6;
+        }
+    }
+
+    private static int ConvertOne()
     {
         if (!Hosted || !Console.IsInputRedirected ||
             !Guid.TryParseExact(Console.ReadLine(), "N", out var id) ||
@@ -23,10 +81,12 @@ public static class Probe
         if (File.GetAttributes(folder).HasFlag(FileAttributes.ReparsePoint) ||
             File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint)) return 2;
         var service = new CloudPlaceholderService();
+        using var connection = new Connection(Path.Combine(folder, "drive"));
         using var input = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         if (service.QueryState(path).FileId != expected || input.Length != Payload.Length ||
             !SHA256.HashData(input).SequenceEqual(SHA256.HashData(Payload))) return 3;
         if (!service.ConvertToPlaceholder(path, CloudPlaceholderService.BuildFileIdentity(Name), true)) return 4;
+        if (connection.Requests != 0) return 7;
         Console.WriteLine("converted");
         Console.Out.Flush();
         Console.ReadLine();

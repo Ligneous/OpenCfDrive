@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="..\..\OpenCfDrive.Core\Interop\CfApi.cs" Link="CfApi.cs" />
     <ProjectReference Include="..\..\OpenCfDrive.Core\OpenCfDrive.Core.csproj" />
   </ItemGroup>
 </Project>

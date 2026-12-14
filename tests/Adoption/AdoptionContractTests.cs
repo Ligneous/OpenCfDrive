@@ -22,7 +22,7 @@ public sealed class AdoptionContractTests
     private string Folder => Probe.Folder(_id);
     private string Root => Path.Combine(Folder, "drive");
     private string Db => Path.Combine(Folder, "state.db");
-    private int _fetches, _contentRequests, _metadataRequests, _conversions;
+    private int _contentRequests, _metadataRequests, _conversions;
 
     private sealed record Evidence(string Name, long Size, string Hash);
     private static readonly string Digest = Convert.ToHexString(SHA256.HashData(Probe.Payload));
@@ -177,7 +177,13 @@ public sealed class AdoptionContractTests
         {
             child.StandardInput.WriteLine(_id.ToString("N"));
             child.StandardInput.WriteLine(id);
-            Assert.Equal("converted", await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(30)));
+            var message = await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            if (message == null)
+            {
+                await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                throw new InvalidOperationException($"Conversion probe stopped before barrier ({child.ExitCode}).");
+            }
+            Assert.Equal("converted", message);
         }
         finally
         {
@@ -211,6 +217,7 @@ public sealed class AdoptionContractTests
             bytes[0]++;
             File.WriteAllBytes(Local(name), bytes);
         }
+        using var initialConnection = new Probe.Connection(Root);
         Change("different");
         var ids = inventory.ToDictionary(e => e.Name, Prepare);
         Change("changed");
@@ -240,7 +247,10 @@ public sealed class AdoptionContractTests
 
         Assert.True(Apply("first"));
         Assert.True(Apply("second"));
+        initialConnection.Dispose();
+        Assert.Equal(0, initialConnection.Requests);
         await Interrupt(ids[Probe.Name]);
+        using var after = new Probe.Connection(Root);
         Assert.True(_cloud.QueryState(Local(Probe.Name)).IsPlaceholder);
         Assert.Null(store.GetByRemotePath(Probe.Name));
         Assert.True(Apply(Probe.Name));
@@ -260,6 +270,7 @@ public sealed class AdoptionContractTests
         }
         Assert.Equal(4, _conversions);
         Assert.Equal(4, store.GetChildren("").Count);
+        Assert.Equal(0, after.Requests);
     }
 
     [Fact]
@@ -279,58 +290,26 @@ public sealed class AdoptionContractTests
             Hydration = new() { Primary = (ushort)CF_HYDRATION_POLICY_PRIMARY.CF_HYDRATION_POLICY_FULL },
             Population = new() { Primary = (ushort)CF_POPULATION_POLICY_PRIMARY.CF_POPULATION_POLICY_FULL }
         };
-        var fetch = new CF_CALLBACK((i, p) =>
-        {
-            Interlocked.Increment(ref _fetches);
-            var info = Marshal.PtrToStructure<CF_CALLBACK_INFO>(i);
-            var data = Marshal.PtrToStructure<CF_CALLBACK_PARAMETERS>(p).FetchData;
-            var op = new CF_OPERATION_INFO
-            {
-                StructSize = 48, Type = CF_OPERATION_TYPE.CF_OPERATION_TYPE_TRANSFER_DATA,
-                ConnectionKey = info.ConnectionKey, TransferKey = info.TransferKey
-            };
-            var args = new CF_OPERATION_PARAMETERS
-            {
-                ParamSize = 40, TransferData = new() { Offset = data.RequiredFileOffset, Length = data.RequiredLength,
-                    CompletionStatus = unchecked((int)0xC0000001) }
-            };
-            CfApi.CfExecute(ref op, ref args);
-        });
-        CF_CALLBACK_REGISTRATION[] callbacks =
-        [
-            new() { Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_FETCH_DATA, Callback = Marshal.GetFunctionPointerForDelegate(fetch) },
-            new() { Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_NONE }
-        ];
         var rootId = _cloud.QueryState(Root).FileId;
         Assert.NotEqual(0, rootId);
         Check(CfApi.CfRegisterSyncRoot(Root, ref registration, ref policy,
             CF_REGISTER_FLAGS.CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT));
         try
         {
-            Check(CfApi.CfConnectSyncRoot(Root, callbacks, IntPtr.Zero, CF_CONNECT_FLAGS.CF_CONNECT_FLAG_NONE, out var key));
-            try
-            {
-                using var listener = new HttpListener();
-                var address = new Uri($"http://{IPAddress.Loopback}:{RcloneTestEnvironment.GetFreePort()}/");
-                listener.Prefixes.Add(address.ToString());
-                listener.Start();
-                using var stop = new CancellationTokenSource();
-                var server = Serve(listener, stop.Token);
-                try { await Exercise(address); }
-                finally
-                {
-                    stop.Cancel();
-                    await server;
-                }
-            }
+            using var listener = new HttpListener();
+            var address = new Uri($"http://{IPAddress.Loopback}:{RcloneTestEnvironment.GetFreePort()}/");
+            listener.Prefixes.Add(address.ToString());
+            listener.Start();
+            using var stop = new CancellationTokenSource();
+            var server = Serve(listener, stop.Token);
+            try { await Exercise(address); }
             finally
             {
-                Check(CfApi.CfDisconnectSyncRoot(key));
-                GC.KeepAlive(fetch);
+                stop.Cancel();
+                await server;
             }
             Assert.Equal(1, _metadataRequests);
             Assert.Equal(0, _contentRequests);
-            Assert.Equal(0, _fetches);
         }
         finally
         {
