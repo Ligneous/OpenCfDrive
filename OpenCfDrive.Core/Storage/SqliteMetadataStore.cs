@@ -145,6 +145,10 @@ public sealed partial class SqliteMetadataStore
                 Plan INTEGER PRIMARY KEY, Binding TEXT NOT NULL, Policy TEXT NOT NULL,
                 Revision INTEGER NOT NULL DEFAULT 0, Approved INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS GuardMutation (
+                Plan INTEGER PRIMARY KEY, Target TEXT NOT NULL, Expected TEXT NOT NULL,
+                Result TEXT, Observed TEXT
+            );
             CREATE TABLE IF NOT EXISTS OmissionCheck (
                 Folder TEXT PRIMARY KEY, Evidence TEXT NOT NULL, Checked INTEGER NOT NULL, Stamp INTEGER NOT NULL
             );

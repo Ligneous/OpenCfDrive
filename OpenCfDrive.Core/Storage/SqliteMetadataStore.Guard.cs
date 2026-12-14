@@ -39,26 +39,31 @@ public sealed partial class SqliteMetadataStore
         return Equals(command.ExecuteScalar(), scope);
     }
 
-    private static GuardReceipt? PendingHold(SqliteCommand command)
+    private static GuardReceipt? PendingHold(SqliteCommand command, SqliteMetadataStore? owner = null)
     {
         command.CommandText = """
             SELECT Id, Direction, State, Decision, Reasons, Finished FROM SyncGuard
-            WHERE State NOT IN ($done,$refused,$attempt) ORDER BY Id LIMIT 1;
+            WHERE State NOT IN ($done,$refused,$attempt) ORDER BY Id;
             """;
         command.Parameters.AddWithValue("$done", (int)GuardState.Completed);
         command.Parameters.AddWithValue("$attempt", (int)GuardState.Attempted);
         command.Parameters.AddWithValue("$refused", (int)GuardState.Refused);
         using var row = command.ExecuteReader();
-        return row.Read() ? new(row.GetInt64(0), (GuardDirection)row.GetInt32(1),
-            (GuardState)row.GetInt32(2), (RiskDecision)row.GetInt32(3),
-            (RiskReason)row.GetInt32(4), row.GetInt64(5)) : null;
+        while (row.Read())
+        {
+            var id = row.GetInt64(0);
+            if (owner?._activeWrites.ContainsKey(id) == true) continue;
+            return new(id, (GuardDirection)row.GetInt32(1), (GuardState)row.GetInt32(2),
+                (RiskDecision)row.GetInt32(3), (RiskReason)row.GetInt32(4), row.GetInt64(5));
+        }
+        return null;
     }
 
     internal GuardReceipt? PendingHold()
     {
         using var db = Open();
         using var command = db.CreateCommand();
-        return PendingHold(command);
+        return PendingHold(command, this);
     }
 
     // Shown by the existing service status and troubleshooting views. Do
@@ -118,13 +123,13 @@ public sealed partial class SqliteMetadataStore
 
     internal GuardReceipt ReserveImpact(GuardDirection direction, GuardSource source, Impact proposed,
         long baseline, RiskReason faults, RiskLimits? policy, DateTimeOffset now, bool preview = false, int filesAtRisk = 0,
-        GuardPlan? plan = null, bool chargeAttempt = false)
+        GuardPlan? plan = null, bool chargeAttempt = false, Mutation? mutation = null)
     {
         using var db = OpenGuard();
         using var transaction = db.BeginTransaction(deferred: false);
         using var command = db.CreateCommand();
         command.Transaction = transaction;
-        if (PendingHold(command) != null)
+        if (PendingHold(command, this) != null)
             throw new InvalidOperationException("An earlier operation needs reconciliation.");
 
         // Completed exposure remains charged for a rolling interval. Count
@@ -134,10 +139,12 @@ public sealed partial class SqliteMetadataStore
             DELETE FROM GuardItem WHERE Plan NOT IN (SELECT Id FROM SyncGuard);
             DELETE FROM GuardQueue WHERE Plan NOT IN (SELECT Id FROM SyncGuard);
             DELETE FROM GuardContext WHERE Plan NOT IN (SELECT Id FROM SyncGuard);
+            DELETE FROM GuardMutation WHERE Plan NOT IN (SELECT Id FROM SyncGuard);
             SELECT Deletes, Overwrites, Moves, Releases, Bytes FROM SyncGuard
-            WHERE Direction=$direction AND Stamp >= $start AND State IN ($done,$attempt);
+            WHERE Direction=$direction AND (State=$running OR (Stamp >= $start AND State IN ($done,$attempt)));
             """;
         command.Parameters.AddWithValue("$direction", (int)direction);
+        command.Parameters.AddWithValue("$running", (int)GuardState.Executing);
         command.Parameters.AddWithValue("$retention", now.AddDays(-7).ToUnixTimeMilliseconds());
         command.Parameters.AddWithValue("$start", now.AddHours(-1).ToUnixTimeMilliseconds());
         Impact recent = default;
@@ -188,7 +195,14 @@ public sealed partial class SqliteMetadataStore
         command.Parameters.AddWithValue("$state", (int)state);
         var id = (long)command.ExecuteScalar()!;
         if (plan != null) SavePlan(command, id, plan, policy);
-        transaction.Commit();
+        if (mutation != null && state == GuardState.Executing)
+            SaveMutation(command, id, mutation);
+        try { transaction.Commit(); }
+        catch
+        {
+            _activeWrites.TryRemove(id, out _);
+            throw;
+        }
         return new(id, direction, state, assessment.Decision, assessment.Reasons, 0);
     }
 

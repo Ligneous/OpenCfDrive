@@ -3210,7 +3210,7 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return false;
         }
 
-        return await RenameTrackedAsync(oldRelative, newRelative, newLocalPath, record, isTrackedDirectory, source).ConfigureAwait(false);
+        return await RenameTrackedAsync(oldRelative, newRelative, newLocalPath, record, isTrackedDirectory, source, from).ConfigureAwait(false);
     }
 
     private async Task<bool> RenameTrackedAsync(
@@ -3219,11 +3219,12 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         string newLocalPath,
         FileRecord? record,
         bool isTrackedDirectory,
-        SyncRootConnection.RenameSource? source)
+        SyncRootConnection.RenameSource? source,
+        IReadOnlyList<LocalChange> from)
     {
         if (isTrackedDirectory)
         {
-            await RenameRemoteDirectoryAsync(oldRelative, newRelative, newLocalPath, source).ConfigureAwait(false);
+            await RenameRemoteDirectoryAsync(oldRelative, newRelative, newLocalPath, source, from).ConfigureAwait(false);
             return true;
         }
 
@@ -3246,9 +3247,12 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         try
         {
             await CheckMoveDestinationAsync(oldRelative, newRelative).ConfigureAwait(false);
-            await MoveOrPreserveAsync(fs, oldRemote, newRemote, record, newRelative, newLocalPath).ConfigureAwait(false);
-
-            _store.RenameRemotePath(oldRelative, newRelative, newLocalPath, newRelative);
+            await RecordMoveAsync([record], newRelative, from, async () =>
+            {
+                await MoveOrPreserveAsync(fs, oldRemote, newRemote, record, newRelative, newLocalPath).ConfigureAwait(false);
+                if (!RootCurrent()) throw new SyncHeldException();
+                _store.RenameRemotePath(oldRelative, newRelative, newLocalPath, newRelative);
+            }).ConfigureAwait(false);
             _localChangeAt[newRelative] = DateTimeOffset.UtcNow;
             if (_lastSyncedState.TryRemove(Path.Combine(_syncRootPath, oldRelative.Replace('/', Path.DirectorySeparatorChar)), out var state))
             {
@@ -3319,7 +3323,8 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         string oldRelative,
         string newRelative,
         string newLocalPath,
-        SyncRootConnection.RenameSource? source)
+        SyncRootConnection.RenameSource? source,
+        IReadOnlyList<LocalChange> from)
     {
         // Cloud Files reports the rename before it happens; the run that
         // carries it out comes after it did.
@@ -3332,12 +3337,14 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         try
         {
             await CheckMoveDestinationAsync(oldRelative, newRelative).ConfigureAwait(false);
-            await _rc.MoveDirectoryAsync(fs + oldRemote, fs + newRemote).ConfigureAwait(false);
-            // sync/move already requests empty source directory cleanup.
-            // Never walk a possibly repopulated source recursively afterwards.
-            if (_remoteKeepsEmptyFolders)
-                await _rc.TryRemoveOneDirectoryAsync(fs, oldRemote).ConfigureAwait(false);
-            _store.RenameTree(oldRelative, newRelative, oldLocalPath, newLocalPath);
+            await RecordMoveAsync(_store.GetTree(oldRelative), newRelative, from, async () =>
+            {
+                await _rc.MoveDirectoryAsync(fs + oldRemote, fs + newRemote).ConfigureAwait(false);
+                if (!RootCurrent()) throw new SyncHeldException();
+                if (_remoteKeepsEmptyFolders)
+                    await _rc.TryRemoveOneDirectoryAsync(fs, oldRemote).ConfigureAwait(false);
+                _store.RenameTree(oldRelative, newRelative, oldLocalPath, newLocalPath);
+            }).ConfigureAwait(false);
         }
         finally
         {
@@ -3482,7 +3489,7 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     public async Task<bool> UploadAsync(string localPath, CancellationToken cancellationToken = default)
     {
-        if (!File.Exists(localPath))
+        if (!KnownPath(localPath, directory: false))
         {
             ClearState(localPath);
             return false;
@@ -3628,6 +3635,7 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // sent. If it is not, nothing is taken from the server: the file only
         // counts as not sent, and goes again later.
         CloudItem? arrived;
+        long? intent = null;
         var transfer = _transfers.Begin(TransferKind.Upload, relative, info.Length);
         try
         {
@@ -3637,15 +3645,20 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 if (record == null || !SameRow(record, _store.GetByRemotePath(relative))) throw new SyncHeldException();
                 var charge = _store.ReserveImpact(GuardDirection.Outgoing, GuardSource.Sync,
                     new Impact(0, 1, 0, 0, server.Size), _store.TrackedCount(), RiskReason.None,
-                    ReviewPolicy, DateTimeOffset.UtcNow, chargeAttempt: true);
-                if (charge.State != GuardState.Attempted) throw new SyncHeldException();
+                    ReviewPolicy, DateTimeOffset.UtcNow, plan: new([record], []),
+                    mutation: new(relative, SqliteMetadataStore.Evidence(new
+                    {
+                        server, state.FileId, sent.Length, sent.WriteUtc
+                    })));
+                if (charge.State != GuardState.Executing) throw new SyncHeldException();
+                intent = charge.Id;
             }
             await _rc.UploadFileAsync(fs, remoteDirectory, localPath, cancellationToken, UploadGroup(transfer)).ConfigureAwait(false);
             try
             {
                 arrived = await GetServerMetadataAsync(relative, restoredParent, cancellationToken).ConfigureAwait(false);
             }
-            catch (HttpRequestException error) when (restoredParent == null)
+            catch (HttpRequestException error) when (restoredParent == null && intent == null)
             {
                 // A successful transfer and an unverified version are distinct.
                 // Keep the local bytes. Do not mark in sync or dehydrate.
@@ -3662,14 +3675,43 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     RememberOwnUpload(localPath, relative, record, state, arrived);
                 }
 
+                if (intent is long mismatch && arrived != null && RootCurrent())
+                {
+                    _store.SettleMutation(mismatch, MutationResult.Replan, SqliteMetadataStore.Evidence(arrived));
+                    intent = null;
+                }
                 throw new InvalidOperationException(wrong);
             }
+            if (intent is long sentId)
+            {
+                if (!RootCurrent() || arrived == null) throw new SyncHeldException();
+                _store.SettleMutation(sentId, MutationResult.Accepted, SqliteMetadataStore.Evidence(arrived));
+                intent = null;
+            }
         }
-        catch
+        catch (Exception error)
         {
-            // What becomes of it, the step says (StepAsync): failed, waiting
-            // for a program, or no line at all.
             _transfers.Drop(transfer);
+            if (intent is not long pending) throw;
+            try
+            {
+                // Re-plan a definite size refusal or a new conflicting
+                // version. Do not reissue a write after an ambiguous reply.
+                if (error is UploadFailedException && RootCurrent())
+                {
+                    var current = await _rc.StatAsync(_remote, relative, Listing(), cancellationToken).ConfigureAwait(false);
+                    if (RootCurrent() && (error.Message.Contains("413 Request Entity Too Large", StringComparison.Ordinal) ||
+                        error.Message.Contains("413 Payload Too Large", StringComparison.Ordinal) ||
+                        current is { IsDirectory: false } && DiffersFromServer(record!, current)))
+                    {
+                        _store.SettleMutation(pending, MutationResult.Replan, SqliteMetadataStore.Evidence(current));
+                        intent = null;
+                    }
+                }
+            }
+            catch (Exception probe) { throw new SyncHeldException(probe); }
+            finally { _store.HoldMutation(pending); }
+            if (intent != null) throw new SyncHeldException(error);
             throw;
         }
 

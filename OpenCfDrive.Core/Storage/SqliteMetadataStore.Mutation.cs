@@ -1,0 +1,75 @@
+using Microsoft.Data.Sqlite;
+using System.Collections.Concurrent;
+
+namespace OpenCfDrive.Core.Storage;
+
+internal sealed record Mutation(string Target, string Expected);
+internal enum MutationResult { Accepted, Rejected, Replan }
+
+public sealed partial class SqliteMetadataStore
+{
+    // Only concurrent uploads owned by this store may proceed together.
+    // A second store, including the next process, sees every unsettled row.
+    private readonly ConcurrentDictionary<long, byte> _activeWrites = new();
+
+    private void SaveMutation(SqliteCommand command, long id, Mutation mutation)
+    {
+        command.Parameters.Clear();
+        command.Parameters.AddWithValue("$plan", id);
+        command.Parameters.AddWithValue("$target", Evidence(mutation.Target));
+        command.Parameters.AddWithValue("$expected", mutation.Expected);
+        command.CommandText = """
+            INSERT INTO GuardMutation(Plan,Target,Expected) VALUES($plan,$target,$expected);
+            UPDATE GuardItem SET Phase=$sent WHERE Plan=$plan;
+            """;
+        command.Parameters.AddWithValue("$sent", (int)StepPhase.Dispatching);
+        if (command.ExecuteNonQuery() < 2 || !_activeWrites.TryAdd(id, 0)) throw ChangedPlan();
+    }
+
+    internal void HoldMutation(long id) => _activeWrites.TryRemove(id, out _);
+
+    // Keep a failure unresolved unless the caller actually observed a
+    // terminal result. In particular, transaction failure is never success.
+    internal void SettleMutation(long id, MutationResult result, string observation)
+    {
+        if (!_activeWrites.ContainsKey(id)) throw ChangedPlan();
+        try
+        {
+            using var db = OpenGuard();
+            using var tx = db.BeginTransaction(deferred: false);
+            using var command = db.CreateCommand();
+            command.Transaction = tx;
+            command.Parameters.AddWithValue("$plan", id);
+            command.Parameters.AddWithValue("$result", result.ToString());
+            command.Parameters.AddWithValue("$observed", observation);
+            command.CommandText = "UPDATE GuardMutation SET Result=$result,Observed=$observed WHERE Plan=$plan AND Result IS NULL;";
+            if (command.ExecuteNonQuery() != 1) throw ChangedPlan();
+            command.Parameters.AddWithValue("$sent", (int)StepPhase.Dispatching);
+            command.Parameters.AddWithValue("$phase", (int)(result switch
+            {
+                MutationResult.Accepted => StepPhase.Applied,
+                MutationResult.Rejected => StepPhase.Refused,
+                _ => StepPhase.Preserved
+            }));
+            command.CommandText = "UPDATE GuardItem SET Phase=$phase WHERE Plan=$plan AND Phase=$sent;";
+            if (command.ExecuteNonQuery() < 1) throw ChangedPlan();
+            command.Parameters.AddWithValue("$running", (int)GuardState.Executing);
+            command.Parameters.AddWithValue("$state", (int)(result == MutationResult.Accepted
+                ? GuardState.Completed : GuardState.Attempted));
+            command.CommandText = """
+                UPDATE SyncGuard SET State=$state, Finished=CASE WHEN $result='Accepted' THEN Moves+Overwrites ELSE 0 END
+                WHERE Id=$plan AND State=$running;
+                """;
+            if (command.ExecuteNonQuery() != 1) throw ChangedPlan();
+            command.Parameters.Add("$key", SqliteType.Integer);
+            foreach (var entry in QueueEvidence(command))
+            {
+                if (Evidence(ReadNotification(command, entry.Id)) != entry.Hash) throw ChangedPlan();
+                command.CommandText = "DELETE FROM PendingChanges WHERE Id=$key;";
+                if (command.ExecuteNonQuery() != 1) throw ChangedPlan();
+            }
+            tx.Commit();
+        }
+        finally { HoldMutation(id); }
+    }
+}

@@ -6,6 +6,29 @@ public sealed partial class CloudSyncEngine
 {
     private sealed class MoveRefusedException() : IOException("The original was retained after a refused move.");
 
+    private async Task RecordMoveAsync(IReadOnlyCollection<FileRecord> rows, string destination,
+        IReadOnlyList<LocalChange> from, Func<Task> move)
+    {
+        if (rows.Count == 0 || !RootCurrent() ||
+            rows.Any(r => !SameRow(r, _store.GetByRemotePath(r.RemotePath)))) throw new SyncHeldException();
+        var receipt = _store.ReserveImpact(GuardDirection.Outgoing, GuardSource.Sync,
+            new Impact(0, 0, rows.Count, 0, 0), _store.TrackedCount(), RiskReason.None, null,
+            DateTimeOffset.UtcNow, plan: new(rows, from.Select(c => c.JournalId)),
+            mutation: new(destination, SqliteMetadataStore.Evidence(rows)));
+        if (receipt.State != GuardState.Executing) throw new SyncHeldException();
+        try
+        {
+            await move().ConfigureAwait(false);
+            _store.SettleMutation(receipt.Id, MutationResult.Accepted, SqliteMetadataStore.Evidence(destination));
+        }
+        catch (MoveRefusedException)
+        {
+            _store.SettleMutation(receipt.Id, MutationResult.Rejected, SqliteMetadataStore.Evidence(rows));
+            throw;
+        }
+        finally { _store.HoldMutation(receipt.Id); }
+    }
+
     private async Task MoveOrPreserveAsync(string fs, string source, string destination,
         FileRecord row, string target, string localPath)
     {
