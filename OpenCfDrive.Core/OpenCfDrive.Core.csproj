@@ -7,6 +7,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="OpenCfDrive.Tests" />
+    <InternalsVisibleTo Include="SyncCrashProbe" />
   </ItemGroup>
 
   <ItemGroup>

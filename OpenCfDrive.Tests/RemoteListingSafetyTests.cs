@@ -53,15 +53,26 @@ public sealed class RemoteListingSafetyTests
     // No engine startup, registration, watcher, external remote or shell.
     internal sealed class Fixture : IAsyncDisposable
     {
-        private readonly DirectoryInfo _temp = Directory.CreateTempSubdirectory("listing-");
+        private readonly DirectoryInfo _temp;
         private readonly HttpListener _listener = new();
         public readonly CloudSyncEngine Engine;
         public readonly SqliteMetadataStore Store;
         public string Root => Path.Combine(_temp.FullName, "root");
         public string Folder => Path.Combine(Root, "d");
         public string Sentinel => Path.Combine(Folder, "x");
-        public Fixture(RiskLimits? limits = null)
+        public int Port => new Uri(_listener.Prefixes.Single()).Port;
+        public Task<HttpListenerContext> NextRequest() => _listener.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(30));
+
+        public Fixture(RiskLimits? limits = null, Guid? probe = null)
         {
+            if (probe is { } id)
+            {
+                var path = Path.Combine(Path.GetTempPath(), "sync-probe-" + id.ToString("N"));
+                if (Path.Exists(path)) throw new IOException("Test directory collision.");
+                _temp = Directory.CreateDirectory(path);
+                File.WriteAllText(Path.Combine(path, "marker"), id.ToString("N"));
+            }
+            else _temp = Directory.CreateTempSubdirectory("listing-");
             Directory.CreateDirectory(Folder);
             Store = new SqliteMetadataStore(Path.Combine(_temp.FullName, "test.db"));
             Store.Initialize();

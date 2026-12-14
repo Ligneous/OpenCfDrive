@@ -109,7 +109,10 @@ public sealed class SyncWorker(
             return;
         }
 
-        _engine = new CloudSyncEngine(syncRoot, remote, endpoint, dbPath, msg => logger.LogInformation("{Message}", msg));
+        _engine = new CloudSyncEngine(syncRoot, remote, endpoint, dbPath, msg => logger.LogInformation("{Message}", msg))
+        {
+            ManagedConfigPath = settings.ManageRclone ? settings.RcloneConfig : null
+        };
 
         // Every failed sync step, for the app to tell the user about.
         _engine.ProblemReported += message =>
