@@ -46,6 +46,10 @@ jobs:
         shell: powershell
         run: dotnet test OpenCfDrive.slnx --settings coverage.runsettings --logger trx --results-directory TestResults
 
+      - name: Verify pinned SDK requests against a loopback server
+        working-directory: tools/KoofrContract
+        run: go test -mod=readonly -count=1 ./...
+
       - name: Sum up the coverage
         if: always() && hashFiles('TestResults/**/coverage.cobertura.xml') != ''
         shell: powershell

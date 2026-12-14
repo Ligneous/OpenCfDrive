@@ -9,13 +9,17 @@ The v0.7.0 build and guarded test entry point are documented. The fork's [initia
 | Priority | Planned work | Acceptance criteria |
 | --- | --- | --- |
 | P0.1 | [Read-only core API](docs/custom/design.md#read-only-preflight) with bounded inventory, offline digest replay, synthetic scale and native zero-recall contracts. Sample-only preview accepted. Full report, separate content evidence and [native backend fixtures](docs/custom/koofr.md) accepted for synthetic inputs. Live libraries remain disabled | Detect equal-size, equal-time differences. Report uncertainty and collisions. No remote content reads, writes, deletes or placeholder changes |
-| P0.2 | [Incoming listing validation](docs/custom/design.md#sync-listing-validation) accepted. [Execution and recovery](docs/custom/sync-risk.md) in stacked drafts | Test empty listings, bulk removal or overwrite, replay, truncation and recovery. Block unconfirmed operations |
+| P0.2 | [Incoming listing validation](docs/custom/design.md#sync-listing-validation) accepted. [Execution and recovery](docs/custom/sync-risk.md) under joint review | Test empty listings, bulk removal or overwrite, replay, truncation and recovery. Block unconfirmed operations |
 | P0.3 | Explicit adoption and restart recovery | Convert only verified, unchanged files. Preserve content without duplicate transfers. Check database consistency, idempotence, pinning, release and recall |
-| P1 | Reversible Unicode names | Research an opt-in rclone backend encoding. Test collisions, lengths, existing names and every path operation |
-| P1 | Activity panel | Extend transfer and status events with history, filters, space reclaimed and prominent errors |
+| P1.1 | Live tray activity and durable operation history | Local history, filters, space reclaimed and prominent errors |
+| P1.2 | Native Koofr trash and versions | Verify mount support, retention, restoration and conflicts |
+| P1.3 | Cloud Rewind | Require complete remote metadata snapshots and recoverable content. Activity alone cannot reconstruct a library |
+| P1.4 | Optional proactive retention | Explicit consent, bounded storage and restore tests |
 | P2 | Evaluate usability improvements | Branding, native UI, provider setup, sharing, versions, caching, transfer policies and multiple roots |
 | P3 | Research only | Additional backends, encryption and unified management as needs emerge |
 
-P0.2 has an accepted [independent risk assessment](docs/custom/sync-risk.md). The execution draft adds root checks and durable outgoing deletion holds. Its dependent draft exercises offline review and reconciliation for synthetic file plans. Production recovery, backend identity and conditional overwrite protection remain open. P0.3 is gated on those checks.
+P0.2 has an accepted [independent risk assessment](docs/custom/sync-risk.md). Use operation-specific reconciliation, settlement, safe replanning or a hold. Enable review limits only with a usable recovery path. See [Koofr capability tests](docs/custom/koofr.md). Live validation needs separate permission.
+
+P0.3 may proceed independently in an isolated synthetic prototype. Production adoption requires verified conversion, recovery and backend identity. No normal sync, remote writes or automatic release. Defer Emoji encoding to a separate future rclone project. [AeroFTP](https://github.com/axpdev-lab/aeroftp/blob/main/src-tauri/src/providers/koofr.rs) is a research reference for future recovery work.
 
 Record evidence, outstanding risks and the relevant baseline after each significant change. Keep proposals separate from verified results.
