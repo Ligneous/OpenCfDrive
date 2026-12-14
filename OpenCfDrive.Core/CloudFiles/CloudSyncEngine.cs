@@ -181,6 +181,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     private readonly SemaphoreSlim _applyGate = new(1, 1);
 
+    // Serialize competing listings of a directory. Never hold a listing lock
+    // while applying CFAPI changes, which can call back into the provider.
+    private readonly SemaphoreSlim[] _listingLocks = Enumerable.Range(0, 32)
+        .Select(_ => new SemaphoreSlim(1, 1)).ToArray();
+
     /// <summary>
     /// Held by a move on the server of something renamed here, and by a first
     /// listing (<see cref="ListFolderForWindowsAsync"/>) or a download
@@ -886,7 +891,78 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// where its entries land on disk. Their rows keep the server's paths
     /// until the move re-keys them.
     /// </param>
-    private async Task<IReadOnlyList<PlaceholderEntry>> ListNewRemoteEntriesAsync(
+    internal async Task<IReadOnlyList<PlaceholderEntry>> ListNewRemoteEntriesAsync(
+        string relativeDirectory, CancellationToken cancellationToken, string? landingDirectory = null)
+    {
+        var gate = _listingLocks[(int)((uint)StringComparer.OrdinalIgnoreCase.GetHashCode(relativeDirectory) % _listingLocks.Length)];
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            // Only a recomputable server observation. Never discard journal entries.
+            _pendingDiffs.TryRemove(relativeDirectory, out _);
+            return await ReadDirectoryAsync(relativeDirectory, cancellationToken, landingDirectory).ConfigureAwait(false);
+        }
+        finally { gate.Release(); }
+    }
+
+    private static InvalidDataException InconsistentListing() =>
+        new("Remote listing could not be confirmed. Local data retained for recheck.");
+
+    private async Task<List<FileRecord>> ConfirmOmissionsAsync(string directory, IReadOnlyList<CloudItem> items,
+        IReadOnlyDictionary<string, FileRecord> known, DateTimeOffset listedAt, CancellationToken token)
+    {
+        var prior = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var name in known.Keys)
+            if (!prior.TryAdd(name.TrimEnd('/').Normalize(), name)) throw InconsistentListing();
+        var listed = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in items)
+        {
+            var name = item.Path + (item.IsDirectory ? "/" : "");
+            if (prior.TryGetValue(item.Path.Normalize(), out var old) && old != name) throw InconsistentListing();
+            listed.Add(name);
+        }
+
+        var missing = known.Values.Where(row => !listed.Contains(row.RemotePath) &&
+            !IsEmptyFolderTheServerCannotKeep(row) && !IsOwnChangeInFlight(row.LocalPath, row.RemotePath, listedAt) &&
+            !IsLocalChangePending(row.LocalPath)).ToList();
+        if (missing.Count == 0) return missing;
+        // A valid empty array alone cannot distinguish an empty mount from a lost one.
+        if (directory.Length == 0 && items.Count == 0) throw InconsistentListing();
+
+        // Limit reconciliation work per listing. Never act on just the first part.
+        const int probeBudget = 8;
+        var probes = new List<FileRecord>();
+        foreach (var row in missing)
+        {
+            probes.Add(row);
+            if (row.IsDirectory)
+            {
+                var children = _store.GetTree(row.RemotePath).Where(r => !r.IsDirectory).ToList();
+                // Directory stat can fall back to listing the same parent. Without
+                // an independent object to check, defer the ambiguous omission.
+                if (children.Count == 0) throw InconsistentListing();
+                probes.AddRange(children);
+            }
+            if (probes.Count > probeBudget) throw InconsistentListing();
+        }
+        foreach (var row in probes)
+        {
+            // filesOnly requests a direct object lookup without parent-list fallback.
+            if (await _rc!.LookupAsync(_remote, row.RemotePath.TrimEnd('/'), new ListingOptions(WithTimes: false),
+                filesOnly: !row.IsDirectory, token).ConfigureAwait(false) is not null)
+                throw InconsistentListing();
+        }
+        return missing;
+    }
+
+    private static void CheckSupplement(CloudItem original, CloudItem? timed)
+    {
+        if (timed is null || original.Path != timed.Path || original.IsDirectory != timed.IsDirectory ||
+            original.Size != timed.Size || original.Hash != timed.Hash || (!timed.IsDirectory && timed.ModifiedTime == null))
+            throw InconsistentListing();
+    }
+
+    private async Task<IReadOnlyList<PlaceholderEntry>> ReadDirectoryAsync(
         string relativeDirectory,
         CancellationToken cancellationToken,
         string? landingDirectory = null)
@@ -907,7 +983,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             items = await WithTimesWhereNeededAsync(relativeDirectory, items, known, cancellationToken).ConfigureAwait(false);
         }
-        var listedPaths = new HashSet<string>(StringComparer.Ordinal);
+        var deleted = await ConfirmOmissionsAsync(relativeDirectory, items, known, listedAt, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
         var changed = new List<ChangedFile>();
 
         var entries = new List<PlaceholderEntry>();
@@ -924,7 +1001,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
             // Same identity convention as BuildNamespace: directories end in '/'.
             var remotePath = item.IsDirectory ? relative + "/" : relative;
-            listedPaths.Add(remotePath);
 
             var localPath = Path.Combine(_syncRootPath, relative.Replace('/', Path.DirectorySeparatorChar));
 
@@ -1034,7 +1110,6 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // take 32 s to open, and Windows waits only 60 s for the answer.
         _store.UpsertFiles(rows);
 
-        var deleted = known.Values.Where(r => !listedPaths.Contains(r.RemotePath)).ToList();
         if (deleted.Count > 0 || changed.Count > 0)
         {
             _pendingDiffs[relativeDirectory] = new DirectoryDiff(listedAt, deleted, changed);
@@ -1107,16 +1182,19 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _rc ??= new RcloneRcClient(_rclone);
         if (needed.Count > MaxTimeLookups)
         {
-            return await _rc.ListDirectoryAsync(_remote, relativeDirectory, Listing(), cancellationToken).ConfigureAwait(false);
+            var timed = await _rc.ListDirectoryAsync(_remote, relativeDirectory, Listing(), cancellationToken).ConfigureAwait(false);
+            if (timed.Count != items.Count) throw InconsistentListing();
+            var index = timed.ToDictionary(item => item.Path, StringComparer.Ordinal);
+            foreach (var item in items) CheckSupplement(item, index.GetValueOrDefault(item.Path));
+            return timed;
         }
 
         var looked = new Dictionary<string, CloudItem>(StringComparer.Ordinal);
         foreach (var item in needed)
         {
-            if (await _rc.StatAsync(_remote, item.RelativePath, Listing(), cancellationToken).ConfigureAwait(false) is { } found)
-            {
-                looked[item.Path] = found;
-            }
+            var found = await _rc.StatAsync(_remote, item.RelativePath, Listing(), cancellationToken).ConfigureAwait(false);
+            CheckSupplement(item, found);
+            looked[item.Path] = found!;
         }
 
         return items.Select(item => looked.GetValueOrDefault(item.Path, item)).ToList();
@@ -1209,7 +1287,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         foreach (var directory in _pendingDiffs.Keys.ToList())
         {
-            await ApplyServerChangesAsync(directory).ConfigureAwait(false);
+            // Shell observations may predate a local upload, failure or recovery.
+            await RefreshDirectoryAsync(directory, cancellationToken).ConfigureAwait(false);
         }
 
         if (full && !IsSimulated)
@@ -1862,7 +1941,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // if the folder above still lists it.
             if (directory.Length > 0 && IsNotFound(ex) && _notFound.Add(directory))
             {
-                _log?.Invoke($"The server no longer has '{directory}'; looking at the folder above it.");
+                _log?.Invoke($"The server returned 404 for '{directory}'; rechecking its parent.");
                 return FolderCheck.NotFound;
             }
 
@@ -1934,16 +2013,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// on its way is waited for (the listing may predate it); the upload then
     /// checks the server itself.
     /// </summary>
-    private async Task ApplyServerChangesAsync(string relativeDirectory)
+    internal async Task ApplyServerChangesAsync(string relativeDirectory)
     {
-        if (!_pendingDiffs.TryRemove(relativeDirectory, out var diff))
-        {
-            return;
-        }
-
         await _applyGate.WaitAsync().ConfigureAwait(false);
         try
         {
+            if (!_pendingDiffs.TryRemove(relativeDirectory, out var diff)) return;
             foreach (var record in diff.Deleted)
             {
                 if (record.IsDirectory)
@@ -2523,23 +2598,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _localChangeAt[relative] = DateTimeOffset.UtcNow;
     }
 
-    /// <summary>What the server has at a path after an upload; not looked when it could not be asked.</summary>
-    private async Task<(bool Looked, CloudItem? Item)> GetServerMetadataAsync(
-        string relative,
-        CancellationToken cancellationToken)
+    // A missing or invalid response after a write must not mark the local
+    // version in sync. The retry path rechecks the remote before sending.
+    private async Task<CloudItem> GetServerMetadataAsync(string relative, CancellationToken cancellationToken)
     {
-        try
-        {
-            // One lookup of the file, not a listing of its whole folder.
-            _rc ??= new RcloneRcClient(_rclone);
-            var item = await _rc.StatAsync(_remote, relative, Listing(), cancellationToken).ConfigureAwait(false);
-            return (true, item is { IsDirectory: false } ? item : null);
-        }
-        catch (Exception ex)
-        {
-            ReportProblem($"Could not read server metadata for '{relative}': {ex.Message}");
-            return (false, null);
-        }
+        _rc ??= new RcloneRcClient(_rclone);
+        var item = await _rc.StatAsync(_remote, relative, Listing(), cancellationToken).ConfigureAwait(false);
+        return item is { IsDirectory: false } ? item : throw InconsistentListing();
     }
 
     /// <summary>
@@ -3606,8 +3671,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         try
         {
             await _rc.UploadFileAsync(fs, remoteDirectory, localPath, cancellationToken, UploadGroup(transfer)).ConfigureAwait(false);
-            (var looked, arrived) = await GetServerMetadataAsync(relative, cancellationToken).ConfigureAwait(false);
-            if (looked && await FindWhatArrivedWrongAsync(localPath, sent, arrived).ConfigureAwait(false) is { } wrong)
+            arrived = await GetServerMetadataAsync(relative, cancellationToken).ConfigureAwait(false);
+            if (await FindWhatArrivedWrongAsync(localPath, sent, arrived).ConfigureAwait(false) is { } wrong)
             {
                 if (arrived is not null && await IsOwnUploadAsync(localPath, relative, sent, arrived, cancellationToken).ConfigureAwait(false))
                 {

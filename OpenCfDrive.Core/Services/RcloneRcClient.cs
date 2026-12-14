@@ -191,24 +191,8 @@ public sealed partial class RcloneRcClient : IDisposable
         using var response = await _httpClient.SendAsync(request, cancellationToken);
         response.EnsureSuccessStatusCode();
 
-        var json = await response.Content.ReadAsStringAsync(cancellationToken);
-        using var doc = JsonDocument.Parse(json);
-
-        var items = new List<CloudItem>();
-        if (!doc.RootElement.TryGetProperty("list", out var listElement) || listElement.ValueKind != JsonValueKind.Array)
-        {
-            return items;
-        }
-
-        foreach (var entry in listElement.EnumerateArray())
-        {
-            if (ParseItem(entry, options.HashType) is { } item)
-            {
-                items.Add(item);
-            }
-        }
-
-        return items;
+        using var doc = await ReadInventoryAsync(response, cancellationToken).ConfigureAwait(false);
+        return ParseListing(doc.RootElement, remote, recurse, options);
     }
 
     /// <summary>
@@ -223,19 +207,25 @@ public sealed partial class RcloneRcClient : IDisposable
         CancellationToken cancellationToken = default) =>
         StatAsync(remotePath, relativePath, ListingOptions.Default, cancellationToken);
 
-    public async Task<CloudItem?> StatAsync(
+    public Task<CloudItem?> StatAsync(
         string remotePath,
         string relativePath,
         ListingOptions options,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        LookupAsync(remotePath, relativePath, options, false, cancellationToken);
+
+    internal async Task<CloudItem?> LookupAsync(string remotePath, string relativePath, ListingOptions options,
+        bool filesOnly, CancellationToken cancellationToken)
     {
         var (fs, baseRemote) = SplitRemote(remotePath);
         var remote = string.Join('/', new[] { baseRemote, relativePath.Replace('\\', '/').Trim('/') }.Where(p => p.Length > 0));
 
+        var opt = ListingOpt(options, recurse: false);
+        if (filesOnly) opt["filesOnly"] = true;
         using var request = new HttpRequestMessage(HttpMethod.Post, $"{_rcUrl}/operations/stat")
         {
             Content = new StringContent(
-                JsonSerializer.Serialize(new { fs, remote, opt = ListingOpt(options, recurse: false) }),
+                JsonSerializer.Serialize(new { fs, remote, opt }),
                 System.Text.Encoding.UTF8,
                 "application/json"),
         };
@@ -243,13 +233,12 @@ public sealed partial class RcloneRcClient : IDisposable
         using var response = await _httpClient.SendAsync(request, cancellationToken);
         response.EnsureSuccessStatusCode();
 
-        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
-        if (!doc.RootElement.TryGetProperty("item", out var itemElement) || itemElement.ValueKind != JsonValueKind.Object)
-        {
-            return null;
-        }
-
-        return ParseItem(itemElement, options.HashType) is { } item ? RelativeTo(baseRemote, [item])[0] : null;
+        using var doc = await ReadInventoryAsync(response, cancellationToken).ConfigureAwait(false);
+        var element = OnlyField(doc.RootElement, "item");
+        if (element.ValueKind == JsonValueKind.Null) return null;
+        var item = ParseItem(element, options);
+        if (item.Path != remote) throw InvalidInventory();
+        return RelativeTo(baseRemote, [item])[0];
     }
 
     /// <summary>The name <see cref="CheckServerAsync"/> asks about.</summary>
@@ -280,40 +269,92 @@ public sealed partial class RcloneRcClient : IDisposable
         response.EnsureSuccessStatusCode();
     }
 
-    /// <param name="hashType">The hash asked for, kept as "type:value"; files without one have none.</param>
-    private static CloudItem? ParseItem(JsonElement entry, string? hashType)
+    private static InvalidDataException InvalidInventory() =>
+        new("The remote metadata response is incomplete or ambiguous.");
+
+    private static async Task<JsonDocument> ReadInventoryAsync(HttpResponseMessage response, CancellationToken token)
     {
-        var path = entry.TryGetProperty("Path", out var pathProp) ? pathProp.GetString() : null;
-        if (string.IsNullOrWhiteSpace(path))
+        if (response.StatusCode != System.Net.HttpStatusCode.OK || response.Content.Headers.ContentRange != null)
+            throw InvalidInventory();
+        return JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false),
+            new JsonDocumentOptions { AllowDuplicateProperties = false });
+    }
+
+    private static JsonElement OnlyField(JsonElement root, string name)
+    {
+        if (root.ValueKind != JsonValueKind.Object || root.GetPropertyCount() != 1 ||
+            !root.TryGetProperty(name, out var field)) throw InvalidInventory();
+        return field;
+    }
+
+    internal static IReadOnlyList<CloudItem> ParseListing(JsonElement root, string directory, bool recurse, ListingOptions options)
+    {
+        var list = OnlyField(root, "list");
+        if (list.ValueKind != JsonValueKind.Array) throw InvalidInventory();
+
+        var items = new List<CloudItem>(list.GetArrayLength());
+        var prefix = directory.Length == 0 ? "" : directory + "/";
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var identities = new Dictionary<string, (string Path, bool Directory)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in list.EnumerateArray())
         {
-            return null;
+            var item = ParseItem(entry, options);
+            if (!item.Path.StartsWith(prefix, StringComparison.Ordinal) || !seen.Add(item.Path)) throw InvalidInventory();
+            var relative = item.Path[prefix.Length..];
+            if (!recurse && relative != item.Name) throw InvalidInventory();
+
+            // Remember implicit parents too, even if the child was listed first.
+            var parent = "";
+            var segments = relative.Split('/');
+            for (var i = 0; i < segments.Length; i++)
+            {
+                if (!Migration.MigrationPreflight.ValidName(segments[i])) throw InvalidInventory();
+                parent = i == 0 ? segments[i] : parent + "/" + segments[i];
+                var identity = (parent, i < segments.Length - 1 || item.IsDirectory);
+                var key = parent.Normalize();
+                if (identities.TryGetValue(key, out var previous) && previous != identity) throw InvalidInventory();
+                identities[key] = identity;
+            }
+            items.Add(item);
         }
+        return items;
+    }
+
+    private static CloudItem ParseItem(JsonElement entry, ListingOptions options)
+    {
+        if (entry.ValueKind != JsonValueKind.Object ||
+            !entry.TryGetProperty("Path", out var p) || p.ValueKind != JsonValueKind.String || p.GetString() is not { Length: > 0 } path ||
+            !entry.TryGetProperty("Name", out var n) || n.ValueKind != JsonValueKind.String || n.GetString() is not { } name ||
+            !Migration.MigrationPreflight.ValidName(name) || path[(path.LastIndexOf('/') + 1)..] != name ||
+            !entry.TryGetProperty("IsDir", out var d) || d.ValueKind is not (JsonValueKind.True or JsonValueKind.False) ||
+            !entry.TryGetProperty("Size", out var bytes) || bytes.ValueKind != JsonValueKind.Number ||
+            !bytes.TryGetInt64(out var size) || size < (d.GetBoolean() ? -1 : 0))
+            throw InvalidInventory();
 
         DateTimeOffset? modified = null;
-        if (entry.TryGetProperty("ModTime", out var modProp) && modProp.ValueKind == JsonValueKind.String)
+        if (entry.TryGetProperty("ModTime", out var time))
         {
-            var raw = modProp.GetString();
-            if (!string.IsNullOrWhiteSpace(raw) && DateTimeOffset.TryParse(raw, out var parsed))
+            if (time.ValueKind != JsonValueKind.String) throw InvalidInventory();
+            if (time.TryGetDateTimeOffset(out var parsed)) modified = parsed;
+            else if (options.WithTimes || time.GetString() != "") throw InvalidInventory();
+        }
+        if (options.WithTimes && !d.GetBoolean() && modified is null) throw InvalidInventory();
+
+        string? hash = null;
+        if (entry.TryGetProperty("Hashes", out var hashes))
+        {
+            if (hashes.ValueKind != JsonValueKind.Object) throw InvalidInventory();
+            if (options.HashType is { } type && hashes.TryGetProperty(type, out var value))
             {
-                modified = parsed;
+                if (value.ValueKind != JsonValueKind.String) throw InvalidInventory();
+                if (value.GetString() is { Length: > 0 } digest) hash = $"{type}:{digest}";
             }
         }
-
         return new CloudItem
         {
-            Path = path,
-            Name = entry.TryGetProperty("Name", out var nameProp)
-                ? nameProp.GetString() ?? Path.GetFileName(path)
-                : Path.GetFileName(path),
-            IsDirectory = entry.TryGetProperty("IsDir", out var dirProp) && dirProp.ValueKind == JsonValueKind.True,
-            Size = entry.TryGetProperty("Size", out var sizeProp) && sizeProp.TryGetInt64(out var size) ? size : 0,
-            ModifiedTime = modified,
-            MimeType = entry.TryGetProperty("MimeType", out var mimeProp) ? mimeProp.GetString() : null,
-            Hash = hashType is not null &&
-                   entry.TryGetProperty("Hashes", out var hashes) && hashes.ValueKind == JsonValueKind.Object &&
-                   hashes.TryGetProperty(hashType, out var hashProp) && hashProp.GetString() is { Length: > 0 } hash
-                ? $"{hashType}:{hash}"
-                : null,
+            Path = path, Name = name, IsDirectory = d.GetBoolean(), Size = size,
+            ModifiedTime = modified, Hash = hash,
+            MimeType = entry.TryGetProperty("MimeType", out var mime) ? mime.GetString() : null
         };
     }
 
