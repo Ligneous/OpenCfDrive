@@ -674,6 +674,10 @@ public sealed partial class RcloneRcClient : IDisposable
 
         if (!response.IsSuccessStatusCode)
         {
+            if (response.StatusCode == System.Net.HttpStatusCode.Forbidden ||
+                (response.StatusCode == System.Net.HttpStatusCode.InternalServerError &&
+                 ErrorOf(body).Contains("403 Forbidden", StringComparison.OrdinalIgnoreCase)))
+                throw new UnauthorizedAccessException("Remote move denied.");
             throw new InvalidOperationException(
                 $"operations/movefile failed ({(int)response.StatusCode}): {body}");
         }
