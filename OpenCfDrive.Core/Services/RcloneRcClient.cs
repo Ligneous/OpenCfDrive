@@ -716,8 +716,13 @@ public sealed partial class RcloneRcClient : IDisposable
         response.EnsureSuccessStatusCode();
         using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false));
         var root = doc.RootElement;
-        if (root.TryGetProperty("Name", out var name) && root.TryGetProperty("Root", out var folder) &&
-            root.TryGetProperty("String", out var description))
+        BackendStamp = null;
+        if (root.ValueKind == JsonValueKind.Object &&
+            root.TryGetProperty("Name", out var name) && name.ValueKind == JsonValueKind.String &&
+            !string.IsNullOrWhiteSpace(name.GetString()) &&
+            root.TryGetProperty("Root", out var folder) && folder.ValueKind == JsonValueKind.String &&
+            root.TryGetProperty("String", out var description) && description.ValueKind == JsonValueKind.String &&
+            !string.IsNullOrWhiteSpace(description.GetString()))
             BackendStamp = Storage.SqliteMetadataStore.Evidence(new
             {
                 name, folder, description,

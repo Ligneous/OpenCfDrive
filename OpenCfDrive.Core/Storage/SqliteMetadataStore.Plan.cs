@@ -1,7 +1,5 @@
 using Microsoft.Data.Sqlite;
 using OpenCfDrive.Core.CloudFiles;
-using System.Security.Cryptography;
-using System.Text.Json;
 
 namespace OpenCfDrive.Core.Storage;
 
@@ -44,22 +42,6 @@ public sealed partial class SqliteMetadataStore
         command.Parameters.AddWithValue("$stamp", stamp);
         command.ExecuteNonQuery();
     }
-
-    internal bool BindEvidence(string key, string value)
-    {
-        using var db = OpenGuard();
-        using var command = db.CreateCommand();
-        command.CommandText = """
-            INSERT OR IGNORE INTO Config(Key,Value) VALUES($key,$value);
-            SELECT Value FROM Config WHERE Key=$key;
-            """;
-        command.Parameters.AddWithValue("$key", key);
-        command.Parameters.AddWithValue("$value", value);
-        return Equals(command.ExecuteScalar(), value);
-    }
-
-    internal static string Evidence<T>(T value) =>
-        Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(value)));
 
     private static InvalidOperationException ChangedPlan() => new("The stored plan no longer matches current evidence.");
 

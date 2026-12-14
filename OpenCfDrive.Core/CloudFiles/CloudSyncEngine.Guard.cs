@@ -9,6 +9,7 @@ public sealed partial class CloudSyncEngine
     private string? _boundRoot;
     private string? _configStamp;
     public string? ManagedConfigPath { private get; init; }
+    public string? ExpectedGeneration { private get; init; }
 
     private string ConfigStamp()
     {
@@ -39,7 +40,21 @@ public sealed partial class CloudSyncEngine
         _boundRoot = identity;
     }
 
-    private bool RootCurrent() => _boundRoot != null &&
+    private static bool KnownPath(string path, bool directory)
+    {
+        try
+        {
+            var attributes = File.GetAttributes(path);
+            if (attributes.HasFlag(FileAttributes.Directory) != directory) throw new SyncHeldException();
+            return true;
+        }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return false;
+        }
+    }
+
+    private bool RootCurrent() => _boundRoot != null && _store.StillCurrent(ExpectedGeneration) &&
         CloudPlaceholderService.RootIdentity(_syncRootPath) == _boundRoot && ConfigStamp() == _configStamp;
 
     private void RequireHealthyScope()

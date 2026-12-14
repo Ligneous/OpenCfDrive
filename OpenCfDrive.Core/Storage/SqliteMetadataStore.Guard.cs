@@ -75,7 +75,7 @@ public sealed partial class SqliteMetadataStore
             """;
         command.Parameters.AddWithValue("$id", hold.Id);
         using var row = command.ExecuteReader();
-        if (!row.Read()) throw ChangedPlan();
+        if (!row.Read()) throw new InvalidOperationException("Missing sync plan.");
         var reason = hold.State switch
         {
             GuardState.Blocked => "evidence blocked",

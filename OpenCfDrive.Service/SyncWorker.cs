@@ -82,17 +82,12 @@ public sealed class SyncWorker(
         // A held root still has a status pipe but starts no daemon or watcher.
         try
         {
-            var fallback = SyncStatePaths.FallbackDatabasePath(syncRoot);
-            if (string.Equals(dbPath, fallback, StringComparison.OrdinalIgnoreCase))
-                throw new IOException("Ambiguous state location.");
-            try
+            var store = SqliteMetadataStore.OpenPrimary(dbPath, SyncStatePaths.FallbackDatabasePath(syncRoot), () =>
             {
-                File.GetAttributes(fallback);
-                throw new IOException("Separate temporary journal requires reconciliation.");
-            }
-            catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
-            var store = new SqliteMetadataStore(dbPath);
-            store.Initialize();
+                if (SyncRootRegistrar.IsSyncRoot(syncRoot)) return false;
+                try { return !Directory.EnumerateFileSystemEntries(syncRoot).Any(); }
+                catch (DirectoryNotFoundException) { return true; }
+            });
             _store = store;
             if (store.PauseSummary() is { } pause)
             {
@@ -123,6 +118,7 @@ public sealed class SyncWorker(
 
         _engine = new CloudSyncEngine(syncRoot, remote, endpoint, dbPath, msg => logger.LogInformation("{Message}", msg))
         {
+            ExpectedGeneration = _store.ExpectedGeneration,
             ManagedConfigPath = settings.ManageRclone ? settings.RcloneConfig : null
         };
 
