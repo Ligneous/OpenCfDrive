@@ -29,21 +29,24 @@ public sealed class AdoptionPlanTests
             var root = temp.CreateSubdirectory("drive").FullName;
             File.WriteAllText(Path.Combine(root, "a"), "abc");
             var remote = new Inventory();
-            var (plan, preview) = await SqliteMetadataStore.PreviewAdoptionAsync(root, remote.Scope, remote, default);
-            Assert.Single(plan.Entries);
-            Assert.Equal(3, preview.ReusableBytes);
             var store = new SqliteMetadataStore(db);
             store.Initialize();
+            var (plan, preview) = await store.PreviewAdoptionAsync(root, remote.Scope, remote, default);
+            Assert.Equal(1, plan.Header.Count);
+            Assert.Equal(3, preview.ReusableBytes);
             Assert.Throws<InvalidOperationException>(() => store.SaveAdoption(plan, "other"));
             store.SaveAdoption(plan, plan.Approval);
             Task<AdoptionProgress> Execute() => store.AdoptAsync(root, plan.Approval, remote, null, default);
             remote.Scope = "other";
             await Assert.ThrowsAsync<InvalidOperationException>(Execute);
-            remote.Scope = plan.Scope;
+            remote.Scope = plan.Header.Scope;
             remote.Complete = false;
             Assert.Equal(1, (await Execute()).Failed);
+            var incomplete = new SqliteMetadataStore(Path.Combine(temp.FullName, "incomplete.db"));
+            incomplete.Initialize();
             await Assert.ThrowsAsync<InvalidDataException>(() =>
-                SqliteMetadataStore.PreviewAdoptionAsync(root, remote.Scope, remote, default));
+                incomplete.PreviewAdoptionAsync(root, remote.Scope, remote, default));
+            SqliteMetadataStore.Delete(incomplete.DbPath);
             remote.Complete = true;
             foreach (var hash in new string?[] { null, "md5:bad", "md5:d16fb36f0911f878998c136191af705e",
                 "sha1:a9993e364706816aba3e25717850c26c9cd0d89d" })

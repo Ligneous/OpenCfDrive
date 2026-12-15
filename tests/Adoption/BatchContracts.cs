@@ -23,6 +23,9 @@ public sealed partial class AdoptionContractTests
     {
         public readonly Dictionary<string, CloudItem> Items = [];
         public int Metadata, Unexpected;
+        public long ReturnedBytes, Generation;
+        public int Latency;
+        public readonly string Session = Guid.NewGuid().ToString("N");
         private readonly HttpListener _listener = new();
         private readonly HttpClient _client = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false });
         private readonly Task _loop;
@@ -38,6 +41,7 @@ public sealed partial class AdoptionContractTests
 
         public void Put(string name, byte[]? bytes, string algorithm = "sha256", DateTimeOffset? stamp = null)
         {
+            Interlocked.Increment(ref Generation);
             Items[name] = new CloudItem
             {
                 Path = name, Name = Path.GetFileName(name), IsDirectory = bytes == null, Size = bytes?.Length ?? 0,
@@ -68,6 +72,8 @@ public sealed partial class AdoptionContractTests
                     !i.Path[prefix.Length..].Contains('/')).ToArray();
                 Interlocked.Increment(ref Metadata);
                 var payload = JsonSerializer.SerializeToUtf8Bytes(children);
+                Interlocked.Add(ref ReturnedBytes, payload.Length);
+                if (Latency != 0) await Task.Delay(Latency);
                 response.ContentType = "application/json";
                 response.ContentLength64 = payload.Length;
                 await response.OutputStream.WriteAsync(payload);
@@ -87,6 +93,12 @@ public sealed partial class AdoptionContractTests
         }
     }
 
+    private sealed class Snapshot(Catalog catalog) : IRevisionInventory
+    {
+        public string Revision => catalog.Session + "/" + Interlocked.Read(ref catalog.Generation);
+        public Task<InventoryListing> ListAsync(string folder, CancellationToken token) => catalog.ListAsync(folder, token);
+    }
+
     private sealed class Handles : IDisposable
     {
         private readonly Stack<IDisposable> _all = new();
@@ -94,7 +106,7 @@ public sealed partial class AdoptionContractTests
         public void Dispose() { while (_all.TryPop(out var h)) h.Dispose(); }
     }
 
-    private sealed class NativeTarget(AdoptionContractTests lab, Catalog catalog, AdoptionPlan plan) : IAdoptionTarget
+    private sealed class NativeTarget(AdoptionContractTests lab, IRemoteInventory catalog, AdoptionPlan plan) : IAdoptionTarget
     {
         public string Scope { get; set; } = "synthetic";
         public IRemoteInventory Inventory => catalog;
@@ -119,7 +131,7 @@ public sealed partial class AdoptionContractTests
                     path = Path.Combine(path, part);
                     relative = relative == "" ? part : relative + "/" + part;
                     if (!entry.Directory && relative == entry.Path) break;
-                    var folder = plan.Entries.Single(e => e.Directory && e.Path == relative);
+                    var folder = new SqliteMetadataStore(lab.Db).FolderEvidence(relative);
                     var current = LocalInventory.Inspect(held.Hold(LocalInventory.Open(path, true)), true);
                     if (current.Id != folder.Stamp.Id || current.Volume != folder.Stamp.Volume ||
                         current.Created != folder.Stamp.Created) throw new IOException();
@@ -194,7 +206,7 @@ public sealed partial class AdoptionContractTests
     }
 
     private async Task RunHostedAsync(Func<Catalog, Task> setup,
-        Func<Catalog, SqliteMetadataStore, AdoptionPlan, NativeTarget, Task> exercise)
+        Func<Catalog, SqliteMetadataStore, AdoptionPlan, NativeTarget, Task> exercise, bool revision = false)
     {
         Assert.True(Probe.Hosted);
         Assert.False(Path.Exists(Folder));
@@ -202,16 +214,18 @@ public sealed partial class AdoptionContractTests
         using var remote = new Catalog();
         await setup(remote);
         var timer = Stopwatch.StartNew();
-        var (plan, preview) = await SqliteMetadataStore.PreviewAdoptionAsync(Root, "synthetic", remote, default);
-        var previewTime = timer.Elapsed;
+        IRemoteInventory source = revision ? new Snapshot(remote) : remote;
         var store = new SqliteMetadataStore(Db);
         store.Initialize();
+        var (plan, preview) = await store.PreviewAdoptionAsync(Root, "synthetic", source, default);
+        var previewTime = timer.Elapsed;
         store.SaveAdoption(plan, plan.Approval);
-        var target = new NativeTarget(this, remote, plan);
+        var target = new NativeTarget(this, source, plan);
         var rootId = Register();
         try
         {
             var memory = GC.GetTotalMemory(false);
+            var cpu = Process.GetCurrentProcess().TotalProcessorTime;
             timer.Restart();
             await exercise(remote, store, plan, target);
             timer.Stop();
@@ -220,10 +234,10 @@ public sealed partial class AdoptionContractTests
             var disk = new DirectoryInfo(Folder).GetFiles("state.db*").Sum(f => f.Length);
             var peak = Process.GetCurrentProcess().PeakWorkingSet64;
             Console.WriteLine($"Preflight {preview.BytesHashed} bytes in {previewTime.TotalMilliseconds:F1} ms");
-            if (plan.Entries.Length >= 32)
+            if (plan.Header.Count >= 32)
             {
                 var summary = FormattableString.Invariant(
-                    $"Batch lab | entries {plan.Entries.Length} | scan bytes {preview.BytesHashed} | scan ms {previewTime.TotalMilliseconds:F1} | hash bytes {target.BytesRead} | hash ms {target.HashTime.TotalMilliseconds:F1} | conversions {_conversions} | native ms {target.ConvertTime.TotalMilliseconds:F1} | commit ms {store.AdoptionWriteTime.TotalMilliseconds:F1} | total ms {timer.Elapsed.TotalMilliseconds:F1} | managed delta {GC.GetTotalMemory(false) - memory} | host peak {peak} | database bytes {disk} | metadata {remote.Metadata} | content {remote.Unexpected}");
+                    $"Batch lab | revision {revision} | latency {remote.Latency} | wire {remote.ReturnedBytes} | CPU ms {(Process.GetCurrentProcess().TotalProcessorTime - cpu).TotalMilliseconds:F1} | entries {plan.Header.Count} | scan bytes {preview.BytesHashed} | scan ms {previewTime.TotalMilliseconds:F1} | hash bytes {target.BytesRead} | hash ms {target.HashTime.TotalMilliseconds:F1} | conversions {_conversions} | native ms {target.ConvertTime.TotalMilliseconds:F1} | commit ms {store.AdoptionWriteTime.TotalMilliseconds:F1} | total ms {timer.Elapsed.TotalMilliseconds:F1} | managed delta {GC.GetTotalMemory(false) - memory} | host peak {peak} | database bytes {disk} | metadata {remote.Metadata} | content {remote.Unexpected}");
                 File.AppendAllText(Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY")!, summary + Environment.NewLine);
             }
         }
@@ -256,7 +270,7 @@ public sealed partial class AdoptionContractTests
     {
         using var connection = new Probe.Connection(Root);
         Assert.Equal(5, plan.Excluded);
-        Assert.Equal(4, plan.Entries.Length);
+        Assert.Equal(4, plan.Header.Count);
         var result = await store.AdoptAsync(Root, plan.Approval, target, null, default);
         Assert.Equal(0, result.Failed);
         Assert.Equal(4, result.Verified);
@@ -389,13 +403,18 @@ public sealed partial class AdoptionContractTests
         Assert.Equal(0, connection.Requests);
     });
 
-    [Fact]
-    public Task MeasureBoundedBatch() => RunHostedAsync(remote =>
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(true, 0)]
+    [InlineData(false, 15)]
+    [InlineData(true, 15)]
+    public Task MeasureBoundedBatch(bool revision, int delay) => RunHostedAsync(remote =>
     {
+        remote.Latency = delay;
         for (var i = 0; i < 64; i++) Seed(remote, $"small-{i}", new byte[1024 + i]);
         Seed(remote, "large", new byte[16 * 1024 * 1024], "md5");
         return Task.CompletedTask;
-    }, async (_, store, plan, target) =>
+    }, async (remote, store, plan, target) =>
     {
         using var connection = new Probe.Connection(Root);
         var result = await store.AdoptAsync(Root, plan.Approval, target, null, default);
@@ -403,8 +422,9 @@ public sealed partial class AdoptionContractTests
         Assert.Equal(65, _conversions);
         Assert.Equal(0, result.Failed);
         Assert.Equal(0, connection.Requests);
-        Assert.Equal(plan.Entries.Sum(e => e.Stamp.Size) * 2, target.BytesRead);
-    });
+        Assert.Equal((16L * 1024 * 1024 + Enumerable.Range(0, 64).Sum(i => 1024 + i)) * 2, target.BytesRead);
+        Assert.Equal(revision ? 2 : 197, remote.Metadata);
+    }, revision);
 
     [DllImport("cldapi.dll", ExactSpelling = true)]
     private static extern int CfSetPinState(SafeFileHandle file, int state, uint flags, IntPtr overlapped);
@@ -439,7 +459,12 @@ public sealed partial class AdoptionContractTests
             Assert.Equal(0, plan.Excluded);
             Assert.Equal(1, result.Verified);
             Assert.Equal(0, result.Failed);
-            await using var engine = new CloudSyncEngine(Root, "life:", env.RcUrl, Db);
+            await using var engine = new CloudSyncEngine(Root, "life:", env.RcUrl, Db)
+            {
+                ReviewedAdoption = new(plan.Approval, "life:", env.RcUrl, target,
+                    async ct => (await rc.StatAsync("life:", name, ct))?.ModifiedTime == observed.ModifiedTime)
+            };
+            await engine.AdmitAsync(default);
             engine.BindExecutionRoot();
             void Invoke(string method, params object[] args) =>
                 typeof(CloudSyncEngine).GetMethod(method, BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, args);
@@ -486,6 +511,168 @@ public sealed partial class AdoptionContractTests
             Assert.Single(server.Uploads);
             Assert.Equal(original + "edit", RcloneTestEnvironment.GetFile(env.WebDavUrl, name));
             Assert.Equal(bytes.Length + 4, store.GetByRemotePath(name)!.Size);
+        });
+    }
+
+    [Fact]
+    public Task CrossPageCancellationAndReopen() => RunHostedAsync(remote =>
+    {
+        for (var i = 0; i < 4101; i++) Seed(remote, $"row-{i:D5}", BitConverter.GetBytes(i));
+        return Task.CompletedTask;
+    }, async (remote, store, plan, target) =>
+    {
+        using var connection = new Probe.Connection(Root);
+        Assert.Equal(4101, plan.Header.Count);
+        using var cancel = new CancellationTokenSource();
+        var part = await store.AdoptAsync(Root, plan.Approval, target,
+            p => { if (p.Processed == 129) cancel.Cancel(); }, cancel.Token);
+        Assert.True(part.Cancelled);
+        Assert.Equal(129, store.Count());
+        var reopened = new SqliteMetadataStore(Db);
+        var result = await reopened.AdoptAsync(Root, plan.Approval, target, null, default);
+        Assert.Equal(4101, result.Verified);
+        Assert.Equal(0, result.Failed);
+        Assert.Equal(4101 * 4, result.VerifiedBytes);
+        Assert.Equal(4101, _conversions);
+        Assert.Equal(4101, reopened.Count());
+        Assert.Equal(0, connection.Requests);
+        Assert.Equal(2, remote.Metadata);
+    }, revision: true);
+
+    [Theory]
+    [InlineData("member")]
+    [InlineData("case")]
+    [InlineData("directory")]
+    [InlineData("replace")]
+    public Task RevisionLossStopsBeforeMutation(string change) => RunHostedAsync(remote =>
+    {
+        Seed(remote, "a", [1]);
+        return Task.CompletedTask;
+    }, async (remote, store, plan, target) =>
+    {
+        using var connection = new Probe.Connection(Root);
+        target.AfterHash = _ => remote.Put(change switch { "member" => "new", "case" => "A", _ => "a" },
+            change == "directory" ? null : [2]);
+        var result = await store.AdoptAsync(Root, plan.Approval, target, null, default);
+        Assert.Equal(1, result.Failed);
+        Assert.Equal(0, store.Count());
+        Assert.Equal(0, _conversions);
+        Assert.Equal(0, connection.Requests);
+    }, revision: true);
+
+    [Fact]
+    public async Task RealWatcherSchedulerAndFetchAfterReview()
+    {
+        Assert.True(Probe.Hosted);
+        var content = System.Text.Encoding.UTF8.GetBytes("original");
+        const string first = "first.txt", second = "second.txt";
+        using var env = RcloneTestEnvironment.Start(new Dictionary<string, byte[]> { [first] = content, [second] = content });
+        using var wire = new TamperingServer(env.WebDavUrl);
+        await UploadContractTests.AddRemoteAsync(env.RcUrl, "handoff", wire.Url, "other");
+        const string remote = "handoff:";
+        using var rc = new OpenCfDrive.Core.Services.RcloneRcClient(env.RcUrl);
+        var expected = await rc.ListDirectoryAsync(remote, "", default(CancellationToken));
+        Assert.Equal(2, expected.Count);
+        string ServerPath(string name) => Path.Combine(env.TempRoot, "server-data", name);
+        async Task<bool> Backend(CancellationToken token)
+        {
+            var current = await rc.ListDirectoryAsync(remote, "", token);
+            return current.Count == 2 && expected.All(x => current.Any(y => y.Name == x.Name &&
+                y.Size == x.Size && x.ModifiedTime == y.ModifiedTime && !y.IsDirectory) &&
+                File.ReadAllBytes(ServerPath(x.Name)).SequenceEqual(content));
+        }
+
+        await RunHostedAsync(catalog =>
+        {
+            foreach (var name in new[] { first, second })
+            {
+                Seed(catalog, name, content);
+                catalog.Put(name, content, stamp: expected.Single(x => x.Name == name).ModifiedTime);
+            }
+            return Task.CompletedTask;
+        }, async (catalog, store, plan, target) =>
+        {
+            CloudSyncEngine Reviewed() => new(Root, remote, env.RcUrl, Db)
+            {
+                ReviewedAdoption = new(plan.Approval, remote, env.RcUrl, target, Backend)
+            };
+            string Local(string name) => Path.Combine(Root, name);
+            await using (var plain = new CloudSyncEngine(Root, remote, env.RcUrl, Db))
+                await Assert.ThrowsAnyAsync<IOException>(() => plain.InitializeAsync());
+            await using (var pending = Reviewed())
+                await Assert.ThrowsAsync<InvalidOperationException>(() => pending.InitializeAsync());
+            using (var provider = new Probe.Connection(Root))
+            {
+                var result = await store.AdoptAsync(Root, plan.Approval, target, null, default);
+                Assert.Equal(2, result.Verified);
+                Assert.Equal(0, provider.Requests);
+                File.WriteAllText(Local("unplanned"), "extra");
+                await using var changed = Reviewed();
+                await Assert.ThrowsAsync<InvalidOperationException>(() => changed.InitializeAsync());
+                File.Move(Local("unplanned"), Path.Combine(Folder, "preserved"));
+            }
+
+            async Task Start(CloudSyncEngine engine)
+            {
+                var status = await engine.InitializeAsync().WaitAsync(TimeSpan.FromSeconds(60));
+                Assert.True(status.Registered && status.Connected);
+                engine.StartWatcher();
+                engine.StartBackgroundSync();
+                Assert.Contains(Local(first), Directory.GetFiles(Root));
+                for (var i = 0; i < 2; i++) await engine.SyncNowAsync().WaitAsync(TimeSpan.FromSeconds(45));
+                Assert.Empty(wire.DataMethods);
+                Assert.True(store.GetByRemotePath(first)!.InSync);
+            }
+            await using (var engine = Reviewed())
+            {
+                await Start(engine);
+                await using var duplicate = Reviewed();
+                await Assert.ThrowsAnyAsync<IOException>(() => duplicate.InitializeAsync());
+            }
+            await using var restarted = Reviewed();
+            await Start(restarted);
+            var path = Local(first);
+            void Pin(int mode)
+            {
+                using var handle = CreateFileW(path, 0x40080, FileShare.ReadWrite | FileShare.Delete,
+                    IntPtr.Zero, FileMode.Open, 0, IntPtr.Zero);
+                Check(CfSetPinState(handle, mode, 0, IntPtr.Zero));
+            }
+            async Task Until(Func<bool> reached, string step)
+            {
+                var deadline = Stopwatch.StartNew();
+                while (!reached())
+                {
+                    Assert.True(deadline.Elapsed < TimeSpan.FromSeconds(65), step);
+                    await Task.Delay(300);
+                    await restarted.SyncNowAsync().WaitAsync(TimeSpan.FromSeconds(40));
+                }
+            }
+            Pin(1);
+            await restarted.SyncNowAsync();
+            Assert.False(_cloud.QueryState(path).Partial);
+            Pin(2);
+            await Until(() => _cloud.QueryState(path).Partial, "release");
+            Assert.Empty(wire.DataMethods);
+            Assert.Equal(content, await File.ReadAllBytesAsync(path).WaitAsync(TimeSpan.FromSeconds(45)));
+            Assert.Contains("GET", wire.DataMethods);
+            Assert.DoesNotContain("DELETE", wire.DataMethods);
+            Pin(0);
+            File.AppendAllText(path, "-edited");
+            await Until(() => wire.Uploads.Count != 0 && File.ReadAllText(ServerPath(first)) == "original-edited", "upload");
+            Assert.Single(wire.Uploads);
+            RcloneTestEnvironment.PutFile(env.WebDavUrl, "added.txt", "new"u8.ToArray());
+            await Until(() => File.Exists(Local("added.txt")), "incoming create");
+            Assert.Equal("new", File.ReadAllText(Local("added.txt")));
+            RcloneTestEnvironment.PutFile(env.WebDavUrl, "added.txt", "changed"u8.ToArray());
+            await Until(() => store.GetByRemotePath("added.txt")?.Size == 7, "incoming update");
+            Assert.Equal("changed", File.ReadAllText(Local("added.txt")));
+            File.Move(ServerPath("added.txt"), ServerPath("renamed.txt"));
+            await Until(() => File.Exists(Local("renamed.txt")) && !File.Exists(Local("added.txt")), "incoming rename");
+            Assert.Equal("changed", File.ReadAllText(Local("renamed.txt")));
+            Assert.Equal("original-edited", File.ReadAllText(path));
+            Assert.Equal(content, File.ReadAllBytes(Local(second)));
+            Assert.Single(wire.Uploads);
         });
     }
 }

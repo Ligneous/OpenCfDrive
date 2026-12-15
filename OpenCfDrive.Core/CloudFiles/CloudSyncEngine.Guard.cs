@@ -37,6 +37,7 @@ public sealed partial class CloudSyncEngine
     internal void BindExecutionRoot()
     {
         _boundRoot = null;
+        if (_adoptionLease == null && SqliteMetadataStore.HasAdoption(_store.DbPath)) throw new SyncHeldException();
         var identity = CloudPlaceholderService.RootIdentity(_syncRootPath) ?? throw new SyncHeldException();
         var scope = ScopeDigest(identity, _syncRootPath, _remote);
         if (!_store.BindScope(scope)) throw new SyncHeldException();
