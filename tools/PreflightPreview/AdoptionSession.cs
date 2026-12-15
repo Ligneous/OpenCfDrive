@@ -102,6 +102,7 @@ internal sealed class AdoptionSession : IDisposable
         foreach (var name in _names) File.Delete(Path.Combine(_root, name));
         Directory.Delete(_root, false);
         SqliteMetadataStore.Delete(_store.DbPath);
+        File.Delete(_store.DbPath + ".adoption-lock");
         _work.Delete(false);
     }
 }

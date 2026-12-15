@@ -50,6 +50,7 @@ public sealed partial class SqliteMetadataStore
         var identity = CloudPlaceholderService.RootIdentity(root) ?? throw new IOException("Unknown root.");
         if (string.IsNullOrWhiteSpace(scope) || Count() != 0 || PendingHold() != null || GetPendingChanges().Count != 0)
             throw ChangedPlan();
+        using var witness = AcquireAdoption();
         var revision = (remote as IRevisionInventory)?.Revision;
         using var db = OpenGuard();
         using var tx = db.BeginTransaction();
@@ -100,7 +101,7 @@ public sealed partial class SqliteMetadataStore
             """;
         if (cmd.ExecuteNonQuery() != count) throw ChangedPlan();
         var header = new AdoptionHeader(identity, scope, revision, count, checked((int)report.Entries - count));
-        var approval = Seal(cmd, header);
+        var approval = Seal(cmd, header, token);
         cmd.CommandText = "INSERT INTO Adoption VALUES($key,$document,0)";
         cmd.Parameters.AddWithValue("$key", approval);
         cmd.Parameters.AddWithValue("$document", JsonSerializer.Serialize(header));
@@ -110,7 +111,7 @@ public sealed partial class SqliteMetadataStore
         return (new(header, approval), report);
     }
 
-    private static string Seal(SqliteCommand cmd, AdoptionHeader header)
+    private static string Seal(SqliteCommand cmd, AdoptionHeader header, CancellationToken token = default)
     {
         using var hash = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
         hash.AppendData(JsonSerializer.SerializeToUtf8Bytes(header));
@@ -123,6 +124,7 @@ public sealed partial class SqliteMetadataStore
         var selected = 0;
         while (reader.Read())
         {
+            token.ThrowIfCancellationRequested();
             if (!reader.IsDBNull(4)) selected++;
             var fields = new object[5];
             reader.GetValues(fields);
@@ -237,7 +239,7 @@ public sealed partial class SqliteMetadataStore
         Task<bool> Fresh(AdoptionEntry item) => plan.Revision == null
             ? CurrentRemoteAsync(target.Inventory, item, token)
             : Task.FromResult((target.Inventory as IRevisionInventory)?.Revision == plan.Revision);
-        if (approval != Seal(cmd, plan) || !Current() || PendingHold() != null || GetPendingChanges().Count != 0)
+        if (approval != Seal(cmd, plan, token) || !Current() || PendingHold() != null || GetPendingChanges().Count != 0)
             throw ChangedPlan();
 
         var page = new List<(AdoptionEntry Item, AdoptionPhase Phase)>();

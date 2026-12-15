@@ -682,7 +682,7 @@ public sealed partial class AdoptionContractTests
             RcloneTestEnvironment.PutFile(env.WebDavUrl, "added.txt", "changed"u8.ToArray());
             await Until(() => store.GetByRemotePath("added.txt")?.Size == 7, "incoming update");
             Assert.Equal("changed", File.ReadAllText(Local("added.txt")));
-            File.Move(ServerPath("added.txt"), ServerPath("renamed.txt"));
+            await env.RenameFixtureAsync();
             await Until(() => File.Exists(Local("renamed.txt")) && !File.Exists(Local("added.txt")), "incoming rename");
             Assert.Equal("changed", File.ReadAllText(Local("renamed.txt")));
             Assert.Equal("original-edited", File.ReadAllText(path));

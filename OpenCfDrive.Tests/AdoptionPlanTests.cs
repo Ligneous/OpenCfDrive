@@ -57,8 +57,24 @@ public sealed class AdoptionPlanTests
             Directory.Move(root, Path.Combine(temp.FullName, "old"));
             Directory.CreateDirectory(root);
             await Assert.ThrowsAsync<InvalidOperationException>(Execute);
+            Directory.Move(root, Path.Combine(temp.FullName, "other"));
+            Directory.Move(Path.Combine(temp.FullName, "old"), root);
+            Assert.True(SqliteMetadataStore.HasAdoption(db));
+            Assert.Throws<IOException>(() => SqliteMetadataStore.OpenPrimary(db, db + ".fallback", () => true));
+            using (var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={db};Pooling=False"))
+            {
+                connection.Open();
+                using var command = connection.CreateCommand();
+                command.CommandText = "UPDATE EvidenceRow SET Finding='{}'";
+                command.ExecuteNonQuery();
+                await Assert.ThrowsAsync<InvalidOperationException>(Execute);
+                command.CommandText = "DROP TABLE AdoptionItem; DROP TABLE EvidenceRow; DROP TABLE Adoption";
+                command.ExecuteNonQuery();
+                Assert.True(SqliteMetadataStore.HasAdoption(db));
+                Assert.False(SqliteMetadataStore.MayChangeDrive(db, db + ".fallback"));
+            }
             Assert.Equal(0, store.Count());
-            Assert.Equal("abc", File.ReadAllText(Path.Combine(temp.FullName, "old", "a")));
+            Assert.Equal("abc", File.ReadAllText(Path.Combine(root, "a")));
         }
         finally
         {
