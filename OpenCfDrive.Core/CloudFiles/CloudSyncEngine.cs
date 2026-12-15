@@ -565,6 +565,7 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
     // No production issuer. A reviewed hosted session may start one engine only.
     internal sealed record Handoff(string Approval, string Remote, string Endpoint, IAdoptionTarget Target,
         Func<CancellationToken, Task<bool>> VerifyBackend);
+    internal static Guid RegistrationProvider => ProviderId;
     internal Handoff? ReviewedAdoption { get; init; }
     private FileStream? _adoptionLease;
     private int _claimed;
