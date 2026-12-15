@@ -93,6 +93,14 @@ public static class Probe
             !long.TryParse(Console.ReadLine(), out var expected) || expected == 0) return 1;
 
         var folder = Folder(id);
+        if (expected == long.MinValue)
+        {
+            var root = Path.Combine(folder, "drive");
+            if (File.GetAttributes(folder).HasFlag(FileAttributes.ReparsePoint) ||
+                !long.TryParse(Console.ReadLine(), out var rootId) || rootId == 0 ||
+                new CloudPlaceholderService().QueryState(root).FileId != rootId) return 2;
+            return Directory.GetFiles(root).Length == 2 ? 0 : 8;
+        }
         var path = Path.Combine(folder, "drive", Name);
         if (File.GetAttributes(folder).HasFlag(FileAttributes.ReparsePoint) ||
             File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint)) return 2;

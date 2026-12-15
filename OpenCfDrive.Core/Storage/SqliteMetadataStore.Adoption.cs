@@ -11,10 +11,19 @@ namespace OpenCfDrive.Core.Storage;
 // independently verified inventory and a native verifier can supply a session.
 internal sealed record AdoptionEntry(string Path, LocalInventory.Stamp Stamp, string Digest,
     DateTimeOffset? Modified, bool Directory);
-internal sealed record AdoptionPlan(string RootId, string Scope, AdoptionEntry[] Entries, int Excluded)
+internal sealed record AdoptionHeader(string RootId, string Scope, string? Revision, int Count, int Excluded);
+internal sealed record AdoptionPlan(AdoptionHeader Header, string Approval)
 {
-    [System.Text.Json.Serialization.JsonIgnore]
-    internal string Approval => SqliteMetadataStore.Evidence(this);
+    internal string RootId => Header.RootId;
+    internal int Excluded => Header.Excluded;
+}
+
+// Opt in only with an authoritative, non-reusable whole-tree revision.
+// It must cover account, mount, names, directory membership and object versions.
+// A TTL, an object ETag, and a second listing are insufficient.
+internal interface IRevisionInventory : IRemoteInventory
+{
+    string Revision { get; }
 }
 
 internal enum AdoptionPhase { Planned, Started, Committed }
@@ -33,55 +42,157 @@ public sealed partial class SqliteMetadataStore
 {
     internal TimeSpan AdoptionWriteTime { get; private set; }
 
-    internal static async Task<(AdoptionPlan Plan, PreflightReport Preview)> PreviewAdoptionAsync(
-        string root, string scope, IRemoteInventory remote, CancellationToken token)
+    // The preview is capped for display only. The journal owns all selection and exclusion evidence.
+    internal async Task<(AdoptionPlan Plan, PreflightReport Preview)> PreviewAdoptionAsync(
+        string root, string scope, IRemoteInventory remote, CancellationToken token,
+        Action<PreflightRow>? reportRow = null, IProgress<ScanProgress>? progress = null)
     {
         var identity = CloudPlaceholderService.RootIdentity(root) ?? throw new IOException("Unknown root.");
-        var report = await MigrationPreflight.ScanAsync(root, remote, previewLimit: 4096, cancellationToken: token);
-        token.ThrowIfCancellationRequested();
-        if (report.Partial || report.PreviewTruncated || identity != CloudPlaceholderService.RootIdentity(root)
-            || string.IsNullOrWhiteSpace(scope)) throw new InvalidDataException("Incomplete adoption inventory.");
-
-        var entries = new List<AdoptionEntry>();
-        foreach (var row in report.Rows)
-        {
-            if (row.Scope != ScopeEvidence.Complete || row.LocalPath == null || row.LocalPath != row.RemotePath ||
-                row.LocalStamp is not { } stamp || stamp.Id == 0) continue;
-            if (row.Finding == Finding.Directory)
-                entries.Add(new(row.LocalPath, stamp, "", null, true));
-            else if (row.Finding == Finding.Identical && row.Content == ContentEvidence.Match &&
-                FileVersions.SameHash(row.LocalHash, row.RemoteHash) == true)
-                entries.Add(new(row.LocalPath, stamp, row.LocalHash!, row.RemoteModified, false));
-        }
-        // Record paired folders after their files. Never convert or remove a folder.
-        var ordered = entries.OrderBy(x => x.Directory).ThenBy(x => x.Path, StringComparer.Ordinal).ToArray();
-        return (new(identity, scope, ordered, report.Rows.Count - entries.Count), report);
-    }
-
-    internal void SaveAdoption(AdoptionPlan plan, string approval)
-    {
-        if (plan.Approval != approval || Count() != 0 || PendingHold() != null || GetPendingChanges().Count != 0)
-            throw new InvalidOperationException("A fresh adoption journal and exact approval are required.");
+        if (string.IsNullOrWhiteSpace(scope) || Count() != 0 || PendingHold() != null || GetPendingChanges().Count != 0)
+            throw ChangedPlan();
+        using var witness = AcquireAdoption();
+        var revision = (remote as IRevisionInventory)?.Revision;
         using var db = OpenGuard();
         using var tx = db.BeginTransaction();
         using var cmd = db.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = """
-            CREATE TABLE Adoption(Approval TEXT PRIMARY KEY, Document TEXT NOT NULL);
-            CREATE TABLE AdoptionItem(Ordinal INTEGER PRIMARY KEY, Phase INTEGER NOT NULL, Failure TEXT);
-            INSERT INTO Adoption VALUES($key,$document);
+            CREATE TABLE Adoption(Approval TEXT PRIMARY KEY, Document TEXT NOT NULL, Approved INTEGER NOT NULL);
+            CREATE TABLE EvidenceRow(Id INTEGER PRIMARY KEY, Path TEXT, Folder INTEGER, Data TEXT, Finding TEXT NOT NULL);
+            CREATE UNIQUE INDEX EvidencePath ON EvidenceRow(Path);
+            CREATE TABLE AdoptionItem(Ordinal INTEGER PRIMARY KEY, Source INTEGER UNIQUE, Phase INTEGER NOT NULL, Failure TEXT);
             """;
-        cmd.Parameters.AddWithValue("$key", approval);
-        cmd.Parameters.AddWithValue("$document", JsonSerializer.Serialize(plan));
         cmd.ExecuteNonQuery();
-        cmd.CommandText = "INSERT INTO AdoptionItem VALUES($n,0,NULL)";
-        var index = cmd.Parameters.Add("$n", SqliteType.Integer);
-        for (var i = 0; i < plan.Entries.Length; i++)
+        cmd.CommandText = "INSERT INTO EvidenceRow(Path,Folder,Data,Finding) VALUES($p,$f,$data,$finding)";
+        var path = cmd.Parameters.Add("$p", SqliteType.Text);
+        var folder = cmd.Parameters.Add("$f", SqliteType.Integer);
+        var data = cmd.Parameters.Add("$data", SqliteType.Text);
+        var finding = cmd.Parameters.Add("$finding", SqliteType.Text);
+        var count = 0;
+        void Append(PreflightRow row)
         {
-            index.Value = i;
+            reportRow?.Invoke(row);
+            AdoptionEntry? entry = null;
+            if (row.Scope == ScopeEvidence.Complete && row.LocalPath != null && row.LocalPath == row.RemotePath &&
+                row.LocalStamp is { Id: not 0 } stamp)
+            {
+                if (row.Finding == Finding.Directory)
+                    entry = new(row.LocalPath, stamp, "", null, true);
+                else if (row.Finding == Finding.Identical && row.Content == ContentEvidence.Match &&
+                    FileVersions.SameHash(row.LocalHash, row.RemoteHash) == true)
+                    entry = new(row.LocalPath, stamp, row.LocalHash!, row.RemoteModified, false);
+            }
+            if (entry != null) count = checked(count + 1);
+            path.Value = (object?)entry?.Path ?? DBNull.Value;
+            folder.Value = entry?.Directory == true ? 1 : 0;
+            data.Value = entry == null ? DBNull.Value : JsonSerializer.Serialize(entry);
+            finding.Value = JsonSerializer.Serialize(row);
             cmd.ExecuteNonQuery();
         }
+
+        var report = await MigrationPreflight.ScanAsync(root, remote, Append, progress, 50, token);
+        token.ThrowIfCancellationRequested();
+        if (report.Partial || identity != CloudPlaceholderService.RootIdentity(root) ||
+            revision != (remote as IRevisionInventory)?.Revision || revision == "")
+            throw new InvalidDataException("Incomplete adoption inventory.");
+        cmd.CommandText = """
+            INSERT INTO AdoptionItem SELECT row_number() OVER (ORDER BY Folder, Path)-1,Id,0,NULL
+            FROM EvidenceRow WHERE Data IS NOT NULL;
+            """;
+        if (cmd.ExecuteNonQuery() != count) throw ChangedPlan();
+        var header = new AdoptionHeader(identity, scope, revision, count, checked((int)report.Entries - count));
+        var approval = Seal(cmd, header, token);
+        cmd.CommandText = "INSERT INTO Adoption VALUES($key,$document,0)";
+        cmd.Parameters.AddWithValue("$key", approval);
+        cmd.Parameters.AddWithValue("$document", JsonSerializer.Serialize(header));
+        cmd.ExecuteNonQuery();
+        token.ThrowIfCancellationRequested();
         tx.Commit();
+        return (new(header, approval), report);
+    }
+
+    private static string Seal(SqliteCommand cmd, AdoptionHeader header, CancellationToken token = default)
+    {
+        using var hash = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+        hash.AppendData(JsonSerializer.SerializeToUtf8Bytes(header));
+        cmd.CommandText = """
+            SELECT e.Id,e.Path,e.Data,e.Finding,a.Ordinal FROM EvidenceRow e
+            LEFT JOIN AdoptionItem a ON a.Source=e.Id ORDER BY e.Id
+            """;
+        using var reader = cmd.ExecuteReader();
+        var total = 0;
+        var selected = 0;
+        while (reader.Read())
+        {
+            token.ThrowIfCancellationRequested();
+            if (!reader.IsDBNull(4)) selected++;
+            var fields = new object[5];
+            reader.GetValues(fields);
+            hash.AppendData(JsonSerializer.SerializeToUtf8Bytes(fields));
+            total++;
+        }
+        if (selected != header.Count || total - selected != header.Excluded) throw ChangedPlan();
+        return Convert.ToHexString(hash.GetHashAndReset());
+    }
+
+    internal void SaveAdoption(AdoptionPlan plan, string approval)
+    {
+        if (plan.Approval != approval || Count() != 0 || PendingHold() != null || GetPendingChanges().Count != 0)
+            throw ChangedPlan();
+        using var db = OpenGuard();
+        using var cmd = db.CreateCommand();
+        if (Seal(cmd, plan.Header) != approval) throw ChangedPlan();
+        cmd.CommandText = "UPDATE Adoption SET Approved=1 WHERE Approval=$key AND Approved=0";
+        cmd.Parameters.AddWithValue("$key", approval);
+        if (cmd.ExecuteNonQuery() != 1) throw ChangedPlan();
+    }
+
+    // The desktop rehearsal reads the same approved pages but cannot issue receipts.
+    internal IEnumerable<AdoptionEntry> ReviewSelection(AdoptionPlan plan)
+    {
+        using var db = OpenGuard();
+        using var cmd = db.CreateCommand();
+        if (Seal(cmd, plan.Header) != plan.Approval) throw ChangedPlan();
+        cmd.CommandText = "SELECT count(*) FROM Adoption WHERE Approval=$key AND Approved=1";
+        cmd.Parameters.AddWithValue("$key", plan.Approval);
+        if ((long)cmd.ExecuteScalar()! != 1) throw ChangedPlan();
+        for (var i = 0; i < plan.Header.Count; i += AdoptionPageSize)
+        {
+            var page = ReadPage(db, i);
+            if (page.Count != Math.Min(AdoptionPageSize, plan.Header.Count - i)) throw ChangedPlan();
+            foreach (var row in page) yield return row.Item;
+        }
+    }
+
+    internal AdoptionEntry FolderEvidence(string relative)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT Data FROM EvidenceRow WHERE Path=$p AND Folder=1";
+        cmd.Parameters.AddWithValue("$p", relative);
+        var entry = JsonSerializer.Deserialize<AdoptionEntry>((string?)cmd.ExecuteScalar() ?? throw ChangedPlan());
+        return entry is { Directory: true } && entry.Path == relative ? entry : throw ChangedPlan();
+    }
+
+    internal const int AdoptionPageSize = 128;
+    private static List<(AdoptionEntry Item, AdoptionPhase Phase)> ReadPage(SqliteConnection db, int start)
+    {
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            SELECT a.Ordinal,e.Data,a.Phase FROM AdoptionItem a JOIN EvidenceRow e ON e.Id=a.Source
+            WHERE a.Ordinal >= $start ORDER BY a.Ordinal LIMIT $limit
+            """;
+        cmd.Parameters.AddWithValue("$start", start);
+        cmd.Parameters.AddWithValue("$limit", AdoptionPageSize);
+        using var reader = cmd.ExecuteReader();
+        var page = new List<(AdoptionEntry, AdoptionPhase)>();
+        while (reader.Read())
+        {
+            if (reader.GetInt64(0) != start + page.Count) throw ChangedPlan();
+            page.Add((JsonSerializer.Deserialize<AdoptionEntry>(reader.GetString(1)) ?? throw ChangedPlan(),
+                (AdoptionPhase)checked((int)reader.GetInt64(2))));
+        }
+        return page;
     }
 
     private static async Task<bool> CurrentRemoteAsync(IRemoteInventory remote, AdoptionEntry entry,
@@ -116,30 +227,32 @@ public sealed partial class SqliteMetadataStore
     }
 
     internal async Task<AdoptionProgress> AdoptAsync(string root, string approval, IAdoptionTarget target,
-        Action<AdoptionProgress>? progress, CancellationToken token)
+        Action<AdoptionProgress>? progress, CancellationToken token, FileStream? reviewLease = null)
     {
-        using var lease = new FileStream(DbPath + ".adoption-lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        using var lease = reviewLease == null ? AcquireAdoption() : null;
         using var db = OpenGuard();
         using var cmd = db.CreateCommand();
-        cmd.CommandText = "SELECT Document FROM Adoption WHERE Approval=$approval";
+        cmd.CommandText = "SELECT Document FROM Adoption WHERE Approval=$approval AND Approved=1";
         cmd.Parameters.AddWithValue("$approval", approval);
-        var plan = JsonSerializer.Deserialize<AdoptionPlan>((string?)cmd.ExecuteScalar() ?? throw ChangedPlan())!;
+        var plan = JsonSerializer.Deserialize<AdoptionHeader>((string?)cmd.ExecuteScalar() ?? throw ChangedPlan())!;
         bool Current() => target.Scope == plan.Scope && CloudPlaceholderService.RootIdentity(root) == plan.RootId;
-        if (approval != plan.Approval || !Current() || PendingHold() != null || GetPendingChanges().Count != 0)
+        Task<bool> Fresh(AdoptionEntry item) => plan.Revision == null
+            ? CurrentRemoteAsync(target.Inventory, item, token)
+            : Task.FromResult((target.Inventory as IRevisionInventory)?.Revision == plan.Revision);
+        if (approval != Seal(cmd, plan, token) || !Current() || PendingHold() != null || GetPendingChanges().Count != 0)
             throw ChangedPlan();
 
-        if (plan.Entries.Length > 4096) throw ChangedPlan();
+        var page = new List<(AdoptionEntry Item, AdoptionPhase Phase)>();
         var status = new AdoptionProgress(0, 0, 0, 0, false);
         var index = cmd.Parameters.Add("$n", SqliteType.Integer);
-        for (var i = 0; i < plan.Entries.Length; i++)
+        for (var i = 0; i < plan.Count; i++)
         {
             if (token.IsCancellationRequested) return status with { Cancelled = true };
             if (!Current()) throw ChangedPlan();
-            var entry = plan.Entries[i];
+            if (i % AdoptionPageSize == 0) page = ReadPage(db, i);
+            var (entry, phase) = page[i % AdoptionPageSize];
             index.Value = i;
-            cmd.CommandText = "SELECT Phase FROM AdoptionItem WHERE Ordinal=$n";
-            var phase = (AdoptionPhase)checked((int)(long)(cmd.ExecuteScalar() ?? throw ChangedPlan()));
-            if (!Enum.IsDefined(phase)) throw ChangedPlan();
+            if (!Enum.IsDefined(phase) || (reviewLease != null && phase != AdoptionPhase.Committed)) throw ChangedPlan();
             if (entry.Path.Split('/').Any(p => !MigrationPreflight.ValidName(p) || p is "." or "..")) throw ChangedPlan();
             var key = entry.Path + (entry.Directory ? "/" : "");
             var path = Path.GetFullPath(Path.Combine(root, entry.Path));
@@ -147,20 +260,21 @@ public sealed partial class SqliteMetadataStore
             var size = entry.Directory ? 0 : entry.Stamp.Size;
             try
             {
-                if (!await CurrentRemoteAsync(target.Inventory, entry, token) || !Current())
+                if (!await Fresh(entry) || !Current())
                     throw new IOException("Stale scope or remote.");
                 async Task Arm()
                 {
                     // Hashing a large object can outlive the first listing.
-                    if (!await CurrentRemoteAsync(target.Inventory, entry, token)) throw new IOException("Drift.");
+                    if (!await Fresh(entry)) throw new IOException("Drift.");
                     token.ThrowIfCancellationRequested();
                     if (!Current()) throw ChangedPlan();
+                    if (reviewLease != null) throw ChangedPlan();
                     if (phase != AdoptionPhase.Planned) return;
                     cmd.CommandText = "UPDATE AdoptionItem SET Phase=1 WHERE Ordinal=$n AND Phase=0";
                     if (cmd.ExecuteNonQuery() != 1) throw ChangedPlan();
                 }
                 using var held = await target.VerifyAsync(entry, phase, Arm, token);
-                if (!Current() || !await CurrentRemoteAsync(target.Inventory, entry, token)) throw new IOException("Drift.");
+                if (!Current() || !await Fresh(entry)) throw new IOException("Drift.");
                 token.ThrowIfCancellationRequested();
                 var write = DateTime.FromFileTimeUtc(entry.Stamp.WriteTime);
                 bool Matches(FileRecord? saved) => saved != null && saved.InSync &&
@@ -208,6 +322,7 @@ public sealed partial class SqliteMetadataStore
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SqliteException
                 or HttpRequestException or InvalidDataException)
             {
+                if (reviewLease != null) throw;
                 var reason = ex.GetType().Name;
                 cmd.CommandText = "UPDATE AdoptionItem SET Failure=$reason WHERE Ordinal=$n";
                 if (!cmd.Parameters.Contains("$reason")) cmd.Parameters.Add("$reason", SqliteType.Text);

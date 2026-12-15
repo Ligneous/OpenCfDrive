@@ -117,6 +117,37 @@ public sealed class PreflightPreviewTests
         Assert.DoesNotContain(labels, l => l.Text.StartsWith("Cancelled"));
     });
 
+    [Fact]
+    public void WizardCanCancelRecheckAndReviewButCannotStartSync() => RunOnSta(async () =>
+    {
+        using var form = new PreviewForm();
+        form.StartPosition = FormStartPosition.Manual;
+        form.Location = new Point(-30000, -30000);
+        form.ShowInTaskbar = false;
+        form.Opacity = 0;
+        form.Show();
+        var controls = Descendants(form).ToList();
+        controls.OfType<ComboBox>().Single(c => c.AccessibleName == "Remote folder").SelectedIndex = 4;
+        await form.ScanAsync();
+        var grid = controls.OfType<DataGridView>().Single();
+        Assert.Equal(50, grid.Rows.Count);
+        form.ShowPage(2);
+        await form.PageReady;
+        Assert.Equal(30, grid.Rows.Count);
+        var search = controls.OfType<TextBox>().Single();
+        search.Text = "résumé";
+        await form.PageReady;
+        Assert.True(((string)Assert.Single(grid.Rows.Cast<DataGridViewRow>()).Cells[1].Value!).Length > 160);
+        var work = form.RehearseAsync();
+        form.CancelScan();
+        await work.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Contains(controls.OfType<Label>(), label => label.Text.StartsWith("Cancelled"));
+        await form.RehearseAsync();
+        Assert.Contains(controls.OfType<Label>(), label => label.Text.Contains("Verified 130"));
+        Assert.Contains("blocked", form.ReviewMessage);
+        Assert.True(controls.OfType<Button>().Single(b => b.Text == "Review sync start").Enabled);
+    });
+
     private static IEnumerable<Control> Descendants(Control parent) =>
         parent.Controls.Cast<Control>().SelectMany(c => Descendants(c).Prepend(c));
 

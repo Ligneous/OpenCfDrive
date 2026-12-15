@@ -52,6 +52,16 @@ try {
             '        var missingRoot = !KnownPath(_syncRootPath, directory: true);'
             '        _store.Initialize();'
         )
+        $handoff = @(
+            $guarded[0]
+            '        await AdmitAsync(cancellationToken).ConfigureAwait(false);'
+            $guarded[1]
+        )
+        if ($source.Contains($entry + (($handoff + $guarded[2]) -join "`n") + "`n")) {
+            $guarded = $handoff
+        } elseif ($source.Contains($entry + ($handoff -join "`n") + "`n")) {
+            throw 'Unexpected initialization after admission.'
+        }
         if ($source.Contains($entry + ($guarded -join "`n") + "`n")) {
             $patch = [IO.File]::ReadAllText("$temp/lab.patch")
             $old = ' ' + ($original -join "`n ") + "`n"

@@ -78,6 +78,7 @@ public sealed partial class SqliteMetadataStore
         if (string.Equals(Path.GetFullPath(path), Path.GetFullPath(fallback), StringComparison.OrdinalIgnoreCase)
             || Present(fallback) || Present(fallback + ".generation"))
             throw new IOException("Ambiguous state location.");
+        if (HasAdoption(path)) throw new IOException("Adoption requires a separate startup review.");
         var prior = VerifyGeneration(path);
         if (prior == null && !safeFirstUse()) throw new IOException("Missing state for an existing drive.");
         var store = new SqliteMetadataStore(path);
@@ -100,7 +101,7 @@ public sealed partial class SqliteMetadataStore
     {
         try
         {
-            return !Present(fallback) && !Present(fallback + ".generation") &&
+            return !HasAdoption(path) && !Present(fallback) && !Present(fallback + ".generation") &&
                 (VerifyGeneration(path) == null || CanDiscardState(path));
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or SqliteException)
@@ -111,7 +112,7 @@ public sealed partial class SqliteMetadataStore
 
     public static void DiscardSettled(string path)
     {
-        if (VerifyGeneration(path) == null || !CanDiscardState(path))
+        if (HasAdoption(path) || VerifyGeneration(path) == null || !CanDiscardState(path))
             throw new IOException("Cannot discard unverified or pending state.");
         Delete(path);
         File.Delete(path + ".generation");

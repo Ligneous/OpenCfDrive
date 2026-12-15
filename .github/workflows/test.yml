@@ -53,6 +53,9 @@ jobs:
             Get-Content -LiteralPath $env:GITHUB_STEP_SUMMARY | Select-String '^Batch lab'
           }
 
+      - name: Measure the isolated wizard in dark mode at enlarged scale
+        run: dotnet run --project tools/PreflightPreview --no-build -- --measure-dark
+
       - name: Verify pinned SDK requests against a loopback server
         working-directory: tools/KoofrContract
         run: go test -mod=readonly -count=1 ./...

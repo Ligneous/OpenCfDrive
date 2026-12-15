@@ -37,6 +37,21 @@ public sealed class RemoteListingSafetyTests
     [Fact]
     public void RecursiveSiblingsAreValid() => Assert.Equal(2, Parse("base/d/x", "base/d/y").Count);
 
+    [Fact]
+    public async Task HandoffBackendConfirmsBothSidesOfRename()
+    {
+        using var env = RcloneTestEnvironment.Start(new Dictionary<string, byte[]> { ["added.txt"] = "abc"u8.ToArray() });
+        using var server = new TamperingServer(env.WebDavUrl);
+        await UploadContractTests.AddRemoteAsync(env.RcUrl, "handoff", server.Url, "other");
+        using var rc = new RcloneRcClient(env.RcUrl);
+        var before = await rc.StatAsync("handoff:", "added.txt");
+        Assert.NotNull(before);
+        await env.RenameFixtureAsync();
+        Assert.NotNull(await rc.StatAsync("handoff:", "renamed.txt"));
+        Assert.Null(await rc.LookupAsync("handoff:", "added.txt", new ListingOptions(WithTimes: false), true, default));
+        Assert.True(await rc.ConfirmsMissingDirectoryAsync("handoff:", "added.txt", default));
+    }
+
     [SkippableFact]
     public async Task DirectProbeDistinguishesKnownAndAbsentOnIsolatedWebDav()
     {

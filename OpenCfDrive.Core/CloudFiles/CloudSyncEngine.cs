@@ -562,9 +562,37 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
     }
 
+    // No production issuer. A reviewed hosted session may start one engine only.
+    internal sealed record Handoff(string Approval, string Remote, string Endpoint, IAdoptionTarget Target,
+        Func<CancellationToken, Task<bool>> VerifyBackend);
+    internal Handoff? ReviewedAdoption { get; init; }
+    private FileStream? _adoptionLease;
+    private int _claimed;
+
+    internal async Task AdmitAsync(CancellationToken token)
+    {
+        if (ReviewedAdoption is not { } review)
+        {
+            if (SqliteMetadataStore.HasAdoption(_store.DbPath)) throw new SyncHeldException();
+            return;
+        }
+        if (Interlocked.Exchange(ref _claimed, 1) != 0 || review.Remote != _remote ||
+            review.Endpoint != _rclone.BaseUrl || !SyncRootRegistrar.IsSyncRoot(_syncRootPath) ||
+            !SqliteMetadataStore.HasAdoption(_store.DbPath)) throw new SyncHeldException();
+        var lease = _store.AcquireAdoption();
+        try
+        {
+            await _store.CheckHandoffAsync(_syncRootPath, review.Approval, review.Target, lease, token);
+            if (!await review.VerifyBackend(token)) throw new SyncHeldException();
+            _adoptionLease = lease;
+        }
+        catch { lease.Dispose(); throw; }
+    }
+
     public async Task<SyncRootStatus> InitializeAsync(CancellationToken cancellationToken = default)
     {
         if (!_store.StillCurrent(ExpectedGeneration)) throw new SyncHeldException();
+        await AdmitAsync(cancellationToken).ConfigureAwait(false);
         var missingRoot = !KnownPath(_syncRootPath, directory: true);
         _store.Initialize();
         if (missingRoot && (_store.TrackedCount() != 0 || _store.GetPendingChanges().Count != 0))
@@ -593,7 +621,9 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
         else if (support.IsSupported)
         {
-            var registration = _registrar.Register(_syncRootPath, _syncRootId, ProviderId);
+            var registration = _adoptionLease == null
+                ? _registrar.Register(_syncRootPath, _syncRootId, ProviderId)
+                : _registrar.RegisterWithDriverOnly(_syncRootPath, _syncRootId, ProviderId);
             registered = registration.Success;
             _log?.Invoke(registration.Message);
 
@@ -3891,6 +3921,8 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _rc = null;
 
         _itemStates.Dispose();
+        _adoptionLease?.Dispose();
+        _adoptionLease = null;
 
         // The drive stays registered: stopping the service (the app's Stop,
         // a restart to apply settings) is not removing the drive. Until the

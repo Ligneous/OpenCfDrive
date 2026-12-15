@@ -1,4 +1,5 @@
 using Microsoft.Data.Sqlite;
+using OpenCfDrive.Core.Storage;
 using OpenCfDrive.App;
 using OpenCfDrive.Core.Migration;
 
@@ -10,7 +11,7 @@ internal sealed class PreviewForm : Form
     private static readonly string[] Categories =
         ["Identical", "Different", "Local only", "Remote only", "Conflict", "Unknown", "Paired folders"];
     private readonly ComboBox _library = Choice("Local library", "Working copy", "Archive");
-    private readonly ComboBox _folder = Choice("Remote folder", "Sample / Documents", "Sample / Missing page", "Sample / Large catalog", "Sample / Unverified list");
+    private readonly ComboBox _folder = Choice("Remote folder", "Sample / Documents", "Sample / Missing page", "Sample / Large catalog", "Sample / Unverified list", "Sample / Matched library");
     private readonly ComboBox _filter = Choice("Finding", ["All findings", .. Categories]);
     private readonly TextBox _search = new() { AccessibleName = "Search all findings", PlaceholderText = "Search paths or reasons", Dock = DockStyle.Fill };
     private readonly Button _start = Theme.Button("Start scan");
@@ -40,13 +41,17 @@ internal sealed class PreviewForm : Form
     private bool _closing;
     private readonly Button _export = Theme.Button("Export JSON");
     private ReportStore? _store;
+    private AdoptionSession? _session;
+    private readonly Button _confirm = Theme.Button("Review adoption");
+    private readonly Button _sync = Theme.Button("Review sync start");
+    private readonly Label _outcome = Theme.Text();
     private long _page;
     private long _request;
     internal Task PageReady { get; private set; } = Task.CompletedTask;
 
     public PreviewForm()
     {
-        Text = "Migration preflight • OpenCfDrive Preview";
+        Text = "Adoption wizard • OpenCfDrive Lab";
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
         ClientSize = new Size(980, 700);
@@ -62,10 +67,10 @@ internal sealed class PreviewForm : Form
             layout.Controls.Add(control, 0, layout.RowCount++);
         }
 
-        var heading = Theme.Text("Migration preflight");
+        var heading = Theme.Text("Adopt a library  /  Synthetic rehearsal");
         heading.Font = _title;
         Add(heading);
-        Add(Theme.Hint("Read-only scan   ·   Synthetic samples only. No connection to a live account or changes to your files."));
+        Add(Theme.Hint("1  Compare samples     2  Confirm matched files     3  Review sync separately. No conversion, eviction or network access."));
         Add(Bar((Theme.Text("Local library"), 0), (_library, 40), (Theme.Text("Remote folder"), 0),
             (_folder, 60), (_start, 0), (_cancel, 0)));
         Add(_busy);
@@ -99,6 +104,17 @@ internal sealed class PreviewForm : Form
             });
         Add(_grid, fill: true);
         Add(Bar((_pageInfo, 100), (_export, 0), (_previous, 0), (_next, 0)));
+        Add(Bar((_outcome, 100), (_confirm, 0), (_sync, 0)));
+        _confirm.Click += async (_, _) =>
+        {
+            if (_session is not { } selected) return;
+            var message = $"Recheck {selected.Count:N0} matched files in {_library.Text} against {_folder.Text}?\n" +
+                $"Leave {selected.Excluded:N0} other findings untouched. All files remain local. No sync will start.";
+            if (MessageBox.Show(this, message, "Confirm sample selection", MessageBoxButtons.OKCancel,
+                MessageBoxIcon.Information, MessageBoxDefaultButton.Button2) == DialogResult.OK)
+                await RehearseAsync();
+        };
+        _sync.Click += (_, _) => MessageBox.Show(this, ReviewMessage, "Sync start review", MessageBoxButtons.OK, MessageBoxIcon.Information);
         Controls.Add(layout);
         Load += (_, _) => FitLayout(layout, initial: true);
         DpiChanged += (_, _) => BeginInvoke(() => FitLayout(layout, initial: false));
@@ -154,7 +170,10 @@ internal sealed class PreviewForm : Form
     private void ResetResults()
     {
         Interlocked.Increment(ref _request);
-        _export.Enabled = false;
+        _export.Enabled = _confirm.Enabled = _sync.Enabled = false;
+        _outcome.Text = "Choose a sample pair, then start the read-only scan.";
+        _confirm.Text = "Review adoption";
+        ReleaseSample();
         if (_store is { } old)
         {
             _store = null;
@@ -201,14 +220,32 @@ internal sealed class PreviewForm : Form
         try
         {
             _store = new ReportStore();
-            var report = await Samples.ScanAsync((Library)_library.SelectedIndex, (Folder)_folder.SelectedIndex,
-                latest, stop.Token, _store.Append);
+            var library = (Library)_library.SelectedIndex;
+            var folder = (Folder)_folder.SelectedIndex;
+            PreflightReport report;
+            if (folder is Folder.Ready or Folder.Documents)
+            {
+                _session = new AdoptionSession(library, folder);
+                report = await _session.ScanAsync(_store, latest, stop.Token);
+                _confirm.Enabled = _session.Count > 0;
+                _outcome.Text = $"Ready to review {_session.Count:N0} files. Excluded {_session.Excluded:N0}.";
+            }
+            else
+            {
+                report = await Samples.ScanAsync(library, folder, latest, stop.Token, _store.Append);
+                _outcome.Text = "Report-only sample. Choose Documents or Matched library for adoption.";
+            }
             _store.Finish(report);
             clock.Stop();
             Display(report);
             await PageReady;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or SqliteException)
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+            ResetResults();
+            _status.Text = "Cancelled. Scan again before reviewing.";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or SqliteException or InvalidOperationException)
         {
             ResetResults();
             _status.ForeColor = Theme.Problem;
@@ -222,6 +259,66 @@ internal sealed class PreviewForm : Form
             _busy.Style = ProgressBarStyle.Blocks;
             if (_closing) Close();
         }
+    }
+
+    internal string ReviewMessage { get; private set; } = "Sync blocked. Recheck the sample.";
+    internal async Task RehearseAsync()
+    {
+        if (_active != null || _session is not { } session) return;
+        using var stop = new CancellationTokenSource();
+        _active = stop;
+        _start.Enabled = _library.Enabled = _folder.Enabled = _confirm.Enabled = _sync.Enabled = false;
+        _cancel.Enabled = true;
+        _busy.Maximum = session.Count;
+        _busy.Value = 0;
+        AdoptionProgress? last = null;
+        void PaintStatus()
+        {
+            if (Volatile.Read(ref last) is not { } p) return;
+            _busy.Value = p.Processed;
+            _outcome.Text = $"Verified {p.Verified:N0}   Failed {p.Failed:N0}   Pending {session.Count - p.Processed:N0}";
+        }
+        using var clock = new System.Windows.Forms.Timer { Interval = 80 };
+        clock.Tick += (_, _) => PaintStatus();
+        clock.Start();
+        try
+        {
+            var result = await Task.Run(() => session.RehearseAsync(p => Volatile.Write(ref last, p), stop.Token));
+            PaintStatus();
+            _status.Text = $"Rehearsal complete. Verified {result.VerifiedBytes:N0} bytes. No file converted.";
+            ReviewMessage = $"Excluded {session.Excluded:N0} findings. Failed {result.Failed:N0}. Sync remains blocked.\n" +
+                "Local-only files could upload. Remote-only files could create placeholders. Resolve differences and unknowns first. " +
+                "A fresh ownership check, all native receipts and separate approval are required.";
+            _sync.Enabled = true;
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+            PaintStatus();
+            _status.Text = "Cancelled. Recheck the entire selection before continuing.";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or SqliteException)
+        {
+            _status.Text = "Evidence changed. Keep paused and rescan.";
+        }
+        finally
+        {
+            clock.Stop();
+            _active = null;
+            _cancel.Enabled = false;
+            _confirm.Text = "Recheck selection";
+            _start.Enabled = _library.Enabled = _folder.Enabled = _confirm.Enabled = true;
+            if (_closing) Close();
+        }
+    }
+
+    private void ReleaseSample()
+    {
+        try { _session?.Dispose(); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or SqliteException)
+        {
+            _outcome.Text = "A temporary sample remains. Check private test storage.";
+        }
+        _session = null;
     }
 
     internal void CancelScan()
@@ -328,6 +425,7 @@ internal sealed class PreviewForm : Form
         if (disposing)
         {
             Interlocked.Increment(ref _request);
+            ReleaseSample();
             if (_store is { } store) lock (store) store.Dispose();
             _title.Dispose();
             _heading.Dispose();

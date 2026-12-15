@@ -156,6 +156,18 @@ public sealed class RcloneTestEnvironment : IDisposable
         return response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
     }
 
+    // Exercise the server's namespace operation so its VFS sees the rename too.
+    public async Task RenameFixtureAsync()
+    {
+        using var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false });
+        using var request = new HttpRequestMessage(new HttpMethod("MOVE"), WebDavUrl + "added.txt");
+        request.Headers.Authorization = AuthenticationHeaderValue.Parse(BasicAuthHeader);
+        request.Headers.Add("Destination", WebDavUrl + "renamed.txt");
+        request.Headers.Add("Overwrite", "F");
+        using var response = await client.SendAsync(request);
+        response.EnsureSuccessStatusCode();
+    }
+
     /// <summary>True when the WebDAV object exists; false on 404.</summary>
     public static bool RemoteFileExists(string webDavUrl, string relativePath)
     {
