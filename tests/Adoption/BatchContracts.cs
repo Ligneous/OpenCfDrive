@@ -1,3 +1,6 @@
+extern alias preview;
+
+using KoofrSample = preview::PreflightPreview.KoofrSample;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
@@ -22,7 +25,8 @@ public sealed partial class AdoptionContractTests
     private sealed class Catalog : IRemoteInventory, IDisposable
     {
         public readonly Dictionary<string, CloudItem> Items = [];
-        public int Metadata, Unexpected;
+        public int Metadata, Unexpected, Lookups;
+        public bool ProbeEnabled;
         public long ReturnedBytes, Generation;
         public int Latency;
         public readonly string Session = Guid.NewGuid().ToString("N");
@@ -59,6 +63,28 @@ public sealed partial class AdoptionContractTests
                 try { ctx = await _listener.GetContextAsync(); }
                 catch (Exception e) when (_stopping && e is HttpListenerException or ObjectDisposedException) { break; }
                 using var response = ctx.Response;
+                if (ProbeEnabled && ctx.Request.HttpMethod == "GET" && ctx.Request.Url?.AbsolutePath == "/api/v2/mounts/primary/files/info" &&
+                    ctx.Request.Headers["Range"] == null && !ctx.Request.HasEntityBody)
+                {
+                    const string infoPrefix = "/sample/catalog/";
+                    var name = Items.Keys.SingleOrDefault(k => ctx.Request.RawUrl ==
+                        "/api/v2/mounts/primary/files/info?path=" + Uri.EscapeDataString(infoPrefix + k));
+                    if (name == null || Items[name] is not { Hash: { } hash, ModifiedTime: { } time } member ||
+                        !hash.StartsWith("md5:", StringComparison.Ordinal))
+                    {
+                        Interlocked.Increment(ref Unexpected);
+                        response.StatusCode = 403;
+                        continue;
+                    }
+                    var raw = JsonSerializer.SerializeToUtf8Bytes(new { name, path = infoPrefix + name, type = "file",
+                        size = member.Size, hash = hash[4..], modified = time.ToUnixTimeMilliseconds() });
+                    Interlocked.Increment(ref Lookups);
+                    Interlocked.Add(ref ReturnedBytes, raw.Length);
+                    response.ContentType = "application/json";
+                    response.ContentLength64 = raw.Length;
+                    await response.OutputStream.WriteAsync(raw);
+                    continue;
+                }
                 if (ctx.Request.HttpMethod != "GET" || ctx.Request.Url?.AbsolutePath != "/list" ||
                     ctx.Request.Headers["Range"] != null || ctx.Request.HasEntityBody)
                 {
@@ -78,6 +104,16 @@ public sealed partial class AdoptionContractTests
                 response.ContentLength64 = payload.Length;
                 await response.OutputStream.WriteAsync(payload);
             }
+        }
+
+        public async Task<NativeMember> InfoAsync(InfoQuery query, CancellationToken token)
+        {
+            if (!KoofrSample.Payloads().Any(p => p.Name == query.RelativePath) ||
+                query.RequestTarget != "/api/v2/mounts/primary/files/info?path=" +
+                    Uri.EscapeDataString("/sample/catalog/" + query.RelativePath)) throw new IOException();
+            using var response = await _client.GetAsync(Address.TrimEnd('/') + query.RequestTarget, token);
+            if (response.StatusCode != HttpStatusCode.OK) throw new IOException();
+            return KoofrInventory.ParseInfo(await response.Content.ReadAsByteArrayAsync(token));
         }
 
         public async Task<InventoryListing> ListAsync(string folder, CancellationToken token) =>
@@ -208,7 +244,7 @@ public sealed partial class AdoptionContractTests
     private TimeSpan _resumedWrites;
 
     private async Task RunHostedAsync(Func<Catalog, Task> setup,
-        Func<Catalog, SqliteMetadataStore, AdoptionPlan, NativeTarget, Task> exercise, bool revision = false, bool owned = false)
+        Func<Catalog, SqliteMetadataStore, AdoptionPlan, NativeTarget, Task> exercise, bool revision = false, bool owned = false, bool koofr = false)
     {
         Assert.True(Probe.Hosted);
         Assert.False(Path.Exists(Folder));
@@ -217,12 +253,20 @@ public sealed partial class AdoptionContractTests
         await setup(remote);
         var timer = Stopwatch.StartNew();
         IRemoteInventory source = revision ? new Snapshot(remote) : remote;
+        var scope = "synthetic";
+        if (koofr)
+        {
+            remote.ProbeEnabled = true;
+            var adapter = new KoofrSample(remote, remote.InfoAsync);
+            source = adapter;
+            scope = adapter.Binding;
+        }
         var store = new SqliteMetadataStore(Db);
         store.Initialize();
-        var (plan, preview) = await store.PreviewAdoptionAsync(Root, "synthetic", source, default);
+        var (plan, preview) = await store.PreviewAdoptionAsync(Root, scope, source, default);
         var previewTime = timer.Elapsed;
         store.SaveAdoption(plan, plan.Approval);
-        var target = new NativeTarget(this, source, plan);
+        var target = new NativeTarget(this, source, plan) { Scope = scope };
         long rootId;
         if (owned)
         {
@@ -262,6 +306,42 @@ public sealed partial class AdoptionContractTests
             Directory.Delete(Folder, true);
         }
     }
+
+    [Fact]
+    public Task KoofrSampleRechecksObjectsBeforeConversionResumeAndHandoff() => RunHostedAsync(remote =>
+    {
+        foreach (var (name, text) in KoofrSample.Payloads())
+        {
+            var bytes = System.Text.Encoding.UTF8.GetBytes(text);
+            Seed(remote, name, bytes, "md5");
+            remote.Put(name, bytes, "md5", KoofrSample.Time);
+        }
+        return Task.CompletedTask;
+    }, async (remote, store, plan, target) =>
+    {
+        using var provider = new Probe.Connection(Root);
+        using var stop = new CancellationTokenSource();
+        var partial = await store.AdoptAsync(Root, plan.Approval, target, p =>
+        {
+            if (p.Verified == 1) stop.Cancel();
+        }, stop.Token);
+        Assert.True(partial.Cancelled);
+        Assert.Equal(1, partial.Verified);
+        Assert.Equal(1, _conversions);
+        var reopened = new SqliteMetadataStore(Db);
+        var resumed = await reopened.AdoptAsync(Root, plan.Approval, target, null, default);
+        Assert.Equal(3, resumed.Verified);
+        Assert.Equal(0, resumed.Failed);
+        using var lease = reopened.AcquireAdoption();
+        await reopened.CheckHandoffAsync(Root, plan.Approval, target, lease, default);
+        remote.Put("original", "fixture-b"u8.ToArray(), "md5", KoofrSample.Time);
+        await Assert.ThrowsAsync<IOException>(() =>
+            reopened.CheckHandoffAsync(Root, plan.Approval, target, lease, default));
+        Assert.Equal(3, _conversions);
+        Assert.True(remote.Lookups > 0);
+        Assert.Equal(0, provider.Requests);
+        Assert.Empty(reopened.GetPendingChanges());
+    }, koofr: true);
 
     [Fact]
     public Task NestedMixedBatchPreservesExceptionsAndChecksEveryReceipt() => RunHostedAsync(remote =>

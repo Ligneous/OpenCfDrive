@@ -118,6 +118,23 @@ public sealed class PreflightPreviewTests
     });
 
     [Fact]
+    public void KoofrFixtureRehearsalCannotStartSync() => RunOnSta(async () =>
+    {
+        using var form = new PreviewForm();
+        form.ShowInTaskbar = false;
+        form.Opacity = 0;
+        form.Show();
+        var controls = Descendants(form).ToList();
+        controls.OfType<ComboBox>().Single(c => c.AccessibleName == "Remote folder").SelectedIndex = 5;
+        await form.ScanAsync();
+        await form.PageReady;
+        Assert.Equal(3, controls.OfType<DataGridView>().Single().Rows.Count);
+        await form.RehearseAsync();
+        Assert.Contains(controls.OfType<Label>(), label => label.Text.Contains("Verified 3"));
+        Assert.Contains("blocked", form.ReviewMessage);
+    });
+
+    [Fact]
     public void WizardCanCancelRecheckAndReviewButCannotStartSync() => RunOnSta(async () =>
     {
         using var form = new PreviewForm();

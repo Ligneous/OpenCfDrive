@@ -6,7 +6,7 @@ using OpenCfDrive.Core.Models;
 namespace PreflightPreview;
 
 internal enum Library { WorkingCopy, Archive }
-internal enum Folder { Documents, MissingPage, LargeCatalog, Observed, Ready }
+internal enum Folder { Documents, MissingPage, LargeCatalog, Observed, Ready, Koofr }
 
 /// <summary>The preview accepts only fixture IDs. Neither paths nor endpoints come from the UI.</summary>
 internal static class Samples
@@ -14,7 +14,7 @@ internal static class Samples
     public static async Task<PreflightReport> ScanAsync(Library library, Folder folder,
         IProgress<ScanProgress>? progress, CancellationToken token, Action<PreflightRow>? append = null)
     {
-        if (!Enum.IsDefined(library) || !Enum.IsDefined(folder)) throw new ArgumentOutOfRangeException();
+        if (!Enum.IsDefined(library) || !Enum.IsDefined(folder) || folder == Folder.Koofr) throw new ArgumentOutOfRangeException();
         var root = Directory.CreateTempSubdirectory("inventory-sample-");
         var files = new List<string>();
         void Add(string name, string text)
@@ -99,5 +99,73 @@ internal static class Samples
             }
             return Task.FromResult(new InventoryListing(entries, true));
         }
+    }
+}
+
+
+// A closed-world generator for the isolated wizard and hosted native contract.
+// Only these exact synthetic bytes are eligible. No caller-provided manifest.
+internal sealed class KoofrSample : IKoofrMetadata, IRemoteInventory
+{
+    private static readonly KoofrScope Scope = new("fixture", "primary", "/sample/catalog", "koofr");
+    private static readonly KoofrIdentity Identity = new(Scope, Scope.Account, "device", "hosted", true, false, true, true);
+    internal static readonly DateTimeOffset Time = DateTimeOffset.FromUnixTimeMilliseconds(1700000000123);
+    internal static (string Name, string Text)[] Payloads() =>
+        [("empty", ""), ("original", "fixture-a"), ("résumé.txt", "example")];
+
+    private readonly IRemoteInventory? _mapping;
+    private readonly KoofrInventory _inventory;
+    internal string Binding => _inventory.Binding;
+
+    private readonly Func<InfoQuery, CancellationToken, Task<NativeMember>>? _lookup;
+
+    internal KoofrSample(IRemoteInventory? mapping = null, Func<InfoQuery, CancellationToken, Task<NativeMember>>? lookup = null)
+    {
+        _mapping = mapping;
+        _lookup = lookup;
+        _inventory = new(Scope, this);
+    }
+
+    private static NativeMember Member((string Name, string Text) item)
+    {
+        var bytes = Encoding.UTF8.GetBytes(item.Text);
+        return new(Scope.Root, item.Name, false, bytes.Length, Convert.ToHexStringLower(MD5.HashData(bytes)),
+            Time.ToUnixTimeMilliseconds());
+    }
+
+    public Task<NativeListing> NativeAsync(string directory, CancellationToken token) =>
+        Task.FromResult(new NativeListing(Identity, Scope.Root, Payloads().Select(Member).ToArray(), true));
+
+    public async Task<MappedListing> MappingAsync(string directory, CancellationToken token)
+    {
+        if (_mapping != null)
+        {
+            var result = await _mapping.ListAsync(directory, token);
+            if (!result.Complete || result.ObservationOnly || result.LimitReached) throw new IOException();
+            return new(Binding, directory, result.Items);
+        }
+        var list = Payloads().Select(Member).Select(m => new
+        {
+            Path = m.Name, m.Name, IsDir = false, m.Size, Hashes = new { md5 = m.Md5 }, ModTime = Time
+        });
+        return MappedListing.Decode(Binding, directory, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { list }));
+    }
+
+    public async Task<KoofrObject> InfoAsync(InfoQuery query, CancellationToken token)
+    {
+        var member = _lookup == null
+            ? Member(Payloads().Single(p => p.Name == query.RelativePath))
+            : await _lookup(query, token);
+        return new(Identity, ObjectSource.IndependentInfo, member);
+    }
+
+    public async Task<InventoryListing> ListAsync(string directory, CancellationToken token)
+    {
+        if (directory != "") throw new IOException();
+        var keys = Payloads().Select(p => p.Name).ToArray();
+        var evidence = await _inventory.ProbeAsync(directory, keys, token);
+        if (!keys.SequenceEqual(evidence.CheckedPaths) || evidence.Observed.Items.Count != keys.Length)
+            throw new IOException();
+        return new(evidence.Observed.Items, true);
     }
 }
