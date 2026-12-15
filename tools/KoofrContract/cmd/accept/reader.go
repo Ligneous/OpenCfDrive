@@ -1,12 +1,11 @@
 package main
 
 import (
-	"bytes"
-	"encoding/json"
 	"net/http"
 	"net/url"
 	"strings"
-	"unicode/utf8"
+
+	"example.org/koofrcontract/internal/strict"
 )
 
 // Each SDK request must have one unambiguous representation. Rebuild the
@@ -61,42 +60,4 @@ func (r *reader) RoundTrip(req *http.Request) (*http.Response, error) {
 	return response, nil
 }
 
-// Reject duplicate fields before the SDK can silently merge values.
-func uniqueJSON(b []byte) bool {
-	if !utf8.Valid(b) || !json.Valid(b) {
-		return false
-	}
-	d := json.NewDecoder(bytes.NewReader(b))
-	d.UseNumber()
-	var visit func(int) bool
-	visit = func(depth int) bool {
-		if depth > 32 {
-			return false
-		}
-		v, e := d.Token()
-		if e != nil {
-			return false
-		}
-		if v != json.Delim('{') && v != json.Delim('[') {
-			return true
-		}
-		seen := map[string]bool{}
-		for d.More() {
-			if v == json.Delim('{') {
-				key, e := d.Token()
-				name, ok := key.(string)
-				name = strings.ToUpper(name)
-				if e != nil || !ok || seen[name] {
-					return false
-				}
-				seen[name] = true
-			}
-			if !visit(depth + 1) {
-				return false
-			}
-		}
-		_, e = d.Token()
-		return e == nil
-	}
-	return visit(0)
-}
+func uniqueJSON(b []byte) bool { return strict.UniqueJSON(b) }

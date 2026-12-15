@@ -1,0 +1,4 @@
+cmd/collect/*.go text eol=lf
+cmd/readgate/*.go text eol=lf
+internal/catalog/*.go text eol=lf
+internal/strict/*.go text eol=lf
