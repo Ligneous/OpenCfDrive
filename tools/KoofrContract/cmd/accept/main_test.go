@@ -1,3 +1,5 @@
+//go:build !phasea
+
 package main
 
 import (
@@ -38,8 +40,8 @@ func TestRehearsal(t *testing.T) {
 				switch r.URL.Path {
 				case "/api/v2/user":
 					fmt.Fprint(w, `{"id":"test","email":"sample.invalid"}`)
-				case "/api/v2/mounts":
-					fmt.Fprint(w, `{"mounts":[{"id":"mount","type":"device","isPrimary":true,"online":true,"permissions":{"READ":true,"write":true},"owner":{"id":"test"}}]}`)
+				case "/api/v2/mounts/mount":
+					fmt.Fprint(w, `{"isShared":false,"id":"mount","type":"device","isPrimary":true,"online":true,"permissions":{"READ":true,"write":true},"owner":{"id":"test"}}`)
 				case "/api/v2/mounts/mount/files/list":
 					files := []any{}
 					add := func(k, p string) {

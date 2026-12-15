@@ -58,7 +58,10 @@ jobs:
 
       - name: Verify pinned SDK requests against a loopback server
         working-directory: tools/KoofrContract
-        run: go test -mod=readonly -count=1 ./...
+        run: |
+          go test -mod=readonly -count=1 ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -mod=readonly -count=1 -tags phasea ./cmd/accept
 
       - name: Sum up the coverage
         if: always() && hashFiles('TestResults/**/coverage.cobertura.xml') != ''
