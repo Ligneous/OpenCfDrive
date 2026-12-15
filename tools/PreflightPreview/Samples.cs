@@ -6,7 +6,7 @@ using OpenCfDrive.Core.Models;
 namespace PreflightPreview;
 
 internal enum Library { WorkingCopy, Archive }
-internal enum Folder { Documents, MissingPage, LargeCatalog, Observed }
+internal enum Folder { Documents, MissingPage, LargeCatalog, Observed, Ready }
 
 /// <summary>The preview accepts only fixture IDs. Neither paths nor endpoints come from the UI.</summary>
 internal static class Samples
@@ -45,7 +45,10 @@ internal static class Samples
         }
     }
 
-    private sealed class Catalog(Folder folder) : IRemoteInventory
+    internal static string SampleName(int i) =>
+        i == 0 ? new string('a', 168) + "-résumé.txt" : $"Sample-{i:D3}.txt";
+
+    internal sealed class Catalog(Folder folder) : IRemoteInventory
     {
         private static CloudItem Item(string name, string text, bool digest = true)
         {
@@ -62,6 +65,9 @@ internal static class Samples
             token.ThrowIfCancellationRequested();
             if (directory == "")
             {
+                if (folder == Folder.Ready)
+                    return Task.FromResult(new InventoryListing(Enumerable.Range(0, 130)
+                        .Select(i => Item(SampleName(i), $"sample-{i}")).ToArray(), true));
                 var items = new List<CloudItem>
                 {
                     Item("Guide.txt", "first edition"), Item("Draft.txt", "old"),

@@ -618,10 +618,24 @@ public sealed partial class AdoptionContractTests
                 Assert.True(status.Registered && status.Connected);
                 engine.StartWatcher();
                 engine.StartBackgroundSync();
+                // Trigger Explorer-style enumeration from outside the provider.
+                var assembly = typeof(AdoptionContractTests).Assembly.Location;
+                using var browser = Process.Start(new ProcessStartInfo("dotnet")
+                {
+                    UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
+                    ArgumentList = { "exec", "--runtimeconfig", Path.ChangeExtension(assembly, "runtimeconfig.json"),
+                        "--depsfile", Path.ChangeExtension(assembly, "deps.json"), typeof(Probe).Assembly.Location }
+                })!;
+                browser.StandardInput.WriteLine(_id.ToString("N"));
+                browser.StandardInput.WriteLine(long.MinValue);
+                browser.StandardInput.WriteLine(_cloud.QueryState(Root).FileId);
+                await browser.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(75));
+                Assert.Equal(0, browser.ExitCode);
                 Assert.Contains(Local(first), Directory.GetFiles(Root));
                 for (var i = 0; i < 2; i++) await engine.SyncNowAsync().WaitAsync(TimeSpan.FromSeconds(45));
                 Assert.Empty(wire.DataMethods);
                 Assert.True(store.GetByRemotePath(first)!.InSync);
+                Assert.True(engine.FoldersKeptCurrent >= 1, $"Root is not polled: {_cloud.QueryState(Root).RawState}");
             }
             await using (var engine = Reviewed())
             {
@@ -643,7 +657,8 @@ public sealed partial class AdoptionContractTests
                 var deadline = Stopwatch.StartNew();
                 while (!reached())
                 {
-                    Assert.True(deadline.Elapsed < TimeSpan.FromSeconds(65), step);
+                    Assert.True(deadline.Elapsed < TimeSpan.FromSeconds(65),
+                        $"{step}, folders {restarted.FoldersKeptCurrent}, held {store.PendingHold()?.State}, queued {store.GetPendingChanges().Count}");
                     await Task.Delay(300);
                     await restarted.SyncNowAsync().WaitAsync(TimeSpan.FromSeconds(40));
                 }

@@ -145,6 +145,23 @@ public sealed partial class SqliteMetadataStore
         if (cmd.ExecuteNonQuery() != 1) throw ChangedPlan();
     }
 
+    // The desktop rehearsal reads the same approved pages but cannot issue receipts.
+    internal IEnumerable<AdoptionEntry> ReviewSelection(AdoptionPlan plan)
+    {
+        using var db = OpenGuard();
+        using var cmd = db.CreateCommand();
+        if (Seal(cmd, plan.Header) != plan.Approval) throw ChangedPlan();
+        cmd.CommandText = "SELECT count(*) FROM Adoption WHERE Approval=$key AND Approved=1";
+        cmd.Parameters.AddWithValue("$key", plan.Approval);
+        if ((long)cmd.ExecuteScalar()! != 1) throw ChangedPlan();
+        for (var i = 0; i < plan.Header.Count; i += AdoptionPageSize)
+        {
+            var page = ReadPage(db, i);
+            if (page.Count != Math.Min(AdoptionPageSize, plan.Header.Count - i)) throw ChangedPlan();
+            foreach (var row in page) yield return row.Item;
+        }
+    }
+
     internal AdoptionEntry FolderEvidence(string relative)
     {
         using var db = Open();
