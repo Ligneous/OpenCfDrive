@@ -263,10 +263,17 @@ jobs:
           name: test-installers
           path: installers
 
+      - name: Check offline guest media boundaries
+        shell: pwsh
+        run: ./scripts/custom/Test-PhaseCMedia.ps1
+
+      - uses: ./.github/actions/setup
       - name: Install, run and remove
         shell: powershell
+        env:
+          PHASE_C_RUNNER: ${{ runner.environment }}
         run: |
-          .\scripts\tests\Test-Installer.ps1 -Setup installers\OpenCfDrive-0.0.1-x64-setup.exe -Architecture x64 `
+          .\scripts\tests\Test-Installer.ps1 -Setup installers\OpenCfDrive-0.0.1-x64-setup.exe -Architecture x64 -HostedLifecycle `
             -LogFolder (Join-Path $env:RUNNER_TEMP "installer-logs")
 
       - name: Keep the logs
