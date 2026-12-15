@@ -26,6 +26,7 @@ public sealed partial class AdoptionContractTests
         private readonly HttpListener _listener = new();
         private readonly HttpClient _client = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false });
         private readonly Task _loop;
+        private volatile bool _stopping;
         public string Address { get; } = $"http://{IPAddress.Loopback}:{RcloneTestEnvironment.GetFreePort()}/";
 
         public Catalog()
@@ -52,7 +53,7 @@ public sealed partial class AdoptionContractTests
             {
                 HttpListenerContext ctx;
                 try { ctx = await _listener.GetContextAsync(); }
-                catch (Exception e) when (!_listener.IsListening && e is HttpListenerException or ObjectDisposedException) { break; }
+                catch (Exception e) when (_stopping && e is HttpListenerException or ObjectDisposedException) { break; }
                 using var response = ctx.Response;
                 if (ctx.Request.HttpMethod != "GET" || ctx.Request.Url?.AbsolutePath != "/list" ||
                     ctx.Request.Headers["Range"] != null || ctx.Request.HasEntityBody)
@@ -80,6 +81,7 @@ public sealed partial class AdoptionContractTests
         public void Dispose()
         {
             _client.Dispose();
+            _stopping = true;
             _listener.Close();
             _loop.GetAwaiter().GetResult();
         }
