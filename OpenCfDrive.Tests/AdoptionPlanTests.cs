@@ -19,6 +19,52 @@ public sealed class AdoptionPlanTests
             => throw new InvalidOperationException("Must not reach conversion.");
     }
 
+    private sealed class Wide : IRemoteInventory
+    {
+        public readonly List<CloudItem> Items = Enumerable.Range(0, 25_000).Select(i =>
+            new CloudItem { Name = $"row{i}", Path = $"row{i}", Size = 1 }).ToList();
+
+        public Task<InventoryListing> ListAsync(string directory, CancellationToken token) =>
+            Task.FromResult(new InventoryListing(Items, true));
+    }
+
+    [Fact]
+    public async Task SealIncludesExcludedRowsAndLateCollisionsBeyondPreview()
+    {
+        var temp = Directory.CreateTempSubdirectory();
+        var db = Path.Combine(temp.FullName, "journal.db");
+        try
+        {
+            var root = temp.CreateSubdirectory("sample").FullName;
+            var remote = new Wide();
+            var store = new SqliteMetadataStore(db);
+            store.Initialize();
+            remote.Items.Add(new CloudItem { Name = "ROW0", Path = "ROW0", Size = 1 });
+            await Assert.ThrowsAsync<InvalidDataException>(() =>
+                store.PreviewAdoptionAsync(root, "fixture", remote, default));
+            remote.Items.RemoveAt(25_000);
+            var (plan, report) = await store.PreviewAdoptionAsync(root, "fixture", remote, default);
+            Assert.Equal(50, report.Rows.Count);
+            Assert.True(report.PreviewTruncated);
+            Assert.False(report.Partial);
+            Assert.Equal(25_000, report.Counts[Finding.RemoteOnly]);
+            Assert.Equal(25_000, plan.Excluded);
+            Assert.Equal(0, plan.Header.Count);
+            using var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={db};Pooling=False");
+            connection.Open();
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = "DELETE FROM EvidenceRow WHERE Id=25000";
+            Assert.Equal(1, cmd.ExecuteNonQuery());
+            Assert.Throws<InvalidOperationException>(() => store.SaveAdoption(plan, plan.Approval));
+            Assert.Empty(Directory.GetFileSystemEntries(root));
+        }
+        finally
+        {
+            SqliteMetadataStore.Delete(db);
+            temp.Delete(true);
+        }
+    }
+
     [Fact]
     public async Task ApprovalCannotCrossScopeOrRootAndChangedEvidenceCannotReachConversion()
     {

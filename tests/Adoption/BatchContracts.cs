@@ -205,6 +205,8 @@ public sealed partial class AdoptionContractTests
         catalog.Put(name, bytes, algorithm);
     }
 
+    private TimeSpan _resumedWrites;
+
     private async Task RunHostedAsync(Func<Catalog, Task> setup,
         Func<Catalog, SqliteMetadataStore, AdoptionPlan, NativeTarget, Task> exercise, bool revision = false)
     {
@@ -237,7 +239,7 @@ public sealed partial class AdoptionContractTests
             if (plan.Header.Count >= 32)
             {
                 var summary = FormattableString.Invariant(
-                    $"Batch lab | revision {revision} | latency {remote.Latency} | wire {remote.ReturnedBytes} | CPU ms {(Process.GetCurrentProcess().TotalProcessorTime - cpu).TotalMilliseconds:F1} | entries {plan.Header.Count} | scan bytes {preview.BytesHashed} | scan ms {previewTime.TotalMilliseconds:F1} | hash bytes {target.BytesRead} | hash ms {target.HashTime.TotalMilliseconds:F1} | conversions {_conversions} | native ms {target.ConvertTime.TotalMilliseconds:F1} | commit ms {store.AdoptionWriteTime.TotalMilliseconds:F1} | total ms {timer.Elapsed.TotalMilliseconds:F1} | managed delta {GC.GetTotalMemory(false) - memory} | host peak {peak} | database bytes {disk} | metadata {remote.Metadata} | content {remote.Unexpected}");
+                    $"Batch lab | revision {revision} | latency {remote.Latency} | wire {remote.ReturnedBytes} | CPU ms {(Process.GetCurrentProcess().TotalProcessorTime - cpu).TotalMilliseconds:F1} | entries {plan.Header.Count} | scan bytes {preview.BytesHashed} | scan ms {previewTime.TotalMilliseconds:F1} | hash bytes {target.BytesRead} | hash ms {target.HashTime.TotalMilliseconds:F1} | conversions {_conversions} | native ms {target.ConvertTime.TotalMilliseconds:F1} | commit ms {(store.AdoptionWriteTime + _resumedWrites).TotalMilliseconds:F1} | total ms {timer.Elapsed.TotalMilliseconds:F1} | managed delta {GC.GetTotalMemory(false) - memory} | host peak {peak} | database bytes {disk} | metadata {remote.Metadata} | content {remote.Unexpected}");
                 File.AppendAllText(Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY")!, summary + Environment.NewLine);
             }
         }
@@ -530,6 +532,7 @@ public sealed partial class AdoptionContractTests
         Assert.Equal(129, store.Count());
         var reopened = new SqliteMetadataStore(Db);
         var result = await reopened.AdoptAsync(Root, plan.Approval, target, null, default);
+        _resumedWrites = reopened.AdoptionWriteTime;
         Assert.Equal(4101, result.Verified);
         Assert.Equal(0, result.Failed);
         Assert.Equal(4101 * 4, result.VerifiedBytes);
