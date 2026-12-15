@@ -1,5 +1,5 @@
-// The normal binary cannot open a network connection. Activation requires a
-// separately reviewed private build bound to one fixture and operation.
+// The default build is locked. The separate phasea build accepts only a
+// locally reviewed metadata scope. Never pass account data as arguments.
 package main
 
 import (
@@ -24,7 +24,6 @@ import (
 
 const origin = "https://app.koofr.net"
 
-var grant string
 var stopped = errors.New("stop and inspect the isolated fixture")
 
 type scope struct{ action, user, mount, kind, folder string }
@@ -35,7 +34,7 @@ func (s scope) seal() string {
 
 func (s scope) valid() bool {
 	id := regexp.MustCompile("^[A-Za-z0-9_-]{1,128}$")
-	return id.MatchString(s.user) && id.MatchString(s.mount) && id.MatchString(s.kind) &&
+	return allowed(s) && id.MatchString(s.user) && id.MatchString(s.mount) && id.MatchString(s.kind) &&
 		regexp.MustCompile("^/ocfd-lab-[0-9a-f]{32}$").MatchString(s.folder) &&
 		regexp.MustCompile("^(read|delete|replace|deny-delete|deny-replace|nonempty|empty)$").MatchString(s.action)
 }
@@ -78,11 +77,33 @@ func (a *audit) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, stopped
 	}
 	if req.Method == "GET" {
-		if !strings.HasPrefix(res.Header.Get("Content-Type"), "application/json") || !json.Valid(b) {
+		if strings.TrimSpace(strings.SplitN(res.Header.Get("Content-Type"), ";", 2)[0]) != "application/json" || !uniqueJSON(b) {
 			return nil, stopped
+		}
+		if label == "mount" {
+			var flags struct {
+				Shared *bool `json:"isShared"`
+			}
+			if json.Unmarshal(b, &flags) != nil || flags.Shared == nil || *flags.Shared {
+				return nil, stopped
+			}
 		}
 		if label == "listing" {
 			var wrapper map[string]json.RawMessage
+			var entries struct {
+				Files []struct {
+					Size *int64
+					Type string
+				}
+			}
+			if json.Unmarshal(b, &entries) != nil {
+				return nil, stopped
+			}
+			for _, f := range entries.Files {
+				if f.Type == "file" && f.Size == nil {
+					return nil, stopped
+				}
+			}
 			if json.Unmarshal(b, &wrapper) != nil || len(wrapper) != 1 || !bytes.HasPrefix(bytes.TrimSpace(wrapper["files"]), []byte("[")) {
 				return nil, stopped
 			}
@@ -104,7 +125,7 @@ func inspect(s scope, base string, transport http.RoundTripper, account, secret 
 		prefix = s.folder + "/check"
 	}
 	routes := map[string]string{
-		"GET /api/v2/user": "identity", "GET /api/v2/mounts": "mounts",
+		"GET /api/v2/user": "identity", "GET /api/v2/mounts/" + s.mount: "mount",
 		"GET " + api + "list?path=" + url.QueryEscape(prefix): "listing",
 	}
 	gate := &audit{next: transport, host: base, route: routes, trace: out}
@@ -112,27 +133,18 @@ func inspect(s scope, base string, transport http.RoundTripper, account, secret 
 	c.Client = &http.Client{Transport: gate, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return stopped }}
 	h := http.Request{Header: make(http.Header)}
 	h.SetBasicAuth(account, secret)
-	c.Headers.Set("Authorization", h.Header.Get("Authorization"))
+	auth := h.Header.Get("Authorization")
+	c.Headers.Set("Authorization", auth)
+	if s.action == "read" {
+		gate.next = newReader(s, base, auth, transport)
+	}
 	u, err := c.UserInfo()
 	if err != nil || u.Id != s.user || !strings.EqualFold(u.Email, account) {
 		return stopped
 	}
-	mounts, err := c.Mounts()
-	if err != nil {
-		return stopped
-	}
-	found := 0
-	for _, m := range mounts {
-		if m.Id != s.mount {
-			continue
-		}
-		if !m.IsPrimary || m.IsShared || m.Owner.Id != u.Id || !m.Online || string(m.Type) != s.kind ||
-			!m.Permissions.Read || (s.action != "read" && !m.Permissions.Write) {
-			return stopped
-		}
-		found++
-	}
-	if found != 1 {
+	m, err := c.MountsDetails(s.mount)
+	if err != nil || m.Id != s.mount || !m.IsPrimary || m.IsShared || m.Owner.Id != u.Id || !m.Online || string(m.Type) != s.kind ||
+		!m.Permissions.Read || (s.action != "read" && !m.Permissions.Write) {
 		return stopped
 	}
 	rows, err := c.FilesList(s.mount, prefix)
@@ -159,57 +171,7 @@ func inspect(s scope, base string, transport http.RoundTripper, account, secret 
 		return nil
 	}
 
-	// One case per disposable prefix. Even a successful response needs a separate check.
-	if len(rows) != 1 {
-		return stopped
-	}
-	row := rows[0]
-	if s.action == "empty" || s.action == "nonempty" {
-		if row.Type != "dir" || row.Name != "folder" {
-			return stopped
-		}
-		path := prefix + "/folder"
-		routes["GET "+api+"list?path="+url.QueryEscape(path)] = "listing"
-		children, err := c.FilesList(s.mount, path)
-		if err != nil {
-			return stopped
-		}
-		if s.action == "empty" && len(children) != 0 {
-			return stopped
-		}
-		if s.action == "nonempty" && (len(children) != 1 || children[0].Name != "original" || children[0].Type != "file" ||
-			children[0].Size != 9 || children[0].Hash != digest("fixture-a")) {
-			return stopped
-		}
-		routes["DELETE "+api+"remove?"+url.Values{"path": {path}, "removeIfEmpty": {""}}.Encode()] = "remove-if-empty"
-		err = c.FilesDeleteWithOptions(s.mount, path, &sdk.DeleteOptions{RemoveIfEmpty: true})
-	} else {
-		hash := digest("fixture-a")
-		if row.Name != "original" || row.Type != "file" || row.Size != 9 || row.Hash != hash {
-			return stopped
-		}
-		if strings.HasPrefix(s.action, "deny-") {
-			hash = digest("fixture-b")
-		}
-		if strings.HasSuffix(s.action, "delete") {
-			path := prefix + "/original"
-			routes["DELETE "+api+"remove?"+url.Values{"path": {path}, "removeIfHash": {hash}}.Encode()] = "conditional-delete"
-			err = c.FilesDeleteWithOptions(s.mount, path, &sdk.DeleteOptions{RemoveIfHash: &hash})
-		} else {
-			routes["POST /content"+api+"put?"+url.Values{"path": {prefix}, "filename": {"original"}, "info": {"true"},
-				"overwriteIfHash": {hash}, "autorename": {"false"}}.Encode()] = "conditional-put"
-			var info *sdk.FileInfo
-			info, err = c.FilesPutWithOptions(s.mount, prefix, "original", strings.NewReader("fixture-b"), &sdk.PutOptions{OverwriteIfHash: &hash, NoRename: true})
-			if info == nil || info.Name != "original" || info.Hash != digest("fixture-b") {
-				return stopped
-			}
-		}
-	}
-	if err != nil || gate.writes != 1 || strings.HasPrefix(s.action, "deny-") || s.action == "nonempty" {
-		return stopped
-	}
-	fmt.Fprintln(out, "receipt only, independently reconcile before any other operation")
-	return nil
+	return conditional(c, s, api, prefix, routes, gate, rows, out)
 }
 
 func run() error {
@@ -231,7 +193,7 @@ func run() error {
 		fmt.Println(s.seal())
 		return nil
 	}
-	if grant == "" || grant != s.seal() {
+	if s.action != "read" || !authorized(s, next) {
 		return stopped
 	}
 	if os.Args[1] == "check" {
