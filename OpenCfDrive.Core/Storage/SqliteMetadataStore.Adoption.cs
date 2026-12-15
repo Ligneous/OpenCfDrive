@@ -26,7 +26,7 @@ internal interface IAdoptionTarget
     string Scope { get; }
     IRemoteInventory Inventory { get; }
     // Hold the verified object until the database transaction finishes.
-    Task<IDisposable> VerifyAsync(AdoptionEntry entry, AdoptionPhase phase, Action arm, CancellationToken token);
+    Task<IDisposable> VerifyAsync(AdoptionEntry entry, AdoptionPhase phase, Func<Task> arm, CancellationToken token);
 }
 
 public sealed partial class SqliteMetadataStore
@@ -149,10 +149,13 @@ public sealed partial class SqliteMetadataStore
             {
                 if (!await CurrentRemoteAsync(target.Inventory, entry, token) || !Current())
                     throw new IOException("Stale scope or remote.");
-                void Arm()
+                async Task Arm()
                 {
-                    if (phase != AdoptionPhase.Planned) return;
+                    // Hashing a large object can outlive the first listing.
+                    if (!await CurrentRemoteAsync(target.Inventory, entry, token)) throw new IOException("Drift.");
+                    token.ThrowIfCancellationRequested();
                     if (!Current()) throw ChangedPlan();
+                    if (phase != AdoptionPhase.Planned) return;
                     cmd.CommandText = "UPDATE AdoptionItem SET Phase=1 WHERE Ordinal=$n AND Phase=0";
                     if (cmd.ExecuteNonQuery() != 1) throw ChangedPlan();
                 }

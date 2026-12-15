@@ -15,7 +15,7 @@ public sealed class AdoptionPlanTests
         public Task<InventoryListing> ListAsync(string directory, CancellationToken token) =>
             Task.FromResult(new InventoryListing([new CloudItem
                 { Name = "a", Path = "a", Size = 3, Hash = Digest }], Complete));
-        public Task<IDisposable> VerifyAsync(AdoptionEntry entry, AdoptionPhase phase, Action arm, CancellationToken token)
+        public Task<IDisposable> VerifyAsync(AdoptionEntry entry, AdoptionPhase phase, Func<Task> arm, CancellationToken token)
             => throw new InvalidOperationException("Must not reach conversion.");
     }
 

@@ -99,10 +99,11 @@ public sealed partial class AdoptionContractTests
         public string Scope { get; set; } = "synthetic";
         public IRemoteInventory Inventory => catalog;
         public Func<Task>? Interrupt;
+        public Action<string>? AfterHash;
         public long BytesRead;
         public TimeSpan HashTime, ConvertTime;
 
-        public async Task<IDisposable> VerifyAsync(AdoptionEntry entry, AdoptionPhase phase, Action arm, CancellationToken token)
+        public async Task<IDisposable> VerifyAsync(AdoptionEntry entry, AdoptionPhase phase, Func<Task> arm, CancellationToken token)
         {
             if (!Probe.Hosted) throw new InvalidOperationException();
             var held = new Handles();
@@ -123,7 +124,7 @@ public sealed partial class AdoptionContractTests
                     if (current.Id != folder.Stamp.Id || current.Volume != folder.Stamp.Volume ||
                         current.Created != folder.Stamp.Created) throw new IOException();
                 }
-                if (entry.Directory) { arm(); return held; }
+                if (entry.Directory) { await arm(); return held; }
 
                 var metadata = held.Hold(LocalInventory.Open(path, false));
                 var state = lab._cloud.QueryState(path);
@@ -162,7 +163,8 @@ public sealed partial class AdoptionContractTests
                 if (!state.IsPlaceholder)
                 {
                     token.ThrowIfCancellationRequested();
-                    arm();
+                    AfterHash?.Invoke(entry.Path);
+                    await arm();
                     if (entry.Path == Probe.Name && Interrupt != null)
                     {
                         await Interrupt();
@@ -239,6 +241,7 @@ public sealed partial class AdoptionContractTests
     {
         remote.Put("nested", null);
         remote.Put("nested/empty", null);
+        Directory.CreateDirectory(Path.Combine(Root, "nested", "empty"));
         Seed(remote, "nested/résumé-🙂", Probe.Payload, "md5");
         Seed(remote, "zero", []);
         Seed(remote, "different", [1, 2]);
@@ -276,7 +279,7 @@ public sealed partial class AdoptionContractTests
     [Fact]
     public Task ChangedEvidenceNeverAdopts() => RunHostedAsync(remote =>
     {
-        foreach (var name in new[] { "same", "short", "replaced", "busy", "drift", "algorithm", "offline" })
+        foreach (var name in new[] { "same", "short", "replaced", "busy", "drift", "algorithm", "offline", "during" })
             Seed(remote, name, Probe.Payload);
         return Task.CompletedTask;
     }, async (remote, store, plan, target) =>
@@ -294,10 +297,17 @@ public sealed partial class AdoptionContractTests
         using var busy = File.Open(Local("busy"), FileMode.Open, FileAccess.Read, FileShare.None);
         remote.Put("drift", bytes);
         remote.Put("algorithm", Probe.Payload, "md5");
+        target.AfterHash = name =>
+        {
+            if (name != "during") return;
+            Assert.Throws<IOException>(() => File.WriteAllBytes(Local(name), bytes));
+            remote.Put(name, bytes);
+        };
         Assert.True(_cloud.ConvertToPlaceholder(Local("offline"), "offline"u8.ToArray(), true));
         Assert.True(_cloud.Dehydrate(Local("offline")));
         var result = await store.AdoptAsync(Root, plan.Approval, target, null, default);
-        Assert.Equal(7, result.Failed);
+        Assert.Equal(8, result.Failed);
+        Assert.Equal(Probe.Payload, File.ReadAllBytes(Local("during")));
         Assert.Equal(0, result.VerifiedBytes);
         Assert.Equal(0, store.Count());
         Assert.Equal(0, _conversions);
@@ -346,6 +356,37 @@ public sealed partial class AdoptionContractTests
             Assert.Equal(4, fresh.Count());
         }
         Assert.Equal(0, after.Requests);
+    });
+
+    [Fact]
+    public Task CommitSurvivesLostProgressAndParentChecksStayConservative() => RunHostedAsync(remote =>
+    {
+        Seed(remote, "entry", Probe.Payload);
+        return Task.CompletedTask;
+    }, async (_, store, plan, target) =>
+    {
+        using var connection = new Probe.Connection(Root);
+        await Assert.ThrowsAsync<IOException>(() => store.AdoptAsync(Root, plan.Approval, target,
+            _ => throw new IOException("Lost notification"), default));
+        var reopened = new SqliteMetadataStore(Db);
+        var result = await reopened.AdoptAsync(Root, plan.Approval, target, null, default);
+        Assert.Equal(1, result.Verified);
+        Assert.Equal(1, _conversions);
+        Assert.Equal(1, reopened.Count());
+
+        // Characterize the separate P0.2 settlement gate. A nested cloud
+        // directory cannot currently supply absence evidence.
+        var folder = Directory.CreateDirectory(Path.Combine(Root, "parent")).FullName;
+        var missing = typeof(SqliteMetadataStore).GetMethod("MissingFile", BindingFlags.Static | BindingFlags.NonPublic)!;
+        bool Missing(string name) => (bool)missing.Invoke(null, [Root,
+            new FileRecord { LocalPath = Path.GetFullPath(Path.Combine(Root, name)), RemotePath = name }])!;
+        Assert.NotNull(CloudPlaceholderService.RootIdentity(Root));
+        Assert.True(Missing("gone"));
+        Assert.True(Missing("parent/gone"));
+        Assert.True(_cloud.ConvertToPlaceholder(folder, CloudPlaceholderService.BuildFileIdentity("parent/"), true));
+        Assert.True(_cloud.QueryState(folder).IsPlaceholder);
+        Assert.False(Missing("parent/gone"));
+        Assert.Equal(0, connection.Requests);
     });
 
     [Fact]
