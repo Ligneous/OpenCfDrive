@@ -126,7 +126,7 @@ internal sealed class LocalInventory : IDisposable
         }
     }
 
-    private static SafeFileHandle Open(string path, bool directory)
+    internal static SafeFileHandle Open(string path, bool directory)
     {
         // FILE_READ_ATTRIBUTES for inventory, GENERIC_READ only for a verified hash candidate.
         var handle = CreateFileW(path, 0x80u,
@@ -137,7 +137,7 @@ internal sealed class LocalInventory : IDisposable
         throw new IOException("Cannot open safely.");
     }
 
-    private static Stamp Inspect(SafeFileHandle handle, bool directory)
+    internal static Stamp Inspect(SafeFileHandle handle, bool directory)
     {
         if (!GetFileInformationByHandle(handle, out var info) || !Safe(info.Attributes) ||
             info.Attributes.HasFlag(FileAttributes.Directory) != directory || (!directory && info.Links != 1))

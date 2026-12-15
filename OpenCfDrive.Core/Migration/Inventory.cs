@@ -21,7 +21,12 @@ public enum Finding { Identical, Different, LocalOnly, RemoteOnly, Conflict, Unk
 public sealed record PreflightRow(string? LocalPath, string? RemotePath, bool? LocalDirectory,
     bool? RemoteDirectory, long? LocalBytes, long? RemoteBytes, Finding Finding, string Reason,
     string? LocalHash = null, string? RemoteHash = null,
-    ContentEvidence Content = ContentEvidence.Unverified, ScopeEvidence Scope = ScopeEvidence.Incomplete);
+    ContentEvidence Content = ContentEvidence.Unverified, ScopeEvidence Scope = ScopeEvidence.Incomplete)
+{
+    // In-memory only. Exported reports cannot be replayed as adoption plans.
+    internal LocalInventory.Stamp? LocalStamp { get; init; }
+    internal DateTimeOffset? RemoteModified { get; init; }
+}
 
 public sealed record ScanProgress(string Directory, long Entries, long BytesHashed,
     long LocalFiles, long RemoteFiles, long LocalDirectories, long RemoteDirectories);

@@ -15,7 +15,7 @@ using OpenCfDrive.Tests.TestSupport;
 namespace OpenCfDrive.Tests;
 
 // Test-only single-writer experiment. No sync engine, production settings or live remote.
-public sealed class AdoptionContractTests
+public sealed partial class AdoptionContractTests
 {
     private readonly CloudPlaceholderService _cloud = new();
     private readonly Guid _id = Guid.NewGuid();
@@ -76,6 +76,7 @@ public sealed class AdoptionContractTests
             !identity.AsSpan().SequenceEqual(info.AsSpan(28, identity.Length)) ||
             BitConverter.ToInt64(info, 8) != id || BitConverter.ToInt32(info, 4) != 1 ||
             BitConverter.ToInt32(info, 0) != 0) return false;
+        if (length == 0) return true;
         long[] ranges = new long[128];
         Check(CfGetPlaceholderRangeInfo(file, 1, 0, length, ranges, 1024, out var returned));
         return returned == 16 && ranges[0] == 0 && ranges[1] == length;
@@ -292,12 +293,8 @@ public sealed class AdoptionContractTests
         Assert.Equal(0, after.Requests);
     }
 
-    [Fact]
-    public async Task PreserveBytesAcrossNativeConversionCrashRollbackAndReplay()
+    private long Register()
     {
-        Assert.True(Probe.Hosted);
-        Assert.False(Path.Exists(Folder));
-        Directory.CreateDirectory(Root);
         var registration = new CF_SYNC_REGISTRATION
         {
             StructSize = (uint)Marshal.SizeOf<CF_SYNC_REGISTRATION>(),
@@ -313,6 +310,16 @@ public sealed class AdoptionContractTests
         Assert.NotEqual(0, rootId);
         Check(CfApi.CfRegisterSyncRoot(Root, ref registration, ref policy,
             CF_REGISTER_FLAGS.CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT));
+        return rootId;
+    }
+
+    [Fact]
+    public async Task PreserveBytesAcrossNativeConversionCrashRollbackAndReplay()
+    {
+        Assert.True(Probe.Hosted);
+        Assert.False(Path.Exists(Folder));
+        Directory.CreateDirectory(Root);
+        var rootId = Register();
         try
         {
             using var listener = new HttpListener();

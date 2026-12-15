@@ -1007,7 +1007,7 @@ public sealed class UploadContractTests(ITestOutputHelper output)
         Assert.Equal("safe", RcloneTestEnvironment.GetFile(env.WebDavUrl, "safe"));
     }
 
-    private static async Task AddRemoteAsync(string rcUrl, string name, string url, string vendor = "owncloud")
+    internal static async Task AddRemoteAsync(string rcUrl, string name, string url, string vendor = "owncloud")
     {
         using var client = new HttpClient();
         var json = System.Text.Json.JsonSerializer.Serialize(new
