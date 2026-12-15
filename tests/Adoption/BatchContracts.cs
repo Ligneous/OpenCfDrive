@@ -390,19 +390,41 @@ public sealed partial class AdoptionContractTests
         Assert.Equal(1, _conversions);
         Assert.Equal(1, reopened.Count());
 
-        // Characterize the separate P0.2 settlement gate. A nested cloud
-        // directory cannot currently supply absence evidence.
+        // A foreign registration never supplies trusted directory evidence.
         var folder = Directory.CreateDirectory(Path.Combine(Root, "parent")).FullName;
-        var missing = typeof(SqliteMetadataStore).GetMethod("MissingFile", BindingFlags.Static | BindingFlags.NonPublic)!;
-        bool Missing(string name) => (bool)missing.Invoke(null, [Root,
-            new FileRecord { LocalPath = Path.GetFullPath(Path.Combine(Root, name)), RemotePath = name }])!;
+        bool Missing(string name) => store.MissingFile(Root,
+            new FileRecord { LocalPath = Path.GetFullPath(Path.Combine(Root, name)), RemotePath = name });
         Assert.NotNull(CloudPlaceholderService.RootIdentity(Root));
         Assert.True(Missing("gone"));
         Assert.True(Missing("parent/gone"));
         Assert.True(_cloud.ConvertToPlaceholder(folder, CloudPlaceholderService.BuildFileIdentity("parent/"), true));
         Assert.True(_cloud.QueryState(folder).IsPlaceholder);
         Assert.False(Missing("parent/gone"));
+        store.UpsertFile("parent/", folder, "parent/", _cloud.QueryState(folder).FileId, true, true, 0, null, true);
+        Assert.False(Missing("parent/gone"));
         Assert.Equal(0, connection.Requests);
+    });
+
+    [Fact]
+    public Task OwnedDirectoryRequiresMatchingParentReceipt() => RunHostedAsync(_ => Task.CompletedTask,
+        (_, store, _, _) =>
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(Root, "parent")).FullName;
+        Assert.True(new SyncRootRegistrar().RegisterWithDriverOnly(Root, Guid.NewGuid(),
+            CloudSyncEngine.RegistrationProvider).Success);
+        using var connection = new Probe.Connection(Root);
+        Assert.True(_cloud.ConvertToPlaceholder(folder, CloudPlaceholderService.BuildFileIdentity("parent/"), true));
+        var file = new FileRecord { RemotePath = "parent/gone", LocalPath = Path.Combine(folder, "gone") };
+        Assert.False(store.MissingFile(Root, file));
+        var id = _cloud.QueryState(folder).FileId;
+        store.UpsertFile("parent/", folder, "parent/", id + 1, true, true, 0, null, true);
+        Assert.False(store.MissingFile(Root, file));
+        store.UpsertFile("parent/", folder, "parent/", id, true, true, 0, null, true);
+        Assert.True(store.MissingFile(Root, file));
+        File.WriteAllText(file.LocalPath, "kept");
+        Assert.False(store.MissingFile(Root, file));
+        Assert.Equal(0, connection.Requests);
+        return Task.CompletedTask;
     });
 
     [Theory]

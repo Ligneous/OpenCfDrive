@@ -1,4 +1,8 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+using OpenCfDrive.Core.Migration;
 using Microsoft.Data.Sqlite;
 using OpenCfDrive.Core.CloudFiles;
 
@@ -43,22 +47,77 @@ public sealed class LocalPlanReview(SqliteMetadataStore store, string root, stri
 
 public sealed partial class SqliteMetadataStore
 {
-    private static bool MissingFile(string root, FileRecord file)
+    [DllImport("cldapi.dll", ExactSpelling = true)]
+    private static extern int CfGetPlaceholderInfo(SafeFileHandle handle, int infoClass,
+        [Out] byte[] buffer, uint length, out uint returned);
+
+    [DllImport("cldapi.dll", ExactSpelling = true)]
+    private static extern int CfGetSyncRootInfoByHandle(SafeFileHandle handle, int infoClass,
+        [Out] byte[] buffer, uint length, out uint returned);
+
+    // CF_SYNC_ROOT_STANDARD_INFO has two 256-WCHAR fields after the policy header.
+    private static bool ProviderMatches(SafeFileHandle parent, long rootId)
+    {
+        const int length = 28 + 2 * 256 * sizeof(char);
+        var b = new byte[8192];
+        if (CfGetSyncRootInfoByHandle(parent, 1, b, (uint)b.Length, out var n) < 0 ||
+            n < length + 4 || BitConverter.ToInt64(b) != rootId) return false;
+        var prefix = $"opencfdrive:{CloudSyncEngine.RegistrationProvider:D}:";
+        var size = BitConverter.ToInt32(b, length);
+        if (size != prefix.Length + 36 || n < length + 4 + size) return false;
+        var text = Encoding.UTF8.GetString(b, length + 4, size);
+        return text.StartsWith(prefix, StringComparison.Ordinal) &&
+            Guid.TryParseExact(text.AsSpan(prefix.Length), "D", out var id) && id != Guid.Empty;
+    }
+
+    internal bool MissingFile(string root, FileRecord file)
     {
         var parts = file.RemotePath.Split('/');
-        if (parts.Length == 0 || !parts.All(Migration.MigrationPreflight.ValidName)) return false;
-        var path = root;
-        foreach (var part in parts[..^1])
+        if (parts.Length == 0 || !parts.All(MigrationPreflight.ValidName)) return false;
+        var held = new List<SafeFileHandle>();
+        try
         {
-            path = Path.Combine(path, part);
-            if ((File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) !=
-                FileAttributes.Directory) return false;
+            var ancestor = Directory.GetParent(root);
+            if (ancestor == null) return false;
+            using var upper = new LocalInventory(ancestor.FullName, null);
+            using var top = LocalInventory.Open(root, true);
+            var bound = CloudPlaceholderService.RootIdentity(root);
+            if (bound == null) return false;
+            var cloud = new CloudPlaceholderService();
+            var rootId = cloud.QueryState(root).FileId;
+            var path = root;
+            var key = "";
+            foreach (var part in parts[..^1])
+            {
+                path = Path.Combine(path, part);
+                key += part + "/";
+                var handle = LocalInventory.Open(path, true);
+                held.Add(handle);
+                var attributes = File.GetAttributes(path);
+                if (!attributes.HasFlag(FileAttributes.Directory)) return false;
+                if (!attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
+                if (CloudPlaceholderService.RootIdentity(path) == null || rootId == 0) return false;
+                var row = GetByRemotePath(key);
+                if (row is not { IsDirectory: true, IsPlaceholder: true, InSync: true } ||
+                    row.FileId == 0 || row.LocalPath != path || row.RemotePath != key || row.FileIdentity != key ||
+                    !ProviderMatches(handle, rootId)) return false;
+                // CF_PLACEHOLDER_BASIC_INFO. Neither enumerate children nor open for data.
+                var b = new byte[8192];
+                var identity = CloudPlaceholderService.BuildFileIdentity(key);
+                if (CfGetPlaceholderInfo(handle, 0, b, (uint)b.Length, out var count) < 0 ||
+                    count < 28 + identity.Length || BitConverter.ToInt32(b, 4) != 1 ||
+                    BitConverter.ToInt64(b, 8) != row.FileId || BitConverter.ToInt64(b, 16) != rootId ||
+                    BitConverter.ToInt32(b, 24) != identity.Length ||
+                    !b.AsSpan(28, identity.Length).SequenceEqual(identity)) return false;
+            }
+            path = Path.Combine(path, parts[^1]);
+            if (!string.Equals(file.LocalPath, path, StringComparison.Ordinal)) return false;
+            try { File.GetAttributes(path); }
+            catch (FileNotFoundException) { return CloudPlaceholderService.RootIdentity(root) == bound; }
+            return false;
         }
-        path = Path.Combine(path, parts[^1]);
-        if (!string.Equals(file.LocalPath, path, StringComparison.Ordinal)) return false;
-        try { File.GetAttributes(path); }
-        catch (FileNotFoundException) { return true; }
-        return false;
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+        finally { foreach (var handle in held) handle.Dispose(); }
     }
 
     internal (PlanReview View, string? Snapshot) ReviewLocal(string root, string remote, string? config,
