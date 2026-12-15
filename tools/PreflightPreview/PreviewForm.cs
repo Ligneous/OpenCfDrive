@@ -102,6 +102,13 @@ internal sealed class PreviewForm : Form
             {
                 HeaderText = label, FillWeight = width, SortMode = DataGridViewColumnSortMode.NotSortable
             });
+        _grid.CellDoubleClick += (_, e) =>
+        {
+            if (e.RowIndex < 0 || _grid.Rows[e.RowIndex].Tag is not Finding finding) return;
+            MessageBox.Show(this, NextStep(finding) + "\nBoth versions stay unchanged. Scan again after resolving the issue.",
+                "Review this item", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        };
+        _grid.AccessibleDescription = "Double-click a finding for safe next steps.";
         Add(_grid, fill: true);
         Add(Bar((_pageInfo, 100), (_export, 0), (_previous, 0), (_next, 0)));
         Add(Bar((_outcome, 100), (_confirm, 0), (_sync, 0)));
@@ -388,6 +395,7 @@ internal sealed class PreviewForm : Form
         var rows = results.Rows.Select(row =>
         {
             var item = new DataGridViewRow();
+            item.Tag = row.Finding;
             item.CreateCells(_grid, Categories[(int)row.Finding], PathLabel(row.LocalPath), PathLabel(row.RemotePath),
                 row.Content, row.Scope, row.Reason.Replace('-', ' '));
             return item;
@@ -398,6 +406,16 @@ internal sealed class PreviewForm : Form
         _next.Enabled = _page < last;
         _pageInfo.Text = $"{results.Total:N0} matches   ·   Page {_page + 1} of {last + 1}";
     }
+
+    internal static string NextStep(Finding finding) => finding switch
+    {
+        Finding.LocalOnly => "Keep this copy. Check the remote scope. Upload requires a separate decision.",
+        Finding.RemoteOnly => "Keep the remote copy. Review placeholder creation separately.",
+        Finding.Different => "Preserve both versions independently and compare content before choosing.",
+        Finding.Conflict => "Check the spelling, case, Unicode and file type on both sides.",
+        Finding.Unknown => "Verify access, listing completeness and same-algorithm content evidence.",
+        _ => "Review the matched scope. A match does not start synchronization."
+    };
 
     private void Export()
     {

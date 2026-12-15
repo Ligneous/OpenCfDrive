@@ -150,7 +150,7 @@ public sealed partial class AdoptionContractTests
                         !lab.Resident(path, identity, id, entry.Stamp.Size)) throw new IOException();
                 }
                 else if (phase == AdoptionPhase.Committed || LocalInventory.Inspect(metadata, false) != entry.Stamp)
-                    throw new IOException();
+                    throw new IOException($"Unexpected local state at {phase}, flags {state.RawState:X}, attributes {state.RawAttributes:X}, tag {state.ReparseTag:X}.");
 
                 var input = held.Hold(File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read));
                 async Task VerifyBytes()
@@ -208,7 +208,7 @@ public sealed partial class AdoptionContractTests
     private TimeSpan _resumedWrites;
 
     private async Task RunHostedAsync(Func<Catalog, Task> setup,
-        Func<Catalog, SqliteMetadataStore, AdoptionPlan, NativeTarget, Task> exercise, bool revision = false)
+        Func<Catalog, SqliteMetadataStore, AdoptionPlan, NativeTarget, Task> exercise, bool revision = false, bool owned = false)
     {
         Assert.True(Probe.Hosted);
         Assert.False(Path.Exists(Folder));
@@ -223,7 +223,18 @@ public sealed partial class AdoptionContractTests
         var previewTime = timer.Elapsed;
         store.SaveAdoption(plan, plan.Approval);
         var target = new NativeTarget(this, source, plan);
-        var rootId = Register();
+        long rootId;
+        if (owned)
+        {
+            await using var template = new CloudSyncEngine(Root, "handoff:", remote.Address, Db);
+            var ids = template.RegistrationIds;
+            rootId = _cloud.QueryState(Root).FileId;
+            Assert.NotEqual(0, rootId);
+            Assert.False(SyncRootRegistrar.IsSyncRoot(Root));
+            Assert.True(new SyncRootRegistrar().RegisterWithDriverOnly(Root, ids.Root, ids.Provider,
+                allowUpdate: false).Success);
+        }
+        else rootId = Register();
         try
         {
             var memory = GC.GetTotalMemory(false);
@@ -535,7 +546,7 @@ public sealed partial class AdoptionContractTests
             Assert.Single(server.Uploads);
             Assert.Equal(original + "edit", RcloneTestEnvironment.GetFile(env.WebDavUrl, name));
             Assert.Equal(bytes.Length + 4, store.GetByRemotePath(name)!.Size);
-        });
+        }, owned: true);
     }
 
     [Fact]
@@ -617,20 +628,31 @@ public sealed partial class AdoptionContractTests
             return Task.CompletedTask;
         }, async (catalog, store, plan, target) =>
         {
-            CloudSyncEngine Reviewed() => new(Root, remote, env.RcUrl, Db)
+            CloudSyncEngine Reviewed(Probe.Connection? transition = null) => new(Root, remote, env.RcUrl, Db)
             {
-                ReviewedAdoption = new(plan.Approval, remote, env.RcUrl, target, Backend)
+                ReviewedAdoption = new(plan.Approval, remote, env.RcUrl, target, async token =>
+                {
+                    if (!await Backend(token)) return false;
+                    if (transition != null)
+                    {
+                        transition.Dispose();
+                        Assert.Equal(0, transition.Requests);
+                    }
+                    return true;
+                })
             };
             string Local(string name) => Path.Combine(Root, name);
             await using (var plain = new CloudSyncEngine(Root, remote, env.RcUrl, Db))
                 await Assert.ThrowsAnyAsync<IOException>(() => plain.InitializeAsync());
             await using (var pending = Reviewed())
                 await Assert.ThrowsAsync<InvalidOperationException>(() => pending.InitializeAsync());
-            using (var provider = new Probe.Connection(Root))
+            // Keep the conversion provider attached through the last local
+            // checks. Disconnect only at the verified boundary before normal sync.
+            using var transition = new Probe.Connection(Root);
             {
                 var result = await store.AdoptAsync(Root, plan.Approval, target, null, default);
                 Assert.Equal(2, result.Verified);
-                Assert.Equal(0, provider.Requests);
+                Assert.Equal(0, transition.Requests);
                 File.WriteAllText(Local("unplanned"), "extra");
                 await using var changed = Reviewed();
                 await Assert.ThrowsAsync<InvalidOperationException>(() => changed.InitializeAsync());
@@ -662,14 +684,38 @@ public sealed partial class AdoptionContractTests
                 Assert.True(store.GetByRemotePath(first)!.InSync);
                 Assert.True(engine.FoldersKeptCurrent >= 1, $"Root is not polled: {_cloud.QueryState(Root).RawState}");
             }
-            await using (var engine = Reviewed())
+            await using (var engine = Reviewed(transition))
             {
                 await Start(engine);
                 await using var duplicate = Reviewed();
                 await Assert.ThrowsAnyAsync<IOException>(() => duplicate.InitializeAsync());
             }
-            await using var restarted = Reviewed();
+            var before = target.BytesRead;
+            var assemblyPath = typeof(AdoptionContractTests).Assembly.Location;
+            using (var child = Process.Start(new ProcessStartInfo("dotnet")
+            {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
+                ArgumentList = { "exec", "--runtimeconfig", Path.ChangeExtension(assemblyPath, "runtimeconfig.json"),
+                    "--depsfile", Path.ChangeExtension(assemblyPath, "deps.json"), typeof(Probe).Assembly.Location }
+            })!)
+            {
+                child.StandardInput.WriteLine(_id.ToString("N"));
+                child.StandardInput.WriteLine(long.MinValue + 1);
+                child.StandardInput.WriteLine(_cloud.QueryState(Root).FileId);
+                child.StandardInput.WriteLine(env.RcPort);
+                child.StandardInput.WriteLine(plan.Approval);
+                await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(90));
+                Assert.Equal(0, child.ExitCode);
+            }
+            Assert.Empty(wire.DataMethods);
+            await using (var wrong = new CloudSyncEngine(Root, remote, env.RcUrl, Db)
+                { ActivatedAdoption = new(plan.Approval, "other", Backend) })
+                await Assert.ThrowsAsync<InvalidOperationException>(() => wrong.InitializeAsync());
+            await using var restarted = new CloudSyncEngine(Root, remote, env.RcUrl, Db)
+                { ActivatedAdoption = new(plan.Approval, target.Scope, Backend) };
             await Start(restarted);
+            Assert.Equal(before, target.BytesRead);
+            Assert.Equal(2, _conversions);
             var path = Local(first);
             void Pin(int mode)
             {
@@ -713,6 +759,6 @@ public sealed partial class AdoptionContractTests
             Assert.Equal("original-edited", File.ReadAllText(path));
             Assert.Equal(content, File.ReadAllBytes(Local(second)));
             Assert.Single(wire.Uploads);
-        });
+        }, owned: true);
     }
 }

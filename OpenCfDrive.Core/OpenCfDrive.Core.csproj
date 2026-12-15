@@ -8,7 +8,9 @@
   <ItemGroup>
     <InternalsVisibleTo Include="OpenCfDrive.Tests" />
     <InternalsVisibleTo Include="SyncCrashProbe" />
+    <InternalsVisibleTo Include="AdoptionProbe" Condition="'$(AdoptionLab)' == 'true'" />
     <InternalsVisibleTo Include="PreflightPreview" />
+    <InternalsVisibleTo Include="OpenCfDrive" Condition="'$(AdoptionLab)' == 'true'" />
   </ItemGroup>
 
   <ItemGroup>

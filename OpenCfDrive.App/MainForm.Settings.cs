@@ -108,6 +108,19 @@ internal sealed partial class MainForm
             "Where the drive appears in Explorer. Moving it, or choosing another remote, needs a new or empty folder; " +
             "the old one stays as an ordinary folder with the files already downloaded."));
 
+#if ADOPTION_LAB
+        var adoption = Theme.Button("Review an existing library (samples only)");
+        adoption.Click += (_, _) =>
+        {
+            if (MessageBox.Show(this, "Use temporary samples only? No selected settings, registration or sync changes.",
+                "Existing library", MessageBoxButtons.OKCancel, MessageBoxIcon.Information,
+                MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
+            using var wizard = new PreflightPreview.PreviewForm();
+            wizard.ShowDialog(this);
+        };
+        drive.AddIndented(Theme.ButtonRow(adoption));
+#endif
+
         // rclone: the program OpenCfDrive runs, or the rclone rcd the user runs.
         var rclone = new Card(3);
         var mode = new WrapRow();

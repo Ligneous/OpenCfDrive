@@ -29,6 +29,40 @@ public sealed class AdoptionPlanTests
     }
 
     [Fact]
+    public async Task OwnershipIsIndependentOfJournalAndTablesAreNotAnUnlockSwitch()
+    {
+        var temp = Directory.CreateTempSubdirectory();
+        var db = Path.Combine(temp.FullName, "local.db");
+        try
+        {
+            var root = temp.CreateSubdirectory("sample").FullName;
+            File.WriteAllText(Path.Combine(root, "a"), "abc");
+            using (SqliteMetadataStore.OwnRoot(root))
+                Assert.Throws<IOException>(() => SqliteMetadataStore.OwnRoot(root));
+            var remote = new Inventory();
+            var store = new SqliteMetadataStore(db);
+            store.Initialize();
+            var (plan, _) = await store.PreviewAdoptionAsync(root, remote.Scope, remote, default);
+            store.SaveAdoption(plan, plan.Approval);
+            Assert.Contains("Recorded 0 of 1", SqliteMetadataStore.AdoptionNotice(db));
+            Assert.Throws<InvalidOperationException>(() =>
+                store.CheckActivation(root, plan.Approval, remote.Scope, "fixture", true, default));
+            File.Delete(db + ".adoption-lock");
+            SqliteMetadataStore.Delete(db);
+            Assert.NotNull(SqliteMetadataStore.AdoptionNotice(db));
+            new SqliteMetadataStore(db).Initialize();
+            Assert.Throws<IOException>(() => SqliteMetadataStore.OpenPrimary(db, db + ".fallback", () => true));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => store.AdoptAsync(root, plan.Approval, remote, null, default));
+            Assert.Equal("abc", File.ReadAllText(Path.Combine(root, "a")));
+        }
+        finally
+        {
+            SqliteMetadataStore.Delete(db);
+            temp.Delete(true);
+        }
+    }
+
+    [Fact]
     public async Task SealIncludesExcludedRowsAndLateCollisionsBeyondPreview()
     {
         var temp = Directory.CreateTempSubdirectory();

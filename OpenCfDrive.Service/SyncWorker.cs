@@ -19,6 +19,7 @@ public sealed class SyncWorker(
     private ServiceControlServer? _control;
     private EffectiveSettings? _settings;
     private volatile LocalPlanReview? _review;
+    private volatile string? _adoptionNotice;
     private const string JournalHelp = "Keep sync stopped. Preserve the original database, WAL and .generation together. " +
         "Check permissions and remote settings. Do not delete or recreate a missing or mismatched marker.";
     private SyncRootStatus? _initialized;
@@ -79,13 +80,20 @@ public sealed class SyncWorker(
             pulse: BuildPulse,
             scheduledSync: () => _engine?.ScheduledSyncAsync() ?? Task.CompletedTask,
             transfers: cancellationToken => _engine?.GetTransfersAsync(cancellationToken) ?? Task.FromResult(TransferList.Empty),
-            review: (offset, ticket) => _review?.Check(offset, ticket) ?? new(JournalHelp, []));
+            review: (offset, ticket) => _review?.Check(offset, ticket) ?? new(_adoptionNotice ?? JournalHelp, []));
         _control.Start();
 
         // Never bypass an inaccessible journal by opening a blank one.
         // A held root still has a status pipe but starts no daemon or watcher.
         try
         {
+            if (SqliteMetadataStore.AdoptionNotice(dbPath) is { } notice)
+            {
+                _adoptionNotice = notice;
+                SetState((ServiceState.Failed, notice));
+                await WaitUntilStoppedAsync(stoppingToken).ConfigureAwait(false);
+                return;
+            }
             var store = SqliteMetadataStore.OpenPrimary(dbPath, SyncStatePaths.FallbackDatabasePath(syncRoot), () =>
             {
                 if (SyncRootRegistrar.IsSyncRoot(syncRoot)) return false;

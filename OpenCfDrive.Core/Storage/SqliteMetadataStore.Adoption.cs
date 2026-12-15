@@ -50,6 +50,7 @@ public sealed partial class SqliteMetadataStore
         var identity = CloudPlaceholderService.RootIdentity(root) ?? throw new IOException("Unknown root.");
         if (string.IsNullOrWhiteSpace(scope) || Count() != 0 || PendingHold() != null || GetPendingChanges().Count != 0)
             throw ChangedPlan();
+        using var owner = OwnRoot(root);
         using var witness = AcquireAdoption();
         var revision = (remote as IRevisionInventory)?.Revision;
         using var db = OpenGuard();
@@ -139,9 +140,11 @@ public sealed partial class SqliteMetadataStore
     {
         if (plan.Approval != approval || Count() != 0 || PendingHold() != null || GetPendingChanges().Count != 0)
             throw ChangedPlan();
+        using var lease = AcquireAdoption();
         using var db = OpenGuard();
         using var cmd = db.CreateCommand();
         if (Seal(cmd, plan.Header) != approval) throw ChangedPlan();
+        WriteOwner(approval);
         cmd.CommandText = "UPDATE Adoption SET Approved=1 WHERE Approval=$key AND Approved=0";
         cmd.Parameters.AddWithValue("$key", approval);
         if (cmd.ExecuteNonQuery() != 1) throw ChangedPlan();
@@ -229,6 +232,9 @@ public sealed partial class SqliteMetadataStore
     internal async Task<AdoptionProgress> AdoptAsync(string root, string approval, IAdoptionTarget target,
         Action<AdoptionProgress>? progress, CancellationToken token, FileStream? reviewLease = null)
     {
+        using var ownership = reviewLease == null ? OwnRoot(root) : null;
+        Owner(approval);
+        if (GetConfig("AdoptionActivated") != "") throw ChangedPlan();
         using var lease = reviewLease == null ? AcquireAdoption() : null;
         using var db = OpenGuard();
         using var cmd = db.CreateCommand();

@@ -86,6 +86,32 @@ public static class Probe
         }
     }
 
+#if ADOPTION_LAB
+    private static async Task<int> Reopen(string root, string db, int port, string approval)
+    {
+        const string remote = "handoff:";
+        string endpoint = $"http://127.0.0.1:{port}";
+        async Task<bool> Check(CancellationToken token)
+        {
+            using var rc = new OpenCfDrive.Core.Services.RcloneRcClient(endpoint);
+            var list = await rc.ListDirectoryAsync(remote, "", token);
+            return list.Count == 2 && list.All(x => !x.IsDirectory && x.Size == 8) &&
+                list.Any(x => x.Name == "first.txt") && list.Any(x => x.Name == "second.txt");
+        }
+        await using var engine = new CloudSyncEngine(root, remote, endpoint, db)
+        {
+            ActivatedAdoption = new(approval, "synthetic", Check)
+        };
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var status = await engine.InitializeAsync(timeout.Token);
+        if (!status.Registered || !status.Connected) return 10;
+        engine.StartWatcher();
+        engine.StartBackgroundSync();
+        await engine.SyncNowAsync().WaitAsync(timeout.Token);
+        return 0;
+    }
+#endif
+
     private static int ConvertOne()
     {
         if (!Hosted || !Console.IsInputRedirected ||
@@ -93,6 +119,18 @@ public static class Probe
             !long.TryParse(Console.ReadLine(), out var expected) || expected == 0) return 1;
 
         var folder = Folder(id);
+#if ADOPTION_LAB
+        if (expected == long.MinValue + 1)
+        {
+            var root = Path.Combine(folder, "drive");
+            if (File.GetAttributes(folder).HasFlag(FileAttributes.ReparsePoint) ||
+                !long.TryParse(Console.ReadLine(), out var rootId) || rootId == 0 ||
+                new CloudPlaceholderService().QueryState(root).FileId != rootId ||
+                !int.TryParse(Console.ReadLine(), out var port) || port is <= 1024 or > 65535 ||
+                Console.ReadLine() is not { Length: 64 } approval) return 9;
+            return Reopen(root, Path.Combine(folder, "state.db"), port, approval).GetAwaiter().GetResult();
+        }
+#endif
         if (expected == long.MinValue)
         {
             var root = Path.Combine(folder, "drive");

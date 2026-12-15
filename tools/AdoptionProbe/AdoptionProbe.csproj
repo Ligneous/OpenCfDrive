@@ -4,9 +4,10 @@
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <DefineConstants Condition="'$(AdoptionLab)' == 'true'">$(DefineConstants);ADOPTION_LAB</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="..\..\OpenCfDrive.Core\Interop\CfApi.cs" Link="CfApi.cs" />
+    <Compile Include="..\..\OpenCfDrive.Core\Interop\CfApi.cs" Link="CfApi.cs" Condition="'$(AdoptionLab)' != 'true'" />
     <ProjectReference Include="..\..\OpenCfDrive.Core\OpenCfDrive.Core.csproj" />
   </ItemGroup>
 </Project>

@@ -103,6 +103,7 @@ internal sealed class AdoptionSession : IDisposable
         Directory.Delete(_root, false);
         SqliteMetadataStore.Delete(_store.DbPath);
         File.Delete(_store.DbPath + ".adoption-lock");
+        File.Delete(_store.DbPath + ".adoption-owner");
         _work.Delete(false);
     }
 }
