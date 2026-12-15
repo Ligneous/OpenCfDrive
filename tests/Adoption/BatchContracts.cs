@@ -150,7 +150,7 @@ public sealed partial class AdoptionContractTests
                         !lab.Resident(path, identity, id, entry.Stamp.Size)) throw new IOException();
                 }
                 else if (phase == AdoptionPhase.Committed || LocalInventory.Inspect(metadata, false) != entry.Stamp)
-                    throw new IOException();
+                    throw new IOException($"Unexpected local state at {phase}, flags {state.RawState:X}, attributes {state.RawAttributes:X}, tag {state.ReparseTag:X}.");
 
                 var input = held.Hold(File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read));
                 async Task VerifyBytes()
@@ -524,7 +524,7 @@ public sealed partial class AdoptionContractTests
             Assert.Single(server.Uploads);
             Assert.Equal(original + "edit", RcloneTestEnvironment.GetFile(env.WebDavUrl, name));
             Assert.Equal(bytes.Length + 4, store.GetByRemotePath(name)!.Size);
-        });
+        }, owned: true);
     }
 
     [Fact]
@@ -606,20 +606,31 @@ public sealed partial class AdoptionContractTests
             return Task.CompletedTask;
         }, async (catalog, store, plan, target) =>
         {
-            CloudSyncEngine Reviewed() => new(Root, remote, env.RcUrl, Db)
+            CloudSyncEngine Reviewed(Probe.Connection? transition = null) => new(Root, remote, env.RcUrl, Db)
             {
-                ReviewedAdoption = new(plan.Approval, remote, env.RcUrl, target, Backend)
+                ReviewedAdoption = new(plan.Approval, remote, env.RcUrl, target, async token =>
+                {
+                    if (!await Backend(token)) return false;
+                    if (transition != null)
+                    {
+                        transition.Dispose();
+                        Assert.Equal(0, transition.Requests);
+                    }
+                    return true;
+                })
             };
             string Local(string name) => Path.Combine(Root, name);
             await using (var plain = new CloudSyncEngine(Root, remote, env.RcUrl, Db))
                 await Assert.ThrowsAnyAsync<IOException>(() => plain.InitializeAsync());
             await using (var pending = Reviewed())
                 await Assert.ThrowsAsync<InvalidOperationException>(() => pending.InitializeAsync());
-            using (var provider = new Probe.Connection(Root))
+            // Keep the conversion provider attached through the last local
+            // checks. Disconnect only at the verified boundary before normal sync.
+            using var transition = new Probe.Connection(Root);
             {
                 var result = await store.AdoptAsync(Root, plan.Approval, target, null, default);
                 Assert.Equal(2, result.Verified);
-                Assert.Equal(0, provider.Requests);
+                Assert.Equal(0, transition.Requests);
                 File.WriteAllText(Local("unplanned"), "extra");
                 await using var changed = Reviewed();
                 await Assert.ThrowsAsync<InvalidOperationException>(() => changed.InitializeAsync());
@@ -651,7 +662,7 @@ public sealed partial class AdoptionContractTests
                 Assert.True(store.GetByRemotePath(first)!.InSync);
                 Assert.True(engine.FoldersKeptCurrent >= 1, $"Root is not polled: {_cloud.QueryState(Root).RawState}");
             }
-            await using (var engine = Reviewed())
+            await using (var engine = Reviewed(transition))
             {
                 await Start(engine);
                 await using var duplicate = Reviewed();
