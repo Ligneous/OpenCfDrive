@@ -70,6 +70,8 @@ Keep RcloneInventory replay-only. Before opting in, independently trace the actu
 
 ## B-read
 
+The owner verified the archive, all six members and the [original commit](https://github.com/Ligneous/OpenCfDrive/commit/329c1c602a844e239b71393e0e1032fb8e0f07ba), ran the offline rehearsal and live read personally, and revoked the dedicated password. The collector obtained identity, mount and catalog metadata. After it exited, native rclone verified the projection locally. Both runs matched all 1,003 fixture files (12,021 bytes) with nine accepted loopback requests, no rejected requests and no file content requests. Both Stat replies were derived from the same listing. Timings cover local verification only. No direct rclone connection to the provider, independent object lookup, general completeness, snapshot, conditional write or production adoption guarantee follows.
+
 The credential-bearing collector and the loopback gateway are separate, sequential processes. There is no HTTP forwarding implementation. This experiment measures native decoding of a validated metadata projection. It cannot establish how a live single-object lookup or unrestricted rclone session would behave.
 
 1. The default collector build locks capture. The separately reviewed bread build requires an explicit scope, digest and private launcher authorization. The launcher holds the password briefly, feeds only the collector through an anonymous pipe and waits for process exit. No credentials in arguments, environment, files or traces. A trusted private host and launcher are required. Memory is not guaranteed erased. The scope digest is repeatable and not an access token.
