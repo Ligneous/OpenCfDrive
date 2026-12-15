@@ -59,9 +59,19 @@ jobs:
       - name: Verify pinned SDK requests against a loopback server
         working-directory: tools/KoofrContract
         run: |
+          # Exercise this exact native backend separately from the rolling E2E version.
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'readgate.zip'
+          $folder = Join-Path $env:RUNNER_TEMP 'readgate'
+          Invoke-WebRequest 'https://downloads.rclone.org/v1.76.1/rclone-v1.76.1-windows-amd64.zip' -OutFile $archive -MaximumRetryCount 2 -TimeoutSec 120
+          if ((Get-FileHash $archive).Hash -ne 'dd427474e0cdb8bf1461c742340c893f153ec7bede92e5c1c80659248ec1dfa8') { throw 'Unexpected archive' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $folder
+          $env:READGATE_RCLONE = Join-Path $folder 'rclone-v1.76.1-windows-amd64/rclone.exe'
           go test -mod=readonly -count=1 ./...
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -mod=readonly -count=1 -tags phasea ./cmd/accept
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -mod=readonly -count=1 -tags bread ./cmd/collect
 
       - name: Sum up the coverage
         if: always() && hashFiles('TestResults/**/coverage.cobertura.xml') != ''
