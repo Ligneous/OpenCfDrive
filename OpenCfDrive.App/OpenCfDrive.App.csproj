@@ -13,6 +13,13 @@
     <ApplicationVisualStyles>true</ApplicationVisualStyles>
   </PropertyGroup>
 
+  <PropertyGroup Condition="'$(AdoptionLab)' == 'true'">
+    <DefineConstants>$(DefineConstants);ADOPTION_LAB</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(AdoptionLab)' == 'true'">
+    <Compile Include="..\tools\PreflightPreview\AdoptionSession.cs;..\tools\PreflightPreview\PreviewForm.cs;..\tools\PreflightPreview\Samples.cs" LinkBase="Adoption" />
+  </ItemGroup>
+
   <!-- The GitHub repository (owner/name) whose releases the app updates from;
        installer\Build-Installer.ps1 passes it. A build without it does not update. -->
   <ItemGroup Condition="'$(UpdateRepository)' != ''">

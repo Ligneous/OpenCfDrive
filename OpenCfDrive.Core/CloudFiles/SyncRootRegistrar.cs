@@ -196,7 +196,7 @@ public sealed class SyncRootRegistrar
     internal RegistrationResult RegisterWithDriverOnly(
         string syncRootPath,
         Guid syncRootId,
-        Guid providerId)
+        Guid providerId, bool allowUpdate = true)
     {
         var identity = BuildIdentity(syncRootId, providerId);
         var identityPtr = Marshal.AllocHGlobal(identity.Length);
@@ -268,6 +268,10 @@ public sealed class SyncRootRegistrar
                 ref registration,
                 ref policies,
                 flags);
+
+            // First acquisition must never update an earlier registration.
+            if (!allowUpdate && !CfApi.Succeeded(hr))
+                return new RegistrationResult(false, hr, "Fresh registration refused. Verify ownership.");
 
             // A root that is already registered must be updated instead: a
             // plain CfRegisterSyncRoot returns ERROR_ALREADY_EXISTS when the
@@ -536,6 +540,22 @@ public sealed class SyncRootRegistrar
         return deleted;
     }
 
+
+    [DllImport("cldapi.dll", EntryPoint = "CfGetSyncRootInfoByPath", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int ReadRegistration(string path, uint infoClass, [Out] byte[] data, uint size, out uint returned);
+
+    internal static bool RegistrationMatches(string root, Guid rootId, Guid provider)
+    {
+        // CF_SYNC_ROOT_STANDARD_INFO, policy header followed by two WCHAR[256] fields.
+        var buffer = new byte[8192];
+        const int offset = 28 + 2 * 256 * sizeof(char);
+        var expected = BuildIdentity(rootId, provider);
+        var id = new CloudPlaceholderService().QueryState(root).FileId;
+        return id != 0 && ReadRegistration(root, 1, buffer, (uint)buffer.Length, out var used) >= 0 &&
+            used >= offset + 4 + expected.Length && BitConverter.ToInt64(buffer) == id &&
+            BitConverter.ToInt32(buffer, offset) == expected.Length &&
+            buffer.AsSpan(offset + 4, expected.Length).SequenceEqual(expected);
+    }
 
     private static byte[] BuildIdentity(Guid syncRootId, Guid providerId) =>
         Encoding.UTF8.GetBytes($"opencfdrive:{providerId:D}:{syncRootId:D}");

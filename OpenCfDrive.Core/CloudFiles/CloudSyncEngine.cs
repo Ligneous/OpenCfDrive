@@ -566,24 +566,45 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
     internal sealed record Handoff(string Approval, string Remote, string Endpoint, IAdoptionTarget Target,
         Func<CancellationToken, Task<bool>> VerifyBackend);
     internal Handoff? ReviewedAdoption { get; init; }
+    internal sealed record Continuation(string Approval, string Scope, Func<CancellationToken, Task<bool>> VerifyIdentity);
+    internal Continuation? ActivatedAdoption { get; init; }
+    internal (Guid Root, Guid Provider) RegistrationIds => (_syncRootId, ProviderId);
+    private EventWaitHandle? _rootOwner;
+    private string ActivationBinding() => SqliteMetadataStore.Evidence(new
+        { _syncRootPath, _remote, _rclone.BaseUrl, Config = ConfigStamp(), _syncRootId, ProviderId });
+
     private FileStream? _adoptionLease;
     private int _claimed;
 
     internal async Task AdmitAsync(CancellationToken token)
     {
-        if (ReviewedAdoption is not { } review)
+        if (KnownPath(_syncRootPath, directory: true))
+            _rootOwner ??= SqliteMetadataStore.OwnRoot(_syncRootPath);
+        var review = ReviewedAdoption;
+        var resume = ActivatedAdoption;
+        if (review == null && resume == null)
         {
             if (SqliteMetadataStore.HasAdoption(_store.DbPath)) throw new SyncHeldException();
             return;
         }
-        if (Interlocked.Exchange(ref _claimed, 1) != 0 || review.Remote != _remote ||
-            review.Endpoint != _rclone.BaseUrl || !SyncRootRegistrar.IsSyncRoot(_syncRootPath) ||
-            !SqliteMetadataStore.HasAdoption(_store.DbPath)) throw new SyncHeldException();
+        if (_rootOwner == null || _forceSimulation || Interlocked.Exchange(ref _claimed, 1) != 0 ||
+            (review != null && resume != null) || !SqliteMetadataStore.HasAdoption(_store.DbPath) ||
+            !SyncRootRegistrar.RegistrationMatches(_syncRootPath, _syncRootId, ProviderId))
+            throw new SyncHeldException();
         var lease = _store.AcquireAdoption();
         try
         {
-            await _store.CheckHandoffAsync(_syncRootPath, review.Approval, review.Target, lease, token);
-            if (!await review.VerifyBackend(token)) throw new SyncHeldException();
+            if (resume != null)
+            {
+                _store.CheckActivation(_syncRootPath, resume.Approval, resume.Scope, ActivationBinding(), false, token);
+                if (!await resume.VerifyIdentity(token)) throw new SyncHeldException();
+            }
+            else
+            {
+                if (review!.Remote != _remote || review.Endpoint != _rclone.BaseUrl) throw new SyncHeldException();
+                await _store.CheckHandoffAsync(_syncRootPath, review.Approval, review.Target, lease, token);
+                if (!await review.VerifyBackend(token)) throw new SyncHeldException();
+            }
             _adoptionLease = lease;
         }
         catch { lease.Dispose(); throw; }
@@ -600,6 +621,7 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         if (_store.PendingHold() != null) throw new SyncHeldException();
         await VerifyEndpointAsync(cancellationToken).ConfigureAwait(false);
         Directory.CreateDirectory(_syncRootPath);
+        _rootOwner ??= SqliteMetadataStore.OwnRoot(_syncRootPath);
         BindExecutionRoot();
         RequireHealthyScope();
         _transfers = new TransferLog(_store.GetTransfers(), KeepTransfer, removed: RemoveTransfer);
@@ -623,7 +645,9 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             var registration = _adoptionLease == null
                 ? _registrar.Register(_syncRootPath, _syncRootId, ProviderId)
-                : _registrar.RegisterWithDriverOnly(_syncRootPath, _syncRootId, ProviderId);
+                : SyncRootRegistrar.RegistrationMatches(_syncRootPath, _syncRootId, ProviderId)
+                    ? new SyncRootRegistrar.RegistrationResult(true, 0, "Verified existing registration.")
+                    : throw new SyncHeldException();
             registered = registration.Success;
             _log?.Invoke(registration.Message);
 
@@ -771,6 +795,13 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
         }
 
+        if (_adoptionLease != null)
+        {
+            if (!connected || !RootCurrent() ||
+                !SyncRootRegistrar.RegistrationMatches(_syncRootPath, _syncRootId, ProviderId)) throw new SyncHeldException();
+            if (ReviewedAdoption is { } initial)
+                _store.CheckActivation(_syncRootPath, initial.Approval, initial.Target.Scope, ActivationBinding(), true, cancellationToken);
+        }
         return new SyncRootStatus(
             support.IsSupported,
             support.Reason,
@@ -3923,6 +3954,8 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _itemStates.Dispose();
         _adoptionLease?.Dispose();
         _adoptionLease = null;
+        _rootOwner?.Dispose();
+        _rootOwner = null;
 
         // The drive stays registered: stopping the service (the app's Stop,
         // a restart to apply settings) is not removing the drive. Until the
