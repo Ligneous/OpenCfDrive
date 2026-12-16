@@ -660,9 +660,9 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 // Checked with a request for one name in the drive's top
                 // folder: never a listing, which can take long for a big
                 // folder however well the server answers.
-                var rc = _rc;
+                var backend = new Backends.RcloneBackend(_rc, _serve, _remote, Listing());
                 _server = new ServerConnection(
-                    cancellationToken => rc.CheckServerAsync(_remote, cancellationToken),
+                    cancellationToken => backend.CheckAsync(cancellationToken),
                     ServerConnection.CheckTimeout,
                     _log);
                 // Back online, a full run (Nextcloud runs a sync then too):
@@ -682,7 +682,7 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
                 _connection = new SyncRootConnection(
                     _store,
-                    _serve,
+                    backend,
                     _log,
                     localDelete: RecordNotifiedDelete,
                     localRename: (oldLocalPath, newLocalPath, remotePath, source) => _changes.Renamed(oldLocalPath, newLocalPath, remotePath, source),

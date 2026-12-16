@@ -109,7 +109,7 @@ internal sealed partial class MainForm
             "the old one stays as an ordinary folder with the files already downloaded."));
 
 #if ADOPTION_LAB
-        var adoption = Theme.Button("Review an existing library (samples only)");
+        var adoption = Theme.Button("Review sample library");
         adoption.Click += (_, _) =>
         {
             if (MessageBox.Show(this, "Use temporary samples only? No selected settings, registration or sync changes.",

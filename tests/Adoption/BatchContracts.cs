@@ -1,5 +1,6 @@
 extern alias preview;
 
+using NativeSample = preview::PreflightPreview.NativeSample;
 using KoofrSample = preview::PreflightPreview.KoofrSample;
 using System.Diagnostics;
 using System.Net;
@@ -297,6 +298,78 @@ public sealed partial class AdoptionContractTests
                     $"Batch lab | revision {revision} | latency {remote.Latency} | wire {remote.ReturnedBytes} | CPU ms {(Process.GetCurrentProcess().TotalProcessorTime - cpu).TotalMilliseconds:F1} | entries {plan.Header.Count} | scan bytes {preview.BytesHashed} | scan ms {previewTime.TotalMilliseconds:F1} | hash bytes {target.BytesRead} | hash ms {target.HashTime.TotalMilliseconds:F1} | conversions {_conversions} | native ms {target.ConvertTime.TotalMilliseconds:F1} | commit ms {(store.AdoptionWriteTime + _resumedWrites).TotalMilliseconds:F1} | total ms {timer.Elapsed.TotalMilliseconds:F1} | managed delta {GC.GetTotalMemory(false) - memory} | host peak {peak} | database bytes {disk} | metadata {remote.Metadata} | content {remote.Unexpected}");
                 File.AppendAllText(Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY")!, summary + Environment.NewLine);
             }
+        }
+        finally
+        {
+            Assert.Equal(rootId, _cloud.QueryState(Root).FileId);
+            Check(CfApi.CfUnregisterSyncRoot(Root));
+            SqliteMetadataStore.Delete(Db);
+            Directory.Delete(Folder, true);
+        }
+    }
+
+    [Fact]
+    public async Task NativeWithoutRcloneResumesThenFetchesFromTls()
+    {
+        Assert.True(Probe.Hosted);
+        Assert.False(Path.Exists(Folder));
+        Directory.CreateDirectory(Root);
+        string Local(string name) => Path.Combine(Root, name);
+        var files = NativeSample.Payloads().ToDictionary(p => p.Name, p => System.Text.Encoding.UTF8.GetBytes(p.Text));
+        foreach (var (name, bytes) in files) File.WriteAllBytes(Local(name), bytes);
+        await using var server = new NativeTlsFixture(files);
+        var backend = server.Connect();
+        using var source = new NativeSample(backend);
+        var store = new SqliteMetadataStore(Db);
+        store.Initialize();
+        var (plan, preview) = await store.PreviewAdoptionAsync(Root, source.Binding, source, default);
+        Assert.Equal(files.Values.Sum(b => b.LongLength), preview.BytesHashed);
+        Assert.Equal(0, plan.Excluded);
+        store.SaveAdoption(plan, plan.Approval);
+        var target = new NativeTarget(this, source, plan) { Scope = source.Binding };
+        var rootId = Register();
+        try
+        {
+            using var connection = new SyncRootConnection(store, backend);
+            Assert.True(connection.Connect(Root));
+            using var stop = new CancellationTokenSource();
+            var part = await store.AdoptAsync(Root, plan.Approval, target, p =>
+            {
+                if (p.Verified == 1) stop.Cancel();
+            }, stop.Token);
+            Assert.True(part.Cancelled);
+            Assert.Equal(1, part.Verified);
+            var reopened = new SqliteMetadataStore(Db);
+            var resumed = await reopened.AdoptAsync(Root, plan.Approval, target, null, default);
+            Assert.Equal(3, resumed.Verified);
+            Assert.Equal(0, resumed.Failed);
+            using var lease = reopened.AcquireAdoption();
+            await reopened.CheckHandoffAsync(Root, plan.Approval, target, lease, default);
+            Assert.Equal(3, _conversions);
+            Assert.Empty(reopened.GetPendingChanges());
+            foreach (var (name, bytes) in files)
+            {
+                Assert.False(_cloud.QueryState(Local(name)).Partial);
+                Assert.Equal(bytes, File.ReadAllBytes(Local(name)));
+            }
+            Assert.Equal(0, server.ContentRequests);
+            Assert.True(server.ListRequests > 0 && server.InfoRequests > 0);
+
+            // Explicit read exercise after handoff review. No scheduler or writer.
+            const string key = "original";
+            var pinned = await backend.StatAsync(key, default);
+            Assert.Equal("md5:" + Convert.ToHexStringLower(MD5.HashData(files[key])), pinned.Hash);
+            Assert.Equal(files[key].LongLength, pinned.Size);
+            Assert.Equal(KoofrSample.Time, pinned.ModifiedTime);
+            Assert.True(_cloud.Dehydrate(Local(key), pinned.Size));
+            Assert.True(_cloud.QueryState(Local(key)).Partial);
+            var read = await Task.Run(() => File.ReadAllBytes(Local(key))).WaitAsync(TimeSpan.FromSeconds(45));
+            Assert.Equal(files[key], read);
+            Assert.True(server.ContentRequests > 0);
+            Assert.Equal(pinned.Size, server.BytesServed);
+            Assert.Equal(0, server.Rejected);
+            Assert.False(_cloud.QueryState(Local(key)).Partial);
+            Assert.Empty(reopened.GetPendingChanges());
         }
         finally
         {

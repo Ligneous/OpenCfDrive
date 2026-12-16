@@ -9,7 +9,7 @@ namespace OpenCfDrive.Core.CloudFiles;
 
 /// <summary>
 /// Implements Pillar 3: connect to the sync root, receive FETCH_DATA callbacks
-/// and stream the requested byte range from rclone into the Windows filesystem
+/// and stream the requested byte range from the selected backend into the Windows filesystem
 /// through CfExecute.
 /// </summary>
 public sealed class SyncRootConnection : IDisposable
@@ -31,7 +31,7 @@ public sealed class SyncRootConnection : IDisposable
     private static readonly TimeSpan ProgressReportInterval = TimeSpan.FromMilliseconds(250);
 
     private readonly SqliteMetadataStore _store;
-    private readonly RcloneServeClient _serve;
+    private readonly Backends.IRangeSource _serve;
     private readonly Action<string>? _log;
 
     /// <summary>A download or listing that failed, for the user (see CloudSyncEngine.ProblemReported).</summary>
@@ -155,7 +155,7 @@ public sealed class SyncRootConnection : IDisposable
     /// </param>
     public SyncRootConnection(
         SqliteMetadataStore store,
-        RcloneServeClient serve,
+        Backends.IRangeSource serve,
         Action<string>? log = null,
         LocalDelete? localDelete = null,
         LocalRename? localRename = null,

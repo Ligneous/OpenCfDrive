@@ -19,6 +19,7 @@ internal sealed class AdoptionSession : IDisposable
     private readonly string _rootId;
     private bool _approved;
     private AdoptionPlan? _plan;
+    internal NativeSample? Native => _catalog as NativeSample;
     internal int Count => _plan?.Header.Count ?? 0;
     internal int Excluded => _plan?.Excluded ?? 0;
 
@@ -28,7 +29,13 @@ internal sealed class AdoptionSession : IDisposable
         _root = _work.CreateSubdirectory("sample").FullName;
         _rootId = CloudPlaceholderService.RootIdentity(_root) ?? throw new IOException();
         _scope = $"fixture/{library}/{folder}";
-        _catalog = folder == Folder.Koofr ? new KoofrSample() : new Samples.Catalog(folder);
+        _catalog = folder switch
+        {
+            Folder.Native => new NativeSample(),
+            Folder.Koofr => new KoofrSample(),
+            _ => new Samples.Catalog(folder)
+        };
+        if (_catalog is NativeSample native) _scope = native.Binding;
         if (_catalog is KoofrSample sample) _scope = sample.Binding;
         _store = new(Path.Combine(_work.FullName, "rehearsal.db"));
         _store.Initialize();
@@ -38,7 +45,11 @@ internal sealed class AdoptionSession : IDisposable
             _names.Add(name);
             output.Write(Encoding.UTF8.GetBytes(text));
         }
-        if (folder == Folder.Koofr)
+        if (folder == Folder.Native)
+        {
+            foreach (var (name, text) in NativeSample.Payloads()) Seed(name, text);
+        }
+        else if (folder == Folder.Koofr)
         {
             foreach (var (name, text) in KoofrSample.Payloads()) Seed(name, text);
         }
@@ -101,6 +112,7 @@ internal sealed class AdoptionSession : IDisposable
 
     public void Dispose()
     {
+        (_catalog as IDisposable)?.Dispose();
         if (CloudPlaceholderService.RootIdentity(_work.FullName) != _workId ||
             CloudPlaceholderService.RootIdentity(_root) != _rootId ||
             File.GetAttributes(_root).HasFlag(FileAttributes.ReparsePoint)) return;
