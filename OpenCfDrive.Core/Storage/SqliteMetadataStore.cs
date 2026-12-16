@@ -713,7 +713,7 @@ public sealed partial class SqliteMetadataStore
         command.ExecuteNonQuery();
         var state = transfer.State switch
         {
-            TransferState.Done => ActivityState.Succeeded,
+            TransferState.Done when !transfer.VerificationPending => ActivityState.Succeeded,
             TransferState.Failed => ActivityState.Failed,
             TransferState.Waiting => ActivityState.Waiting,
             _ => ActivityState.Unknown
@@ -722,7 +722,8 @@ public sealed partial class SqliteMetadataStore
         Append(command, transfer.OperationId ?? Guid.NewGuid().ToString("N"),
             transfer.Kind == TransferKind.Download ? ActivityKind.Download : ActivityKind.Upload,
             state, transfer.Path, size: transfer.Size >= 0 ? transfer.Size : null, transferred: transfer.Received,
-            reason: state == ActivityState.Succeeded ? null :
+            reason: transfer.VerificationPending ? "Upload verification pending" :
+                state == ActivityState.Succeeded ? null :
                 transfer.RetryAt != null ? "Retry scheduled" : "Check transfer status");
         tx.Commit();
     }

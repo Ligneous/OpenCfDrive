@@ -20,3 +20,7 @@ Only the separately compiled HostedNative target includes HostedCycle and the sh
 - The complete fixture has an independent expected set. Interrupt after one item, reopen the journal, resume and check resident identity, hashes and zero transferred bytes before handoff. Exercise one explicit release, check allocation, and read through the native callback. Retain the disposable data after unregistering only the owned root.
 
 Neither command is available in the desktop package. The lab worker does not replace the production SyncWorker or start ordinary sync. The installed compatibility client still exercises the existing service, queue and removal scenarios. A full installed native lifecycle with editable files, pin transitions, network mutation, separately enforced broker privileges and verified uninstall remains open. See [activity evidence](activity.md) and [bounded native sessions](native-range.md).
+
+## Regression notes
+
+The first hosted run on 30e037d caught a transfer state compatibility regression when the server refused verification after receiving an upload. Preserve the original completion assertion for transport and check the independent pending verification in history and in the tray after reopen. Cloud SFTP S18 also failed. The initial unseen folder request timed out offline. The service reported connectivity restored, but the recorder saw no second listing for that folder before the existing deadline. This does not identify the cause or establish that a later pass resolves it. Keep the original request and time budgets.

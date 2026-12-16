@@ -32,6 +32,22 @@ public sealed class ActivityHistoryTests : IDisposable
     }
 
     [Fact]
+    public void TransportCompletionDoesNotClaimVerificationEvenAfterRestart()
+    {
+        var log = new TransferLog(ended: t => _store.AddTransfer(t, TransferLog.Capacity));
+        var id = log.Begin(TransferKind.Upload, "sample", 5);
+        log.SentUnverified(id);
+        var reopened = new SqliteMetadataStore(_path);
+        foreach (var row in new[] { Assert.Single(log.Now().Recent), Assert.Single(reopened.GetTransfers()) })
+        {
+            Assert.Equal(TransferState.Done, row.State);
+            Assert.True(row.VerificationPending);
+            Assert.Equal("Verification pending", TransferListBox.Describe(row, row.Time));
+        }
+        Assert.Equal(ActivityState.Unknown, Assert.Single(reopened.Activities()).State);
+    }
+
+    [Fact]
     public void RepeatedUploadsAndDeletedNamesSurviveTheRecentWindow()
     {
         for (var i = 0; i < 72; ++i)

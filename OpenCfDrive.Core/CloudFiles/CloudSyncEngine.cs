@@ -3840,7 +3840,7 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 // Keep the local bytes. Do not mark in sync or dehydrate.
                 ReportProblem($"Could not read server metadata for '{relative}': {error.Message}");
                 RememberOwnUpload(localPath, relative, record, state, new CloudItem { Size = sent.Length });
-                _transfers.Unknown(transfer);
+                _transfers.SentUnverified(transfer);
                 _log?.Invoke($"Uploaded '{relative}' but server metadata remains unverified.");
                 return true;
             }

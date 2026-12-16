@@ -19,7 +19,6 @@ public enum TransferState
 
     /// <summary>Not sent yet: another program holds it open.</summary>
     Waiting,
-    Unknown,
 }
 
 /// <summary>One file on its way to or from the server, or that was lately.</summary>
@@ -49,6 +48,11 @@ public sealed record Transfer(
 
     [JsonIgnore]
     internal long? Received { get; init; }
+
+    // Done means bytes were sent. Preserve the independent verification
+    // outcome across both the existing IPC contract and the recent cache.
+    [JsonIgnore]
+    public bool VerificationPending => State == TransferState.Done && Problem != null;
 
     /// <summary>The file's name.</summary>
     [JsonIgnore]
@@ -146,7 +150,7 @@ public sealed class TransferLog
 
     public void Done(long id) => End(id, TransferState.Done, null);
 
-    public void Unknown(long id) => End(id, TransferState.Unknown, "Upload verification pending");
+    internal void SentUnverified(long id) => End(id, TransferState.Done, "Upload verification pending");
 
     public void Failed(long id, string problem) => End(id, TransferState.Failed, problem);
 

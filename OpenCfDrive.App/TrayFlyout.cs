@@ -549,7 +549,7 @@ internal sealed class TransferListBox : ListBox
                 return $"{(up ? "Uploading" : "Downloading")} {MainForm.FormatBytes(transfer.Size)}";
             case TransferState.Waiting:
                 return "Open in another program; it's sent once closed";
-            case TransferState.Unknown:
+            case TransferState.Done when transfer.VerificationPending:
                 return "Verification pending";
             case TransferState.Failed:
                 return transfer.Problem is { Length: > 0 } problem ? problem : up ? "Couldn't be uploaded" : "Couldn't be downloaded";
