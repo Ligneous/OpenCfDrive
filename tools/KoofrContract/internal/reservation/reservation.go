@@ -40,6 +40,7 @@ type record struct {
 	Pending  Plan
 	Total    Budget
 	Settled  Digest
+	Outcome  string `json:"outcome,omitempty"`
 }
 
 func hash(x any) Digest { b, _ := json.Marshal(x); return sha256.Sum256(b) }
