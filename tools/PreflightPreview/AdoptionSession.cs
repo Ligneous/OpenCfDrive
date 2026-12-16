@@ -19,6 +19,7 @@ internal sealed class AdoptionSession : IDisposable
     private readonly string _rootId;
     private bool _approved;
     private AdoptionPlan? _plan;
+    internal NativeSample? Native => _catalog as NativeSample;
     internal int Count => _plan?.Header.Count ?? 0;
     internal int Excluded => _plan?.Excluded ?? 0;
 

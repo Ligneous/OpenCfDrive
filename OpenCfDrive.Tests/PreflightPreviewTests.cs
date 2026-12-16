@@ -133,6 +133,12 @@ public sealed class PreflightPreviewTests
         Assert.Equal(3, controls.OfType<DataGridView>().Single().Rows.Count);
         await form.RehearseAsync();
         Assert.Contains(controls.OfType<Label>(), label => label.Text.Contains("Verified 3"));
+        Assert.Equal(fixture == 6, controls.OfType<Button>().Single(b => b.Text == "Read sample range").Enabled);
+        if (fixture == 6)
+        {
+            await form.ReadSampleAsync();
+            Assert.Contains(controls.OfType<Label>(), label => label.Text.Contains("4096 sample bytes"));
+        }
         Assert.Contains("blocked", form.ReviewMessage);
     });
 

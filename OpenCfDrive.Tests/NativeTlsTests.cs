@@ -191,6 +191,27 @@ public sealed class NativeTlsTests(ITestOutputHelper output)
         }
     }
 
+    [Fact]
+    public async Task NativeBatchAccountsForEveryRequestAndStillCannotProveAbsence()
+    {
+        var data = Enumerable.Range(0, 1024).ToDictionary(i => $"sample-{i}", i => BitConverter.GetBytes(i));
+        await using var server = new NativeTlsFixture(data);
+        using var backend = server.Connect();
+        var keys = data.Keys.Take(128).ToArray();
+        var timer = Stopwatch.StartNew();
+        var evidence = await backend.ProbeAsync("", keys, default);
+        Assert.Equal(keys, evidence.CheckedPaths);
+        Assert.False(evidence.Observed.Complete);
+        Assert.Equal(128, server.InfoRequests);
+        Assert.Equal(2, server.ListRequests);
+        Assert.Equal(130, server.Identities);
+        Assert.Equal(130, server.Mounts);
+        Assert.Equal(0, server.ContentRequests + server.Rejected);
+        await Assert.ThrowsAsync<IOException>(() => backend.ProbeAsync("", data.Keys.Take(129).ToArray(), default));
+        Assert.Equal(130, server.Identities);
+        output.WriteLine($"probe_128_ms={timer.Elapsed.TotalMilliseconds:F1} metadata_bytes={server.MetadataBytes}");
+    }
+
     [Theory]
     [InlineData(1024)]
     [InlineData(10000)]

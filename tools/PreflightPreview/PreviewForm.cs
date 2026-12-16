@@ -43,6 +43,7 @@ internal sealed class PreviewForm : Form
     private ReportStore? _store;
     private AdoptionSession? _session;
     private readonly Button _confirm = Theme.Button("Review adoption");
+    private readonly Button _read = Theme.Button("Read sample range");
     private readonly Button _sync = Theme.Button("Review sync start");
     private readonly Label _outcome = Theme.Text();
     private long _page;
@@ -111,7 +112,8 @@ internal sealed class PreviewForm : Form
         _grid.AccessibleDescription = "Double-click a finding for safe next steps.";
         Add(_grid, fill: true);
         Add(Bar((_pageInfo, 100), (_export, 0), (_previous, 0), (_next, 0)));
-        Add(Bar((_outcome, 100), (_confirm, 0), (_sync, 0)));
+        Add(Bar((_outcome, 100), (_confirm, 0), (_read, 0), (_sync, 0)));
+        _read.Click += async (_, _) => await ReadSampleAsync();
         _confirm.Click += async (_, _) =>
         {
             if (_session is not { } selected) return;
@@ -177,7 +179,7 @@ internal sealed class PreviewForm : Form
     private void ResetResults()
     {
         Interlocked.Increment(ref _request);
-        _export.Enabled = _confirm.Enabled = _sync.Enabled = false;
+        _export.Enabled = _read.Enabled = _confirm.Enabled = _sync.Enabled = false;
         _outcome.Text = "Choose a sample pair, then start the read-only scan.";
         _confirm.Text = "Review adoption";
         ReleaseSample();
@@ -269,12 +271,38 @@ internal sealed class PreviewForm : Form
     }
 
     internal string ReviewMessage { get; private set; } = "Sync blocked. Recheck the sample.";
+    internal async Task ReadSampleAsync()
+    {
+        if (!_read.Enabled || _active != null || _session?.Native is not { } sample) return;
+        using var stop = new CancellationTokenSource();
+        _active = stop;
+        _start.Enabled = _library.Enabled = _folder.Enabled = _confirm.Enabled = _sync.Enabled = _read.Enabled = false;
+        _cancel.Enabled = true;
+        try
+        {
+            await Task.Run(() => sample.CheckRangeAsync(stop.Token));
+            _status.Text = "Verified 4096 sample bytes at offset 123. No sync or file conversion.";
+            _read.Enabled = _sync.Enabled = true;
+        }
+        catch (Exception e) when (e is OperationCanceledException or IOException or InvalidOperationException or System.Net.Http.HttpRequestException)
+        {
+            _status.Text = "Read stopped. Recheck the sample before continuing.";
+        }
+        finally
+        {
+            _active = null;
+            _cancel.Enabled = false;
+            _start.Enabled = _library.Enabled = _folder.Enabled = _confirm.Enabled = true;
+            if (_closing) Close();
+        }
+    }
+
     internal async Task RehearseAsync()
     {
         if (_active != null || _session is not { } session) return;
         using var stop = new CancellationTokenSource();
         _active = stop;
-        _start.Enabled = _library.Enabled = _folder.Enabled = _confirm.Enabled = _sync.Enabled = false;
+        _start.Enabled = _library.Enabled = _folder.Enabled = _confirm.Enabled = _sync.Enabled = _read.Enabled = false;
         _cancel.Enabled = true;
         _busy.Maximum = session.Count;
         _busy.Value = 0;
@@ -296,6 +324,7 @@ internal sealed class PreviewForm : Form
             ReviewMessage = $"Excluded {session.Excluded:N0} findings. Failed {result.Failed:N0}. Sync remains blocked.\n" +
                 "Local-only files could upload. Remote-only files could create placeholders. Resolve differences and unknowns first. " +
                 "A fresh ownership check, all native receipts and separate approval are required.";
+            _read.Enabled = session.Native != null && result.Failed == 0 && result.Verified == session.Count;
             _sync.Enabled = true;
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)

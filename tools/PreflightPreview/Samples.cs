@@ -204,6 +204,21 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
         return new(result.Observed.Items, true);
     }
 
+    internal async Task CheckRangeAsync(CancellationToken token)
+    {
+        const string path = "original";
+        var bytes = Encoding.UTF8.GetBytes(Payloads().Single(p => p.Name == path).Text);
+        var item = await _backend.StatAsync(path, token);
+        if (item.Size != bytes.Length || item.ModifiedTime != KoofrSample.Time ||
+            item.Hash != "md5:" + Convert.ToHexStringLower(MD5.HashData(bytes))) throw new IOException();
+        var count = _backend.BytesReceived;
+        await using var response = await _backend.OpenRangeAsync(path, 123, 4096, token);
+        var page = new byte[4096];
+        await response.ReadExactlyAsync(page, token);
+        if (_backend.BytesReceived - count != page.Length || !page.AsSpan().SequenceEqual(bytes.AsSpan(123, page.Length)))
+            throw new IOException();
+    }
+
     public void Dispose() => _backend.Dispose();
 
     private sealed class Offline : NativeKoofrBackend.OfflineHandler
@@ -221,7 +236,15 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
                 hash = Convert.ToHexStringLower(MD5.HashData(Encoding.UTF8.GetBytes(p.Text)))
             }).ToArray();
             if (request.Method != HttpMethod.Get) throw new IOException();
-            object data = request.RequestUri!.PathAndQuery switch
+            if (request.RequestUri!.PathAndQuery == "/content" + mount + "/files/get?path=%2Fsample%2Fcatalog%2Foriginal" &&
+                request.Headers.Range?.ToString() == "bytes=123-4218")
+            {
+                var file = Encoding.UTF8.GetBytes(Payloads().Single(p => p.Name == "original").Text);
+                var block = new ByteArrayContent(file, 123, 4096);
+                block.Headers.ContentRange = new(123, 4218, file.Length);
+                return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.PartialContent) { Content = block });
+            }
+            object data = request.RequestUri.PathAndQuery switch
             {
                 "/api/v2/user" => new { id = "sample" },
                 mount => new { id = "native", origin = "hosted", type = "device", owner = new { id = "sample" },
