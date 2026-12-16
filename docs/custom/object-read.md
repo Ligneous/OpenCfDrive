@@ -20,3 +20,15 @@ Only fixed GETs, no bodies, redirects, proxy inheritance, connection reuse, auto
 ## Reproduction
 
 With an independently verified Go 1.27.5 Windows amd64 toolchain and the pinned module cache, use PowerShell 7.4+ and the reviewed checkout. Run `scripts/custom/Build-KoofrObjectRead.ps1 -Revision <full-commit>`. Compare the ZIP and each member against an independent build. Extract into a fresh private directory outside synchronization. Invoke the packaged launcher without arguments for offline verification. Run both `go test -mod=readonly ./cmd/objectread` and `go test -mod=readonly -tags objectread ./cmd/objectread` from the Go module for TLS tests. Do not publish the private package or evidence.
+
+## Owner observation and four-request diagnostic
+
+The owner verified the package from `7ae6402ce64627d4b59d477f764e5c979ff3caf2`. Offline checks passed. The live run passed identity, mount and the known 1,003-member catalog. The empty file returned HTTP 200 but failed strict object evidence checks. The tool stopped before reading the second object or repeating the listing. There were no content requests or writes. The owner revoked the temporary credential. The failed field is unknown. This was a partial run and did not validate FilesInfo for adoption.
+
+Build with `-EmptyDiagnostic` and test with `-tags objectdiag` for the separate Empty-info package. It fixes the sequence to steps 1 through 4 and uses a distinct scope and confirmation. Run the packaged launcher without arguments to rehearse offline. Any real run needs separate authorization, independent identity checks and a fresh dedicated password. Revoke it immediately, even on failure. A matching diagnostic cannot complete the six-request contract.
+
+For each of the six checked fields, the diagnostic emits only a fixed field label, JSON kind (including missing or null), type check, comparison with the listing and reason. A listing path may be unavailable. The independent path must still equal the exact bound target. Case-only hash drift, alternate path forms and possible seconds precision remain failures. No supplied field is repaired from the request. A malformed or ambiguous response stops before comparison. Keep raw results and all scope values private. Request binding and observed parent membership could contribute to a future protected object review, but neither supplies a missing server identity, an immutable version or authority to sync.
+
+## Separate future content check
+
+No content route exists here. A later, independently authorized tool could bracket one two-byte range of the known nine-byte original sample with strict object observations. Require 206, exact Content-Range (bytes 1-2/9), two bytes, no encoding, no redirects and identical observed versions. Reject a 200 response before reading the body. Limit reads to the expected bytes plus one overflow sentinel and compare against the fixed sample. A server could transmit more before cancellation. Test rejection, truncation, surplus, version drift and cancellation with synthetic responses before any live review. A matching slice does not prove general range support or immutable versions.
