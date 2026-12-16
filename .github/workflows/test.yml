@@ -49,6 +49,11 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             [xml]$result = Get-Content (Get-ChildItem native-check -Filter *.trx).FullName -Raw
             if ($result.TestRun.ResultSummary.Counters.passed -ne 3) { throw 'Missing native assertions' }
+            $out = Join-Path $env:RUNNER_TEMP 'native-desktop'
+            dotnet publish OpenCfDrive.App/OpenCfDrive.App.csproj --artifacts-path "$out/build" -o "$out/app" -p:AdoptionLab=true -p:NativeDesktopLab=true -p:HostedNative=true
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $desktop = Start-Process "$out/app/OpenCfDriveNativeLab.exe" -ArgumentList '--verify-hosted' -WindowStyle Hidden -PassThru
+            if (!$desktop.WaitForExit(120000) -or $desktop.ExitCode -ne 0) { throw "Native desktop failed at step $($desktop.ExitCode)" }
             if ((Get-Event -SourceIdentifier NativeLab -ErrorAction SilentlyContinue) -or (Test-Path $env:RCLONE_CONFIG)) { throw 'Unexpected rclone activity' }
           } finally {
             Unregister-Event -SourceIdentifier NativeLab

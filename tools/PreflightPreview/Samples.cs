@@ -178,6 +178,7 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
 {
     private readonly NativeKoofrBackend _backend;
     internal string Binding => _backend.Identity.ScopeDigest;
+    internal NativeKoofrBackend Backend => _backend;
     internal static (string Name, string Text)[] Payloads() =>
         [("empty", ""), ("original", new string('x', 65536)), ("résumé.txt", "example")];
 
@@ -237,11 +238,12 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
             }).ToArray();
             if (request.Method != HttpMethod.Get) throw new IOException();
             if (request.RequestUri!.PathAndQuery == "/content" + mount + "/files/get?path=%2Fsample%2Fcatalog%2Foriginal" &&
-                request.Headers.Range?.ToString() == "bytes=123-4218")
+                request.Headers.Range is { Unit: "bytes", Ranges.Count: 1 } range &&
+                range.Ranges.Single() is { From: long from, To: long to } && from >= 0 && from <= to && to < 65536)
             {
                 var file = Encoding.UTF8.GetBytes(Payloads().Single(p => p.Name == "original").Text);
-                var block = new ByteArrayContent(file, 123, 4096);
-                block.Headers.ContentRange = new(123, 4218, file.Length);
+                var block = new ByteArrayContent(file, (int)from, (int)(to - from + 1));
+                block.Headers.ContentRange = new(from, to, file.Length);
                 return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.PartialContent) { Content = block });
             }
             object data = request.RequestUri.PathAndQuery switch

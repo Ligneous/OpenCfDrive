@@ -35,4 +35,22 @@
     <ProjectReference Include="..\OpenCfDrive.Core\OpenCfDrive.Core.csproj" />
     <EmbeddedResource Include="..\assets\opencfdrive.ico" LogicalName="OpenCfDrive.ico" />
   </ItemGroup>
+  <!-- Distinct startup object. Normal builds never compile the desktop worker. -->
+  <PropertyGroup Condition="'$(NativeDesktopLab)' == 'true' and '$(AdoptionLab)' == 'true'">
+    <AssemblyName>OpenCfDriveNativeLab</AssemblyName>
+    <StartupObject>OpenCfDrive.App.NativeDesktop</StartupObject>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(NativeDesktopLab)' == 'true' and '$(AdoptionLab)' == 'true'">
+    <Compile Include="../tools/NativeDesktop/Desktop.cs;../tools/NativeDesktop/Worker.cs;../tools/NativeDesktop/SyntheticWriter.cs" />
+  </ItemGroup>
+  <PropertyGroup Condition="'$(HostedNative)' == 'true'">
+    <DefineConstants>$(DefineConstants);HOSTED_NATIVE</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(NativeDesktopLab)' == 'true' and '$(HostedNative)' == 'true'">
+    <Compile Include="../tools/NativeDesktop/Hosted*.cs" />
+  </ItemGroup>
+  <Target Name="CheckNativeDesktop" BeforeTargets="PrepareForBuild"
+          Condition="'$(NativeDesktopLab)' == 'true' and '$(AdoptionLab)' != 'true'">
+    <Error Text="The desktop lab requires AdoptionLab." />
+  </Target>
 </Project>

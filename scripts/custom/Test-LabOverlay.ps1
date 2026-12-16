@@ -3,7 +3,8 @@
 [CmdletBinding()]
 param(
     [string]$Revision = 'HEAD',
-    [switch]$KeepBuild
+    [switch]$KeepBuild,
+    [switch]$NativeDesktop
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -85,6 +86,22 @@ try {
         dotnet build "$src/OpenCfDrive.slnx" @properties 2>&1 | Tee-Object "$run/build.log"
         dotnet test "$src/tests/CustomIdentity/CustomIdentity.csproj" @properties --logger trx --results-directory $run 2>&1 |
             Tee-Object "$run/identity.log"
+        if ($NativeDesktop) {
+            $out = Join-Path $run 'desktop'
+            dotnet publish "$src/OpenCfDrive.App/OpenCfDrive.App.csproj" -c Release -o $out `
+                -p:OpenCfDriveCustom=true -p:AdoptionLab=true -p:NativeDesktopLab=true -p:HostedNative=false
+            if (!(Test-Path -LiteralPath "$out/OpenCfDriveNativeLab.exe") -or
+                @(Get-ChildItem -LiteralPath $out -Recurse -Filter '*.exe').Count -ne 1) {
+                throw 'Unexpected desktop identity.'
+            }
+            Set-Content -LiteralPath "$out/COMMIT" -Value $commit -Encoding ascii
+            $files = Get-ChildItem -LiteralPath $out -Recurse -File
+            $files | ForEach-Object {
+                $name = [IO.Path]::GetRelativePath($out, $_.FullName)
+                "$((Get-FileHash -LiteralPath $_.FullName).Hash)  $name"
+            } | Set-Content -LiteralPath "$run/SHA256SUMS" -Encoding utf8
+            Write-Host "Native desktop package in $relative/desktop"
+        }
     } finally {
         if (!$KeepBuild) {
             $target = Get-Item -LiteralPath $temp -Force
