@@ -36,7 +36,7 @@ internal sealed class NativeTlsFixture : IAsyncDisposable
     internal int Peak => Volatile.Read(ref _peak);
     internal TaskCompletionSource Holding { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    internal int HoldUntil;
+    internal int HoldUntil, Connections;
     internal string Fault = "";
 
     internal NativeTlsFixture(Dictionary<string, byte[]> files)
@@ -49,7 +49,8 @@ internal sealed class NativeTlsFixture : IAsyncDisposable
         _server = ListenAsync(_stop.Token);
     }
 
-    internal NativeKoofrBackend Connect(bool validAuth = true)
+    internal NativeKoofrBackend Connect(bool validAuth = true, bool shareProbeIdentity = true, Func<bool>? valid = null,
+        long scratchBudget = 512L << 20)
     {
         var handler = new SocketsHttpHandler
         {
@@ -85,7 +86,8 @@ internal sealed class NativeTlsFixture : IAsyncDisposable
             }
         };
         return new NativeKoofrBackend(handler, _origin, Scope,
-            () => new AuthenticationHeaderValue("Basic", validAuth ? Basic : Convert.ToBase64String("sample.invalid:other"u8)));
+            () => new AuthenticationHeaderValue("Basic", (valid?.Invoke() ?? validAuth)
+                ? Basic : Convert.ToBase64String("sample.invalid:other"u8)), shareProbeIdentity, scratchBudget);
     }
 
     private static (X509Certificate2, X509Certificate2) Certificates()
@@ -127,86 +129,101 @@ internal sealed class NativeTlsFixture : IAsyncDisposable
         using (var tls = new SslStream(client.GetStream()))
         try
         {
+            client.NoDelay = true;
             await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificate = _leaf }, token);
             using var reader = new StreamReader(tls, Encoding.ASCII, leaveOpen: true);
-            var line = (await reader.ReadLineAsync(token))?.Split(' ');
-            var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            while (await reader.ReadLineAsync(token) is { Length: > 0 } header)
+            Interlocked.Increment(ref Connections);
+            while (await reader.ReadLineAsync(token) is string start)
             {
-                var parts = header.Split(':', 2);
-                if (parts.Length != 2 || !headers.TryAdd(parts[0], parts[1].Trim())) throw new InvalidDataException();
+                if (!await Respond(start, reader, tls, token)) break;
             }
-
-            async Task Reply(string code, byte[] body, string extra = "", bool content = false)
-            {
-                var type = content ? "application/octet-stream" : "application/json";
-                var wire = $"HTTP/1.1 {code}\r\nContent-Type: {type}\r\nContent-Length: {body.Length}\r\n{extra}Connection: close\r\n\r\n";
-                await tls.WriteAsync(Encoding.ASCII.GetBytes(wire), token);
-                if (content && Fault == "truncated") body = body[..^1];
-                if (content) Interlocked.Add(ref BytesServed, body.Length);
-                else Interlocked.Add(ref MetadataBytes, body.Length);
-                await tls.WriteAsync(body, token);
-            }
-
-            if (line is not ["GET", var target, "HTTP/1.1"] || headers.GetValueOrDefault("Host") != _origin.Authority ||
-                headers.ContainsKey("Transfer-Encoding") || headers.GetValueOrDefault("Content-Length", "0") != "0" ||
-                headers.GetValueOrDefault("Authorization") != "Basic " + Basic)
-            {
-                Interlocked.Increment(ref Rejected);
-                await Reply("401 Unauthorized", []);
-                return;
-            }
-
-            var route = target.Split('?', 2)[0];
-            if (route == "/content" + Mount + "/files/get" && _paths.TryGetValue(target[route.Length..], out var path) &&
-                RangeHeaderValue.TryParse(headers.GetValueOrDefault("Range"), out var range) &&
-                range.Unit == "bytes" && range.Ranges.Single() is { From: long first, To: long last } &&
-                first >= 0 && first <= last && last < _files[path].Length)
-            {
-                Interlocked.Increment(ref ContentRequests);
-                var active = Interlocked.Increment(ref _active);
-                lock (_connections) _peak = Math.Max(_peak, active);
-                try
-                {
-                    if (HoldUntil > 0)
-                    {
-                        if (active >= HoldUntil) Holding.TrySetResult();
-                        await Release.Task.WaitAsync(token);
-                    }
-                    var file = _files[path];
-                    if (Fault == "ignored") await Reply("200 OK", file, content: true);
-                    else
-                    {
-                        var body = file[(int)first..((int)last + 1)];
-                        var exact = $"Content-Range: bytes {first}-{last}/{file.Length}\r\n";
-                        var extra = Fault switch
-                        {
-                            "start" => $"Content-Range: bytes {first - 1}-{last}/{file.Length}\r\n",
-                            "end" => $"Content-Range: bytes {first}-{last + 1}/{file.Length}\r\n",
-                            "total" => $"Content-Range: bytes {first}-{last}/{file.Length + 1}\r\n",
-                            "absent" => "",
-                            "compressed" => exact + "Content-Encoding: gzip\r\n",
-                            _ => exact
-                        };
-                        if (Fault == "length") body = body[..^1];
-                        await Reply("206 Partial Content", body, extra, true);
-                    }
-                }
-                finally { Interlocked.Decrement(ref _active); }
-                return;
-            }
-
-            if (!headers.ContainsKey("Range") && Metadata(route, target) is string json)
-            {
-                if (Fault == "redirect") await Reply("302 Found", [], "Location: /forbidden\r\n");
-                else await Reply("200 OK", Encoding.UTF8.GetBytes(json));
-                return;
-            }
-            Interlocked.Increment(ref Rejected);
-            await Reply("403 Forbidden", []);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (IOException) { /* The reader may reject a response before its body arrives. */ }
+    }
+
+    private async Task<bool> Respond(string start, StreamReader reader, SslStream tls, CancellationToken token)
+    {
+        var line = start.Split(' ');
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        while (await reader.ReadLineAsync(token) is { Length: > 0 } header)
+        {
+            var parts = header.Split(':', 2);
+            if (parts.Length != 2 || !headers.TryAdd(parts[0], parts[1].Trim())) throw new InvalidDataException();
+        }
+
+        bool close = headers.GetValueOrDefault("Connection") == "close";
+        async Task Reply(string code, byte[] body, string extra = "", bool content = false)
+        {
+            var type = content ? "application/octet-stream" : "application/json";
+            var wire = $"HTTP/1.1 {code}\r\nContent-Type: {type}\r\nContent-Length: {body.Length}\r\n{extra}Connection: {(close ? "close" : "keep-alive")}\r\n\r\n";
+            await tls.WriteAsync(Encoding.ASCII.GetBytes(wire), token);
+            if (content && Fault == "truncated") body = body[..^1];
+            if (content) Interlocked.Add(ref BytesServed, body.Length);
+            else Interlocked.Add(ref MetadataBytes, body.Length);
+            await tls.WriteAsync(body, token);
+        }
+
+        if (line is not ["GET", var target, "HTTP/1.1"] || headers.GetValueOrDefault("Host") != _origin.Authority ||
+            headers.ContainsKey("Transfer-Encoding") || headers.GetValueOrDefault("Content-Length", "0") != "0" ||
+            headers.GetValueOrDefault("Authorization") != "Basic " + Basic)
+        {
+            Interlocked.Increment(ref Rejected);
+            await Reply("401 Unauthorized", []);
+            return false;
+        }
+
+        var route = target.Split('?', 2)[0];
+        if (route == "/content" + Mount + "/files/get" && _paths.TryGetValue(target[route.Length..], out var path) &&
+            RangeHeaderValue.TryParse(headers.GetValueOrDefault("Range"), out var range) &&
+            range.Unit == "bytes" && range.Ranges.Single() is { From: long first, To: long last } &&
+            first >= 0 && first <= last && last < _files[path].Length)
+        {
+            Interlocked.Increment(ref ContentRequests);
+            var active = Interlocked.Increment(ref _active);
+            lock (_connections) _peak = Math.Max(_peak, active);
+            try
+            {
+                if (HoldUntil > 0)
+                {
+                    if (active >= HoldUntil) Holding.TrySetResult();
+                    await Release.Task.WaitAsync(token);
+                }
+                var file = _files[path];
+                if (Fault == "ignored") await Reply("200 OK", file, content: true);
+                else
+                {
+                    var body = file[(int)first..((int)last + 1)];
+                    var exact = $"Content-Range: bytes {first}-{last}/{file.Length}\r\n";
+                    var extra = Fault switch
+                    {
+                        "start" => $"Content-Range: bytes {first - 1}-{last}/{file.Length}\r\n",
+                        "end" => $"Content-Range: bytes {first}-{last + 1}/{file.Length}\r\n",
+                        "total" => $"Content-Range: bytes {first}-{last}/{file.Length + 1}\r\n",
+                        "absent" => "",
+                        "compressed" => exact + "Content-Encoding: gzip\r\n",
+                        _ => exact
+                    };
+                    if (Fault == "length") body = body[..^1];
+                    if (Fault == "extra") body = [.. body, 0];
+                    if (Fault == "corrupt") body[0] ^= 1;
+                    await Reply("206 Partial Content", body, extra, true);
+                }
+            }
+            finally { Interlocked.Decrement(ref _active); }
+            return false;
+        }
+
+        if (!headers.ContainsKey("Range") && Metadata(route, target) is string json)
+        {
+            if (Fault == "redirect") await Reply("302 Found", [], "Location: /forbidden\r\n");
+            else if (Fault == "revoked" && InfoRequests > 0) await Reply("403 Forbidden", []);
+            else await Reply("200 OK", Encoding.UTF8.GetBytes(json));
+            return !close && !(Fault == "disconnect" && ListRequests > 0);
+        }
+        Interlocked.Increment(ref Rejected);
+        await Reply("403 Forbidden", []);
+        return false;
     }
 
     private string? Metadata(string route, string target)
@@ -225,7 +242,7 @@ internal sealed class NativeTlsFixture : IAsyncDisposable
                 type = Fault == "type" ? "external" : "device",
                 origin = Fault == "origin" ? "external" : "hosted",
                 online = Fault != "offline", isPrimary = Fault != "secondary", isShared = Fault == "shared",
-                owner = new { id = Fault == "owner" ? "other" : "sample" }, permissions = new { READ = Fault != "denied" }
+                owner = new { id = Fault == "owner" ? "other" : "sample" }, permissions = new { READ = Fault != "denied" && !(Fault == "lost" && InfoRequests > 0) }
             });
         }
         if (target == Mount + "/files/list?path=" + Uri.EscapeDataString(Root))
