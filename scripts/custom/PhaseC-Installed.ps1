@@ -35,6 +35,11 @@ try {
 
 $app = Join-Path $folder 'OpenCfDrive.exe'
 $resident = Join-Path $script:E2ESyncRoot 'resident.txt'
+# Keep an editor handle across the restart. The only local copy must
+# appear as a queued upload before shutdown and after restart.
+$queued = Join-Path $script:E2ESyncRoot 'queued-only.txt'
+$editor = $null
+try {
 foreach ($round in 1..2) {
     $tray = Start-Process -FilePath $app -ArgumentList '--background' -PassThru -WindowStyle Hidden
     $null = $tray.Handle
@@ -59,9 +64,27 @@ foreach ($round in 1..2) {
     $counts = Get-ServiceAnswer 'status'
     $expected = if ($round -eq 1) { (Get-Item -LiteralPath $source).Length } else { 0 }
     if ($counts.BytesDownloaded -ne $expected) { throw 'Unexpected fetch count on first read or restart.' }
+    if ($round -eq 1) {
+        $editor = [IO.File]::Open($queued, 'CreateNew', 'ReadWrite', 'Read')
+        $queuedData = [Text.Encoding]::UTF8.GetBytes('pending editor buffer')
+        $editor.Write($queuedData, 0, $queuedData.Length)
+        $editor.Flush($true)
+    }
+    if (!(Wait-ForCondition {
+        $transfers = Get-ServiceAnswer 'transfers'
+        @($transfers.Recent | Where-Object {
+            $_.Kind -eq 'Upload' -and $_.Path -ceq 'queued-only.txt' -and
+            $_.State -eq 'Waiting' -and $_.Size -eq $queuedData.Length
+        }).Count -eq 1
+    })) { throw 'Missing queued local upload.' }
+    if (Test-Path -LiteralPath (Join-Path $server 'queued-only.txt')) { throw 'Unexpected upload.' }
     if ((Invoke-Program $app @('--quit')) -ne 0 -or !$tray.WaitForExit(30000)) { throw 'Tray did not quit.' }
     if (!(Get-ServiceAnswer 'stop').stopping -or !$worker.WaitForExit(30000)) { throw 'Service did not stop.' }
     Write-Host "Hosted tray and service cycle $round passed."
+}
+
+} finally {
+    if ($null -ne $editor) { $editor.Dispose() }
 }
 
 # Create this file after both processes have stopped. Its only copy must survive.
@@ -73,7 +96,8 @@ try {
 } finally { $stream.Dispose() }
 $localReceipt = (Get-FileHash -LiteralPath $pending).Hash
 $assertRetained = {
-    if ((Get-FileHash -LiteralPath $resident).Hash -ne $receipt -or
+    if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($queued)) -cne [Convert]::ToBase64String($queuedData) -or
+        (Get-FileHash -LiteralPath $resident).Hash -ne $receipt -or
         (Get-FileHash -LiteralPath $source).Hash -ne $receipt -or
         (Get-FileHash -LiteralPath $pending).Hash -ne $localReceipt -or
         @(Get-ChildItem -LiteralPath $server -Force).Count -ne 1) { throw 'Retention mismatch.' }
