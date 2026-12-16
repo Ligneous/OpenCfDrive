@@ -12,7 +12,7 @@ namespace OpenCfDrive.Core.Services;
 /// path, as every other request sends it (see RcloneRcClient.AsFolderRoot for
 /// why a folder is never opened as a root without a trailing slash).
 /// </summary>
-public sealed class RcloneServeClient : IDisposable
+public sealed class RcloneServeClient : IDisposable, Backends.IRangeSource
 {
     private readonly HttpClient _httpClient;
     private readonly string _baseUrl;

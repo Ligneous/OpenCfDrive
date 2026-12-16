@@ -39,23 +39,27 @@ internal enum ObjectSource { Projection, IndependentInfo }
 internal sealed record KoofrObject(KoofrIdentity Identity, ObjectSource Source, NativeMember Member);
 
 // No HTTP client, credential, content method or mutation capability. Implementations
-// must supply the original namespace and independently identified RC mapping.
-internal interface IKoofrMetadata
+// supply direct metadata. Only compatibility mode requires a separate RC view.
+internal interface INativeMetadata
 {
     Task<NativeListing> NativeAsync(string directory, CancellationToken token);
-    Task<MappedListing> MappingAsync(string directory, CancellationToken token);
     Task<KoofrObject> InfoAsync(InfoQuery query, CancellationToken token);
+}
+
+internal interface IKoofrMetadata : INativeMetadata
+{
+    Task<MappedListing> MappingAsync(string directory, CancellationToken token);
 }
 
 internal sealed class KoofrInventory : IRemoteInventory
 {
-    private readonly IKoofrMetadata _source;
+    private readonly INativeMetadata _source;
     private readonly KoofrScope _scope;
     internal string Binding { get; }
 
-    internal KoofrInventory(KoofrScope expected, IKoofrMetadata source)
+    internal KoofrInventory(KoofrScope expected, INativeMetadata source)
     {
-        if (expected.Backend != "koofr" || !Id(expected.Account) || !Id(expected.Mount) ||
+        if (expected.Backend != (source is IKoofrMetadata ? "koofr" : "koofr-native") || !Id(expected.Account) || !Id(expected.Mount) ||
             string.IsNullOrEmpty(expected.Root) || !expected.Root.StartsWith('/') || !ValidRelative(expected.Root[1..])) throw Refused();
         _source = source;
         _scope = expected;
@@ -97,7 +101,9 @@ internal sealed class KoofrInventory : IRemoteInventory
         Check(native.Identity);
         if (!native.ResponseFinished || native.Parent != parent ||
             native.Members.Count > MigrationPreflight.DirectoryLimit) throw Refused();
-        var mapped = await _source.MappingAsync(directory, token).ConfigureAwait(false);
+        var mapped = _source is IKoofrMetadata compatibility
+            ? await compatibility.MappingAsync(directory, token).ConfigureAwait(false)
+            : new MappedListing(Binding, directory, native.Members.Select(n => ToItem(directory, n)).ToArray());
         if (mapped.Binding != Binding || mapped.Directory != directory ||
             mapped.Items.Count != native.Members.Count) throw Refused();
 
@@ -129,6 +135,21 @@ internal sealed class KoofrInventory : IRemoteInventory
         }
         token.ThrowIfCancellationRequested();
         return result;
+    }
+
+    internal static CloudItem ToItem(string directory, NativeMember member)
+    {
+        if (!MigrationPreflight.ValidName(member.Name) ||
+            member.ModifiedMs is not (> 0 and <= 253402300799999) ||
+            !member.Directory && (member.Size is not >= 0 || member.Md5 is not { Length: 32 } ||
+                !member.Md5.All(char.IsAsciiHexDigit))) throw Refused();
+        return new CloudItem
+        {
+            Name = member.Name, Path = directory.Length == 0 ? member.Name : directory + "/" + member.Name,
+            Size = member.Directory ? 0 : member.Size!.Value, IsDirectory = member.Directory,
+            ModifiedTime = DateTimeOffset.FromUnixTimeMilliseconds(member.ModifiedMs.Value),
+            Hash = member.Directory ? null : "md5:" + member.Md5!.ToLowerInvariant()
+        };
     }
 
     internal static NativeMember ParseInfo(ReadOnlyMemory<byte> payload)

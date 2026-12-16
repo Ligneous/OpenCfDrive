@@ -33,6 +33,26 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Native adoption and fetch before installing rclone
+        shell: pwsh
+        env:
+          ADOPTION_RUNNER: ${{ runner.environment }}
+        run: |
+          $env:RCLONE_CONFIG = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          if ((Get-Command rclone.exe -ErrorAction SilentlyContinue) -or (Get-Process rclone -ErrorAction SilentlyContinue)) { throw 'Expected a clean runner' }
+          $watch = Register-CimIndicationEvent -Query "SELECT * FROM Win32_ProcessStartTrace WHERE ProcessName='rclone.exe'" -SourceIdentifier NativeLab
+          try {
+            dotnet test OpenCfDrive.Tests/OpenCfDrive.Tests.csproj -p:AdoptionLab=true --filter "FullyQualifiedName~NativeWithoutRclone|FullyQualifiedName~KoofrFixtureRehearsal" --logger trx --results-directory native-check
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            [xml]$result = Get-Content (Get-ChildItem native-check -Filter *.trx).FullName -Raw
+            if ($result.TestRun.ResultSummary.Counters.passed -ne 3) { throw 'Missing native assertions' }
+            if ((Get-Event -SourceIdentifier NativeLab -ErrorAction SilentlyContinue) -or (Test-Path $env:RCLONE_CONFIG)) { throw 'Unexpected rclone activity' }
+          } finally {
+            Unregister-Event -SourceIdentifier NativeLab
+          }
       - uses: ./.github/actions/setup
 
       # A dump of the test host if it crashes, as the service's below.

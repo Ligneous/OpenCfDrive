@@ -1,12 +1,14 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Net.Http;
+using OpenCfDrive.Core.Backends;
 using OpenCfDrive.Core.Migration;
 using OpenCfDrive.Core.Models;
 
 namespace PreflightPreview;
 
 internal enum Library { WorkingCopy, Archive }
-internal enum Folder { Documents, MissingPage, LargeCatalog, Observed, Ready, Koofr }
+internal enum Folder { Documents, MissingPage, LargeCatalog, Observed, Ready, Koofr, Native }
 
 /// <summary>The preview accepts only fixture IDs. Neither paths nor endpoints come from the UI.</summary>
 internal static class Samples
@@ -14,7 +16,7 @@ internal static class Samples
     public static async Task<PreflightReport> ScanAsync(Library library, Folder folder,
         IProgress<ScanProgress>? progress, CancellationToken token, Action<PreflightRow>? append = null)
     {
-        if (!Enum.IsDefined(library) || !Enum.IsDefined(folder) || folder == Folder.Koofr) throw new ArgumentOutOfRangeException();
+        if (!Enum.IsDefined(library) || !Enum.IsDefined(folder) || folder is Folder.Koofr or Folder.Native) throw new ArgumentOutOfRangeException();
         var root = Directory.CreateTempSubdirectory("inventory-sample-");
         var files = new List<string>();
         void Add(string name, string text)
@@ -167,5 +169,70 @@ internal sealed class KoofrSample : IKoofrMetadata, IRemoteInventory
         if (!keys.SequenceEqual(evidence.CheckedPaths) || evidence.Observed.Items.Count != keys.Length)
             throw new IOException();
         return new(evidence.Observed.Items, true);
+    }
+}
+
+// Only the closed, independently seeded lab catalog may assert completeness.
+// The native backend itself continues to expose observational listings.
+internal sealed class NativeSample : IRemoteInventory, IDisposable
+{
+    private readonly NativeKoofrBackend _backend;
+    internal string Binding => _backend.Identity.ScopeDigest;
+    internal static (string Name, string Text)[] Payloads() =>
+        [("empty", ""), ("original", new string('x', 65536)), ("résumé.txt", "example")];
+
+    internal NativeSample(NativeKoofrBackend? backend = null) =>
+        _backend = backend ?? new(new Offline(), new Uri("https://127.0.0.1/"),
+            NativeKoofrBackend.LabScope, () => new("Basic", "bGFiOmxhYg=="));
+
+    public async Task<InventoryListing> ListAsync(string directory, CancellationToken token)
+    {
+        if (directory != "") throw new IOException();
+        var expected = Payloads();
+        var keys = expected.Select(p => p.Name).ToArray();
+        var result = await _backend.ProbeAsync("", keys, token);
+        if (!keys.SequenceEqual(result.CheckedPaths) || result.Observed.Items.Count != expected.Length)
+            throw new IOException();
+        foreach (var (name, text) in expected)
+        {
+            var data = Encoding.UTF8.GetBytes(text);
+            var match = result.Observed.Items.Single(i => i.Path == name);
+            if (match.IsDirectory || match.Name != name || match.Size != data.Length ||
+                match.ModifiedTime != KoofrSample.Time ||
+                match.Hash != "md5:" + Convert.ToHexStringLower(MD5.HashData(data))) throw new IOException();
+        }
+        return new(result.Observed.Items, true);
+    }
+
+    public void Dispose() => _backend.Dispose();
+
+    private sealed class Offline : NativeKoofrBackend.OfflineHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            const string mount = "/api/v2/mounts/native";
+            const string root = "/sample/catalog";
+            var files = Payloads().Select(p => new
+            {
+                name = p.Name, path = root + "/" + p.Name, type = "file",
+                modified = KoofrSample.Time.ToUnixTimeMilliseconds(),
+                size = Encoding.UTF8.GetByteCount(p.Text),
+                hash = Convert.ToHexStringLower(MD5.HashData(Encoding.UTF8.GetBytes(p.Text)))
+            }).ToArray();
+            if (request.Method != HttpMethod.Get) throw new IOException();
+            object data = request.RequestUri!.PathAndQuery switch
+            {
+                "/api/v2/user" => new { id = "sample" },
+                mount => new { id = "native", origin = "hosted", type = "device", owner = new { id = "sample" },
+                    online = true, isPrimary = true, isShared = false, permissions = new { READ = true } },
+                mount + "/files/list?path=%2Fsample%2Fcatalog" => new { files },
+                var route => files.Single(f => route == mount + "/files/info?path=" + Uri.EscapeDataString(f.path))
+            };
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(data), Encoding.UTF8, "application/json")
+            });
+        }
     }
 }

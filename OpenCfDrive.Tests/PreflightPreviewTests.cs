@@ -117,15 +117,17 @@ public sealed class PreflightPreviewTests
         Assert.DoesNotContain(labels, l => l.Text.StartsWith("Cancelled"));
     });
 
-    [Fact]
-    public void KoofrFixtureRehearsalCannotStartSync() => RunOnSta(async () =>
+    [Theory]
+    [InlineData(5)]
+    [InlineData(6)]
+    public void KoofrFixtureRehearsalCannotStartSync(int fixture) => RunOnSta(async () =>
     {
         using var form = new PreviewForm();
         form.ShowInTaskbar = false;
         form.Opacity = 0;
         form.Show();
         var controls = Descendants(form).ToList();
-        controls.OfType<ComboBox>().Single(c => c.AccessibleName == "Remote folder").SelectedIndex = 5;
+        controls.OfType<ComboBox>().Single(c => c.AccessibleName == "Remote folder").SelectedIndex = fixture;
         await form.ScanAsync();
         await form.PageReady;
         Assert.Equal(3, controls.OfType<DataGridView>().Single().Rows.Count);
