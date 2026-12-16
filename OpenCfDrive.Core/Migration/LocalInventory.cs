@@ -28,7 +28,7 @@ internal sealed class LocalInventory : IDisposable
                 chain.Push(current.FullName);
             foreach (var parent in chain)
             {
-                var handle = Open(parent, directory: true);
+                var handle = OpenForScan(parent, directory: true);
                 _parents.Add(handle);
                 _start = Inspect(handle, directory: true);
             }
@@ -70,7 +70,7 @@ internal sealed class LocalInventory : IDisposable
         {
             try
             {
-                using var handle = Open(entry.FullName, directory);
+                using var handle = OpenForScan(entry.FullName, directory);
                 snapshot = Inspect(handle, directory);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -85,7 +85,7 @@ internal sealed class LocalInventory : IDisposable
     {
         try
         {
-            using var handle = Open(Path.Combine(root, file.Path), file.Directory);
+            using var handle = OpenForScan(Path.Combine(root, file.Path), file.Directory);
             return Inspect(handle, file.Directory) == file.Snapshot;
         }
         catch (IOException) { return false; }
@@ -95,7 +95,7 @@ internal sealed class LocalInventory : IDisposable
         Action<int> onRead, CancellationToken token)
     {
         // Reopen the checked object, not a path that could now name something else.
-        using var metadata = Open(Path.Combine(root, file.Path), directory: false);
+        using var metadata = OpenForScan(Path.Combine(root, file.Path), directory: false);
         if (Inspect(metadata, false) != file.Snapshot)
             throw new IOException("File changed.");
         // ReOpenFile rejects OPEN_NO_RECALL. The initial open uses it and rejects
@@ -124,6 +124,22 @@ internal sealed class LocalInventory : IDisposable
         {
             System.Buffers.ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
         }
+    }
+
+    private static SafeFileHandle OpenForScan(string path, bool directory)
+    {
+        // CreateFileW can reject paths the managed enumerator returned.
+        // Extended paths disable Win32 normalization. Admit only canonical
+        // drive paths with individually validated components, never a device
+        // path, stream, relative segment or aliased name.
+        if (path.Length < 260) return Open(path, directory);
+        var canonical = path.Replace('/', '\\');
+        if (canonical.Length >= 32763 || !char.IsAsciiLetter(canonical[0]) ||
+            canonical[1] != ':' || canonical[2] != '\\' ||
+            !canonical[3..].Split('\\').All(MigrationPreflight.ValidName) ||
+            Path.GetFullPath(canonical) != canonical)
+            throw new IOException("Ambiguous long path.");
+        return Open(@"\\?\" + canonical, directory);
     }
 
     internal static SafeFileHandle Open(string path, bool directory)

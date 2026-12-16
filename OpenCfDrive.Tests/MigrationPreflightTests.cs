@@ -37,6 +37,42 @@ public sealed class MigrationPreflightTests : IDisposable
     private const string Md5 = "md5:900150983cd24fb0d6963f7d28e17f72";
 
     [Fact]
+    public async Task LongNestedNameKeepsItsIdentityThroughTheHashReopen()
+    {
+        var first = new string('a', 135);
+        var parent = first + "/" + new string('b', 135);
+        var file = parent + "/résumé.txt";
+        var path = Put(file);
+        Assert.True(path.Length >= 260);
+        var source = new Source(dir => new(dir switch
+        {
+            "" => [Entry(first, directory: true)],
+            var d when d == first => [Entry(parent, directory: true)],
+            var d when d == parent => [Entry(file, Md5)],
+            _ => throw new InvalidOperationException()
+        }, true));
+        var report = await MigrationPreflight.ScanAsync(_root, source);
+        Assert.Equal(1, report.Counts[Finding.Identical]);
+        Assert.Equal(3, report.BytesHashed);
+        Assert.Equal(3, report.ReusableBytes);
+        Assert.Equal("abc", File.ReadAllText(path));
+
+        using var inventory = new LocalInventory(Path.GetDirectoryName(path)!, null);
+        var original = Assert.Single(inventory.Children(parent, default));
+        Assert.True(LocalInventory.Current(_root, original));
+        foreach (var alias in new[] { "./", "missing/../", "/", "child./../" })
+            Assert.False(LocalInventory.Current(_root, original with { Path = alias + file }));
+        Assert.False(LocalInventory.Current(_root, original with { Path = file + "::$DATA" }));
+        var time = File.GetLastWriteTimeUtc(path);
+        File.Move(path, path + ".saved");
+        File.WriteAllText(path, "xyz");
+        File.SetLastWriteTimeUtc(path, time);
+        Assert.False(LocalInventory.Current(_root, original));
+        await Assert.ThrowsAsync<IOException>(() =>
+            LocalInventory.HashAsync(_root, original, "md5", _ => Assert.Fail("Read a replacement."), default));
+    }
+
+    [Fact]
     public async Task ClassifiesWithoutChangingTheTreeAndReportsEvidence()
     {
         var match = Put("same");
