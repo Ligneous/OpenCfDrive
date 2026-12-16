@@ -11,7 +11,7 @@ namespace OpenCfDrive.Core.CloudFiles;
 /// the one running may have looked before the change that prompted the request;
 /// a full request covers a local one waiting with it.
 /// </summary>
-public sealed class SyncScheduler : IDisposable
+public sealed class SyncScheduler : IDisposable, IAsyncDisposable
 {
     /// <summary>Nextcloud's ConfigFile::remotePollInterval default.</summary>
     public static readonly TimeSpan DefaultInterval = TimeSpan.FromSeconds(30);
@@ -173,6 +173,14 @@ public sealed class SyncScheduler : IDisposable
         }
     }
 
+    public async ValueTask DisposeAsync()
+    {
+        Dispose();
+        Task? pending;
+        lock (_gate) pending = _worker;
+        if (pending != null) await pending.ConfigureAwait(false);
+    }
+
     public void Dispose()
     {
         lock (_gate)
@@ -183,6 +191,8 @@ public sealed class SyncScheduler : IDisposable
             }
 
             _stopping.Cancel();
+            _next?.TrySetCanceled(_stopping.Token);
+            _next = null;
         }
 
         _timer.Dispose();
