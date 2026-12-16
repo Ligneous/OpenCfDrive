@@ -37,4 +37,8 @@
     <ProjectReference Include="..\tools\AdoptionProbe\AdoptionProbe.csproj" />
   </ItemGroup>
 
+  <ItemGroup Condition="'$(NativePipeContract)' == 'true'">
+    <Compile Include="..\tests\NativePipe\NativePipeTests.cs" />
+    <None Include="..\artifacts\native-pipe\observer.test.exe" Link="observer.test.exe" CopyToOutputDirectory="Always" />
+  </ItemGroup>
 </Project>
