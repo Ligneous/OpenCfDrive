@@ -3786,20 +3786,30 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         try
         {
             RequireHealthyScope();
-            if (server != null)
+            // Open before recording a possibly sent mutation. A concurrent rename
+            // during Stat must leave the durable rename free to run.
+            await using (var input = File.OpenRead(localPath))
             {
-                if (record == null || !SameRow(record, _store.GetByRemotePath(relative))) throw new SyncHeldException();
-                var charge = _store.ReserveImpact(GuardDirection.Outgoing, GuardSource.Sync,
-                    new Impact(0, 1, 0, 0, server.Size), _store.TrackedCount(), RiskReason.None,
-                    ReviewPolicy, DateTimeOffset.UtcNow, plan: new([record], []),
-                    mutation: new(relative, SqliteMetadataStore.Evidence(new
-                    {
-                        server, state.FileId, sent.Length, sent.WriteUtc
-                    })));
-                if (charge.State != GuardState.Executing) throw new SyncHeldException();
-                intent = charge.Id;
+                if (input.Length != sent.Length || File.GetLastWriteTimeUtc(input.SafeFileHandle) != sent.WriteUtc ||
+                    state.FileId != 0 && _placeholders.QueryState(localPath).FileId != state.FileId)
+                    throw new IOException("Upload source changed during verification.");
+                cancellationToken.ThrowIfCancellationRequested();
+                RequireHealthyScope();
+                if (server != null)
+                {
+                    if (record == null || !SameRow(record, _store.GetByRemotePath(relative))) throw new SyncHeldException();
+                    var charge = _store.ReserveImpact(GuardDirection.Outgoing, GuardSource.Sync,
+                        new Impact(0, 1, 0, 0, server.Size), _store.TrackedCount(), RiskReason.None,
+                        ReviewPolicy, DateTimeOffset.UtcNow, plan: new([record], []),
+                        mutation: new(relative, SqliteMetadataStore.Evidence(new
+                        {
+                            server, state.FileId, sent.Length, sent.WriteUtc
+                        })));
+                    if (charge.State != GuardState.Executing) throw new SyncHeldException();
+                    intent = charge.Id;
+                }
+                await _rc.UploadOpenedAsync(fs, remoteDirectory, input, cancellationToken, UploadGroup(transfer)).ConfigureAwait(false);
             }
-            await _rc.UploadFileAsync(fs, remoteDirectory, localPath, cancellationToken, UploadGroup(transfer)).ConfigureAwait(false);
             try
             {
                 arrived = await GetServerMetadataAsync(relative, restoredParent, cancellationToken).ConfigureAwait(false);
@@ -3934,7 +3944,7 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     public async ValueTask DisposeAsync()
     {
-        _scheduler?.Dispose();
+        if (_scheduler is { } scheduler) await scheduler.DisposeAsync().ConfigureAwait(false);
         _scheduler = null;
 
         _watcher?.Dispose();

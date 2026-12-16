@@ -405,6 +405,13 @@ public sealed partial class RcloneRcClient : IDisposable
         string? group = null)
     {
         await using var file = File.OpenRead(localFilePath);
+        await UploadOpenedAsync(fs, remoteDirectory, file, cancellationToken, group).ConfigureAwait(false);
+    }
+
+    internal async Task UploadOpenedAsync(string fs, string remoteDirectory, FileStream file,
+        CancellationToken cancellationToken, string? group)
+    {
+        var localFilePath = file.Name;
         if (await SeesLocalFilesAsync(cancellationToken).ConfigureAwait(false))
         {
             await CopyFileAsync(fs, remoteDirectory.Trim('/'), localFilePath, group, cancellationToken).ConfigureAwait(false);
