@@ -1,4 +1,5 @@
 using OpenCfDrive.Core.CloudFiles;
+using OpenCfDrive.Core.Control;
 using OpenCfDrive.Core.Storage;
 using OpenCfDrive.Core.Services;
 using OpenCfDrive.Tests.TestSupport;
@@ -88,6 +89,9 @@ public sealed class SyncExecutionTests
         Assert.Null(f.Store.GetByRemotePath("d/x"));
         Assert.Empty(f.Store.GetPendingChanges());
         Assert.Null(f.Store.PendingHold());
+        var receipt = Assert.Single(f.Store.Activities(kind: ActivityKind.RemoteDelete));
+        Assert.Equal(ActivityState.Acknowledged, receipt.State);
+        Assert.Equal("d/x", receipt.Path);
     }
 
     [Fact]
@@ -101,6 +105,7 @@ public sealed class SyncExecutionTests
         await sending.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Empty(f.Store.GetPendingChanges());
         Assert.Null(f.Store.PendingHold());
+        Assert.Equal(ActivityState.Cancelled, Assert.Single(f.Store.Activities(kind: ActivityKind.RemoteDelete)).State);
     }
 
     [Theory]
@@ -141,6 +146,8 @@ public sealed class SyncExecutionTests
         await f.Reply("stat", Version);
         await f.Reply("deletefile", receipt, code);
         await Assert.ThrowsAnyAsync<IOException>(() => sending);
+        Assert.DoesNotContain(f.Store.Activities(), entry => entry.State == ActivityState.Succeeded);
+        Assert.Equal(ActivityState.Unknown, Assert.Single(f.Store.Activities(kind: ActivityKind.Pause)).State);
         await Assert.ThrowsAnyAsync<IOException>(() => f.Engine.SendLocalChangesAsync(default));
         Assert.Equal(GuardState.Uncertain, f.Store.PendingHold()!.State);
         Assert.Single(f.Store.GetPendingChanges());

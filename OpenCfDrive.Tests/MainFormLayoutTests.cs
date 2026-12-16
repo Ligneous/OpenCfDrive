@@ -42,6 +42,59 @@ public sealed class MainFormLayoutTests
         }
     }
 
+    [Fact]
+    public void ActivityHistory_PagesAndFiltersConfirmedEvents() => Sta.Run(() =>
+    {
+        var temp = Directory.CreateTempSubdirectory("history-ui-");
+        var store = new SqliteMetadataStore(Path.Combine(temp.FullName, "synthetic.db"));
+        try
+        {
+            store.Initialize();
+            for (var i = 0; i < 76; ++i)
+                store.RecordActivity($"op/{i}", "sample", "root", ActivityKind.Upload,
+                    ActivityState.Succeeded, $"item-{i}");
+            store.RecordActivity("delete", "sample", "root", ActivityKind.LocalDelete,
+                ActivityState.Succeeded, $"folder/{new string('x', 150)}-résumé");
+
+            using var history = new ActivityHistoryForm(store.DbPath, temp.FullName) { Opacity = 0 };
+            history.Show();
+            var grid = Descendants(history).OfType<DataGridView>().Single();
+            Button ButtonNamed(string text) => Descendants(history).OfType<Button>().Single(b => b.Text == text);
+            void WaitForPage(int rows)
+            {
+                var deadline = Environment.TickCount64 + 10000;
+                while ((history.Reading || grid.RowCount != rows) && Environment.TickCount64 < deadline)
+                {
+                    Application.DoEvents();
+                    Thread.Yield();
+                }
+                Assert.False(history.Reading);
+                Assert.Equal(rows, grid.RowCount);
+            }
+
+            WaitForPage(75);
+            Assert.False(grid.EnableHeadersVisualStyles);
+            Assert.True(grid.ReadOnly);
+            Assert.True(ButtonNamed("Next").Enabled);
+            ButtonNamed("Next").PerformClick();
+            WaitForPage(2);
+            Assert.False(ButtonNamed("Next").Enabled);
+            Assert.True(ButtonNamed("Previous").Enabled, string.Join(" ", Descendants(history).OfType<Label>().Select(label => label.Text)));
+            var search = Descendants(history).OfType<TextBox>().Single(b => b.AccessibleName == "Search paths");
+            search.Text = "RÉSUMÉ";
+            Assert.False(ButtonNamed("Previous").Enabled);
+            ButtonNamed("Refresh").PerformClick();
+            WaitForPage(1);
+            Assert.Equal("LocalDelete", grid.Rows[0].Cells[1].Value);
+            Assert.False(ButtonNamed("Show in folder").Enabled);
+        }
+        finally
+        {
+            SqliteMetadataStore.Delete(store.DbPath);
+            temp.Delete();
+        }
+    });
+
     [Theory]
     [MemberData(nameof(StatesLightAndDark))]
     public void EveryPage_ShowsAllOfIt_AtEverySize(string state, bool dark) => Sta.Run(() =>

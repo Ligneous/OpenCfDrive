@@ -311,6 +311,14 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
     public async Task<TransferList> GetTransfersAsync(CancellationToken cancellationToken = default)
     {
         var now = _transfers.Now();
+        try
+        {
+            now = now with { History = _store.Activities(12, excludeTransfers: true, cancellationToken: cancellationToken) };
+        }
+        catch (Microsoft.Data.Sqlite.SqliteException) when (!cancellationToken.IsCancellationRequested)
+        {
+            _log?.Invoke("Recent activity could not be read.");
+        }
         if (_rc is not { } rc || now.Active.All(t => t.Kind != TransferKind.Upload))
         {
             return now;
@@ -332,7 +340,7 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // rclone is restarting, or the service stops: as it was.
         }
 
-        return _transfers.Now();
+        return _transfers.Now() with { History = now.History };
     }
 
     // What failed to be sent, and when it is tried again.
@@ -421,11 +429,11 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             _store.AddTransfer(ended, TransferLog.Capacity);
         }
-        catch (Exception ex)
+        catch (Exception)
         {
             // Shown until the service stops, only not kept. Whatever it was:
             // a file that arrived must not count as failed for its line here.
-            _log?.Invoke($"Could not keep '{ended.Path}' in the list of recent files: {ex.Message}");
+            ReportProblem("Activity storage failed. Check the local state database.");
         }
     }
 
@@ -2267,7 +2275,8 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _serverDeletes[record.RemotePath] = DateTimeOffset.UtcNow;
         try
         {
-            if (KnownPath(record.LocalPath, directory: false))
+            var removing = KnownPath(record.LocalPath, directory: false);
+            if (removing)
             {
                 if (!existed || !RootCurrent() || _changes.HasChangeFor(record.LocalPath) ||
                     HasUnsyncedLocalChanges(record.LocalPath)) throw new SyncHeldException();
@@ -2275,7 +2284,7 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
 
             if (!RootCurrent() || KnownPath(record.LocalPath, directory: false)) throw new SyncHeldException();
-            _store.DeleteByRemotePath(record.RemotePath);
+            _store.DeleteByRemotePath(record.RemotePath, confirmedLocalRemoval: removing);
             _log?.Invoke($"Server deleted '{record.RemotePath}'; removed the local file.");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -2350,7 +2359,8 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _serverDeletes[prefix] = DateTimeOffset.UtcNow;
         try
         {
-            if (KnownPath(record.LocalPath, directory: true))
+            var removing = KnownPath(record.LocalPath, directory: true);
+            if (removing)
             {
                 // A new arrival must prevent removal, never be swept up.
                 foreach (var file in files)
@@ -2365,7 +2375,7 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
             if (!RootCurrent() || KnownPath(record.LocalPath, directory: true)) throw new SyncHeldException();
             _store.DeleteTree(prefix);
-            _store.DeleteByRemotePath(record.RemotePath);
+            _store.DeleteByRemotePath(record.RemotePath, confirmedLocalRemoval: removing);
             _log?.Invoke($"Server deleted folder '{prefix}'; removed the local folder.");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -2474,6 +2484,7 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
             var copy = ConflictCopies.PathFor(localPath, File.GetLastWriteTime(localPath));
             File.Copy(localPath, copy);
             _itemStates.ConflictCopy(copy);
+            _store.RecordConflictCopy(remotePath, RelativeOf(copy));
             _log?.Invoke($"Conflict: '{remotePath}' changed here and on the server; the server's version keeps the name, this PC's is kept as '{RelativeOf(copy)}'.");
             return copy;
         }
@@ -3180,6 +3191,9 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return;
         }
 
+        if ((attributes & (keepLocal ? PinnedAttribute : UnpinnedAttribute)) != 0)
+            _store.ObservePin(relative, _placeholders.QueryState(localPath).FileId, keepLocal);
+
         if (keepLocal && !isLocal)
         {
             _providerWrites[localPath] = DateTimeOffset.UtcNow;
@@ -3204,9 +3218,14 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
             _providerWrites[localPath] = DateTimeOffset.UtcNow;
             if (_store.GetByLocalPath(localPath) is not { InSync: true } synced ||
                 !MatchesLastSync(localPath, synced) || !RootCurrent()) return;
+            var before = CloudPlaceholderService.GetOnDiskSize(localPath);
             if (_placeholders.Dehydrate(localPath, new FileInfo(localPath).Length))
             {
-                _store.MarkDehydrated(relative);
+                var after = CloudPlaceholderService.GetOnDiskSize(localPath);
+                var verified = synced.FileId != 0 && _placeholders.QueryState(localPath).FileId == synced.FileId &&
+                    (File.GetAttributes(localPath) & RecallOnDataAccessAttribute) != 0;
+                _store.CommitDehydration(relative, synced.FileId,
+                    verified && before > after && after >= 0 ? before - after : null);
                 _log?.Invoke($"Free up space: removed the local copy of '{relative}'.");
             }
             else
@@ -3807,6 +3826,7 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
                         })));
                     if (charge.State != GuardState.Executing) throw new SyncHeldException();
                     intent = charge.Id;
+                    _transfers.BindOperation(transfer, $"mutation/{charge.Id}");
                 }
                 await _rc.UploadOpenedAsync(fs, remoteDirectory, input, cancellationToken, UploadGroup(transfer)).ConfigureAwait(false);
             }
@@ -3820,7 +3840,7 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 // Keep the local bytes. Do not mark in sync or dehydrate.
                 ReportProblem($"Could not read server metadata for '{relative}': {error.Message}");
                 RememberOwnUpload(localPath, relative, record, state, new CloudItem { Size = sent.Length });
-                _transfers.Done(transfer);
+                _transfers.Unknown(transfer);
                 _log?.Invoke($"Uploaded '{relative}' but server metadata remains unverified.");
                 return true;
             }

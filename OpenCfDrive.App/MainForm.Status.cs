@@ -227,9 +227,13 @@ internal sealed partial class MainForm
     private void FitNotSynced()
     {
         var height = Math.Max(1, _notSynced.HeightOfLines(NotSyncedShown));
-        if (Math.Abs(_notSynced.Height - height) > 1)
+        // Changing the docked list's bounds during a nested DPI layout can
+        // leave the card using an earlier measurement. Size the row instead.
+        var row = _notSyncedCard.RowStyles[0];
+        if (row.SizeType != SizeType.Absolute || row.Height != height)
         {
-            _notSynced.Height = height;
+            row.SizeType = SizeType.Absolute;
+            row.Height = height;
         }
     }
 

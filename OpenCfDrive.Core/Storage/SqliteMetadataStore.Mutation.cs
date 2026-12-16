@@ -1,4 +1,5 @@
 using Microsoft.Data.Sqlite;
+using OpenCfDrive.Core.Control;
 using System.Collections.Concurrent;
 
 namespace OpenCfDrive.Core.Storage;
@@ -107,6 +108,17 @@ public sealed partial class SqliteMetadataStore
                 if (Evidence(ReadNotification(command, entry.Id)) != entry.Hash) throw ChangedPlan();
                 command.CommandText = "DELETE FROM PendingChanges WHERE Id=$key;";
                 if (command.ExecuteNonQuery() != 1) throw ChangedPlan();
+            }
+            if (replacement != null)
+            {
+                Append(command, $"mutation/{id}", ActivityKind.Upload, ActivityState.Succeeded,
+                    replacement.RemotePath, size: replacement.Size >= 0 ? replacement.Size : null);
+            }
+            if (move != null)
+            {
+                var sameParent = Path.GetDirectoryName(move.Source.TrimEnd('/')) == Path.GetDirectoryName(move.Target.TrimEnd('/'));
+                Append(command, $"mutation/{id}", sameParent ? ActivityKind.Rename : ActivityKind.Move,
+                    ActivityState.Acknowledged, move.Source, move.Target, reason: "Remote reply and local mapping committed");
             }
             tx.Commit();
         }

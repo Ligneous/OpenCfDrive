@@ -1,6 +1,7 @@
 using System.Drawing.Drawing2D;
 using System.Globalization;
 using OpenCfDrive.Core.Control;
+using OpenCfDrive.Core.Storage;
 
 namespace OpenCfDrive.App;
 
@@ -16,7 +17,9 @@ internal sealed class TrayFlyout : Form
     private readonly GlyphButton _settings = new("Settings", Theme.SettingsGlyph, showText: false);
     private readonly GlyphButton _folder = new("Open folder", Theme.FolderGlyph);
     private readonly GlyphButton _sync = new(TrayApp.SyncNowText, Theme.SyncGlyph);
-    private readonly GlyphButton _status = new("Status", Theme.InfoGlyph);
+    private readonly GlyphButton _history = new("Activity", Theme.InfoGlyph);
+    private ActivityHistoryForm? _all;
+    private string? _root;
     private readonly TransferListBox _list = new();
     private readonly Label _nothing = new()
     {
@@ -49,11 +52,15 @@ internal sealed class TrayFlyout : Form
         DoubleBuffered = true;
         _settings.Click += (_, _) => Go(() => _app.ShowWindow(settings: true));
         _folder.Click += (_, _) => Go(_app.OpenFolder);
-        _status.Click += (_, _) => Go(() => _app.ShowWindow());
+        _history.Click += (_, _) => Go(OpenHistory);
         _sync.Click += async (_, _) => await _app.SyncNowAsync();
-        _list.Chosen += transfer => Go(() => _app.ShowItem(transfer.Path));
+        _list.Chosen += transfer =>
+        {
+            if (transfer.Activity != null) Go(OpenHistory);
+            else Go(() => _app.ShowItem(transfer.Path));
+        };
         _list.TabIndex = 0;
-        Controls.AddRange([_list, _nothing, _folder, _sync, _status, _settings]);
+        Controls.AddRange([_list, _nothing, _folder, _sync, _history, _settings]);
         ShowTransfers(null);
         AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -64,8 +71,23 @@ internal sealed class TrayFlyout : Form
 
     internal TransferListBox List => _list;
 
+    private void OpenHistory()
+    {
+        if (string.IsNullOrWhiteSpace(_root)) return;
+        if (_all == null || _all.IsDisposed)
+            _all = new ActivityHistoryForm(SyncStatePaths.DatabasePath(_root), _root);
+        _all.Show();
+        _all.Activate();
+    }
+
     public void ShowSnapshot(DriveSnapshot snapshot)
     {
+        if (_root != snapshot.Settings.SyncRoot.Value)
+        {
+            _all?.Close();
+            _root = snapshot.Settings.SyncRoot.Value;
+        }
+        _history.Enabled = !string.IsNullOrWhiteSpace(_root);
         var (health, headline, detail) = snapshot.Summary;
         (_headline, _color) = (headline, SystemInformation.HighContrast ? SystemColors.WindowText : MainForm.ColorOf(health));
 
@@ -216,7 +238,7 @@ internal sealed class TrayFlyout : Form
         _nothing.Bounds = Rectangle.Inflate(_list.Bounds, -Font.Height, 0);
 
         // As wide as their words, spread over the footer.
-        Control[] footer = [_folder, _sync, _status];
+        Control[] footer = [_folder, _sync, _history];
         var top = ClientSize.Height - FooterHeight + ((FooterHeight - button) / 2);
         var widths = footer.Select(b => b.GetPreferredSize(Size.Empty).Width).ToArray();
         var space = Math.Max(0, (ClientSize.Width - widths.Sum()) / (footer.Length + 1));
@@ -274,6 +296,7 @@ internal sealed class TrayFlyout : Form
     {
         if (disposing)
         {
+            _all?.Dispose();
             _picture?.Dispose();
             _heading?.Dispose();
         }
@@ -424,7 +447,17 @@ internal sealed class TransferListBox : ListBox
             var listed = failing.Select(item => item.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var recent = transfers.Recent.Where(t => !(t is { Kind: TransferKind.Upload, State: TransferState.Failed } && listed.Contains(t.Path)));
             rows.AddRange(transfers.Active.Select((t, i) => new Row(t, i == 0 ? "In progress" : null)));
-            rows.AddRange(recent.Select((t, i) => new Row(t, i == 0 ? "Recent" : null)));
+            var history = (transfers.History ?? []).Select(e => new Transfer(
+                long.MinValue + e.EventId, TransferKind.Activity,
+                string.IsNullOrEmpty(e.Target ?? e.Path) ? "Sync root" : (e.Target ?? e.Path).TrimEnd('/'),
+                e.Size ?? 0, e.State switch
+                {
+                    ActivityState.Blocked or ActivityState.Unknown or ActivityState.Failed => TransferState.Failed,
+                    ActivityState.Succeeded => TransferState.Done,
+                    _ => TransferState.Waiting
+                }, e.Time) { Activity = e });
+            rows.AddRange(recent.Concat(history).OrderByDescending(t => t.Time)
+                .Select((t, i) => new Row(t, i == 0 ? "Recent" : null)));
         }
 
         if (rows.Count == Items.Count && rows.Zip(Rows).All(p => p.First.Transfer.Id == p.Second.Transfer.Id && p.First.Heading == p.Second.Heading &&
@@ -484,6 +517,28 @@ internal sealed class TransferListBox : ListBox
     /// <summary>"Uploaded to Photos, 1 min ago", "46.0 MB of 92.0 MB, 3.1 MB/s", or why it failed.</summary>
     internal static string Describe(Transfer transfer, DateTimeOffset now)
     {
+        if (transfer.Activity is { } e)
+        {
+            var detail = e.State switch
+            {
+                ActivityState.Succeeded => e.Kind switch
+                {
+                    ActivityKind.LocalDelete => "Removed locally",
+                    ActivityKind.RemoteDelete => "Remote removal verified",
+                    ActivityKind.Release when e.Released > 0 => $"Freed {MainForm.FormatBytes(e.Released.Value)}",
+                    ActivityKind.Pin => "Pinned on this device",
+                    ActivityKind.Unpin => "Unpinned",
+                    ActivityKind.Move => $"Moved from {e.Path}",
+                    ActivityKind.Rename => $"Renamed from {e.Path}",
+                    ActivityKind.Adopt => "Adopted on this device",
+                    ActivityKind.Conflict => "Conflict copy kept",
+                    _ => e.Kind.ToString()
+                },
+                ActivityState.Acknowledged => $"{e.Kind} request acknowledged",
+                _ => $"{e.Kind} · {e.State}  {e.Reason}"
+            };
+            return $"{detail}, {When(e.Time, now)}";
+        }
         var up = transfer.Kind == TransferKind.Upload;
         switch (transfer.State)
         {
@@ -494,6 +549,8 @@ internal sealed class TransferListBox : ListBox
                 return $"{(up ? "Uploading" : "Downloading")} {MainForm.FormatBytes(transfer.Size)}";
             case TransferState.Waiting:
                 return "Open in another program; it's sent once closed";
+            case TransferState.Unknown:
+                return "Verification pending";
             case TransferState.Failed:
                 return transfer.Problem is { Length: > 0 } problem ? problem : up ? "Couldn't be uploaded" : "Couldn't be downloaded";
             default:
@@ -509,6 +566,7 @@ internal sealed class TransferListBox : ListBox
     /// </summary>
     internal static string? NoteOf(Row row, DateTimeOffset now)
     {
+        if (row.Transfer.Activity != null) return null;
         var retry = DescribeRetry(row.Transfer, now);
         if (!row.NotSynced || row.Transfer.Folder is not { Length: > 0 } folder)
         {
@@ -668,7 +726,23 @@ internal sealed class TransferListBox : ListBox
 
         var transfer = row.Transfer;
         var icon = _icons.For(transfer.Name, IconSize);
-        g.DrawImage(icon, new Rectangle(bounds.Left + gap, bounds.Top + ((bounds.Height - icon.Height) / 2), icon.Width, icon.Height));
+        var imageArea = new Rectangle(bounds.Left + gap, bounds.Top + ((bounds.Height - icon.Height) / 2), icon.Width, icon.Height);
+        if (transfer.Activity is { } item)
+        {
+            var symbol = item.Kind switch
+            {
+                ActivityKind.RemoteDelete or ActivityKind.LocalDelete => "×",
+                ActivityKind.Move or ActivityKind.Rename => "→",
+                ActivityKind.Release => "↓",
+                ActivityKind.Pin => "+",
+                ActivityKind.Unpin => "−",
+                ActivityKind.Adopt => "✓",
+                _ => "!"
+            };
+            TextRenderer.DrawText(g, symbol, Font, imageArea, transfer.State == TransferState.Failed ? Theme.Problem : Theme.Subtle,
+                TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter);
+        }
+        else g.DrawImage(icon, imageArea);
 
         var left = bounds.Left + (gap * 2) + icon.Width;
         var width = bounds.Right - left - gap;

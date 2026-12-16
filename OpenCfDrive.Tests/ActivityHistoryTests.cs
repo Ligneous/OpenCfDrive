@@ -1,0 +1,127 @@
+using Microsoft.Data.Sqlite;
+using OpenCfDrive.App;
+using OpenCfDrive.Core.Control;
+using OpenCfDrive.Core.Storage;
+
+namespace OpenCfDrive.Tests;
+
+public sealed class ActivityHistoryTests : IDisposable
+{
+    private readonly string _path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".db");
+    private readonly SqliteMetadataStore _store;
+    public ActivityHistoryTests()
+    {
+        _store = new SqliteMetadataStore(_path);
+        _store.Initialize();
+        Assert.True(_store.BindScope("sample"));
+    }
+
+    public void Dispose() => SqliteMetadataStore.Delete(_path);
+
+    [Fact]
+    public void AcknowledgementsAreNotSuccessfulDeletes()
+    {
+        _store.RecordActivity("op", "sample", "root", ActivityKind.RemoteDelete,
+            ActivityState.Acknowledged, "test");
+        var acknowledged = Assert.Single(_store.Activities());
+        var t = new Transfer(1, TransferKind.Activity, "test", 0, TransferState.Waiting, DateTimeOffset.UtcNow)
+            { Activity = acknowledged };
+        Assert.Contains("acknowledged", TransferListBox.Describe(t, t.Time));
+        Assert.DoesNotContain("deleted", TransferListBox.Describe(t, t.Time));
+        Assert.Null(TransferListBox.NoteOf(new(t, null), t.Time));
+    }
+
+    [Fact]
+    public void RepeatedUploadsAndDeletedNamesSurviveTheRecentWindow()
+    {
+        for (var i = 0; i < 72; ++i)
+            _store.AddTransfer(new(i, TransferKind.Upload, "same", i, TransferState.Done,
+                DateTimeOffset.UtcNow), TransferLog.Capacity);
+        Assert.Single(_store.GetTransfers());
+        var reopened = new SqliteMetadataStore(_path);
+        reopened.Initialize();
+        var history = reopened.Activities(100);
+        Assert.Equal(72, history.Count);
+        Assert.Equal(72, history.Select(i => i.OperationId).Distinct().Count());
+        Assert.All(history, e => Assert.Equal("sample", e.Scope));
+    }
+
+    [Fact]
+    public void PinReleaseAndRemovalKeepTheirDistinctEvidence()
+    {
+        _store.UpsertFile("item", "item", "item", 7, true, false, 16384, null);
+        _store.ObservePin("item", 7, true);
+        _store.ObservePin("item", 7, true);
+        _store.ObservePin("item", 7, false);
+        _store.CommitDehydration("item", 7, null);
+        _store.CommitDehydration("item", 7, 4096);
+        Assert.True(_store.DeleteByRemotePath("item", confirmedLocalRemoval: true));
+        Assert.False(_store.DeleteByRemotePath("item", confirmedLocalRemoval: true));
+        var history = _store.Activities(oldest: true);
+        Assert.Equal(new[] { ActivityKind.Pin, ActivityKind.Unpin, ActivityKind.Release, ActivityKind.Release,
+            ActivityKind.LocalDelete }, history.Select(e => e.Kind));
+        Assert.Equal(ActivityState.Unknown, history[2].State);
+        Assert.Null(history[2].Released);
+        Assert.Equal(4096, history[3].Released);
+        Assert.Equal(ActivitySource.Remote, history[4].Source);
+    }
+
+    [Fact]
+    public void FailureToAppendRollsBackTheLocalRemovalReceipt()
+    {
+        _store.UpsertFile("item", "item", "item", 7, true, false, 1, null);
+        using (var db = new SqliteConnection($"Data Source={_path}"))
+        {
+            db.Open();
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = "CREATE TRIGGER fail BEFORE INSERT ON ActivityEvent BEGIN SELECT RAISE(ABORT,'synthetic fault'); END";
+            cmd.ExecuteNonQuery();
+        }
+        Assert.Throws<SqliteException>(() => _store.DeleteByRemotePath("item", confirmedLocalRemoval: true));
+        Assert.NotNull(_store.GetByRemotePath("item"));
+        Assert.Empty(_store.Activities());
+    }
+
+    [Fact]
+    public void TerminalEvidenceIsIdempotentAcrossRestart()
+    {
+        void Note(SqliteMetadataStore store, ActivityState state) => store.RecordActivity(
+            "rename", "native", "root", ActivityKind.Rename, state, "old", "new");
+        Note(_store, ActivityState.Queued);
+        Note(_store, ActivityState.Unknown);
+        var reopened = new SqliteMetadataStore(_path);
+        Assert.Equal(ActivityState.Unknown, reopened.Activities().First().State);
+        Note(reopened, ActivityState.Succeeded);
+        Note(reopened, ActivityState.Succeeded);
+        Assert.Throws<SqliteException>(() => Note(reopened, ActivityState.Cancelled));
+        Assert.Equal(3, reopened.Activities().Count);
+        Assert.All(_store.Activities(), e => Assert.Equal("rename", e.OperationId));
+        Assert.Single(_store.Activities(search: "new", kind: ActivityKind.Rename, state: ActivityState.Succeeded));
+        Assert.Empty(_store.Activities(until: DateTimeOffset.UnixEpoch));
+    }
+
+    [Fact]
+    public void LargeHistoryPagesRemainBoundedAndStableUnderInsertion()
+    {
+        using (var db = new SqliteConnection($"Data Source={_path}"))
+        {
+            db.Open();
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = """
+                WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<100000)
+                INSERT INTO ActivityEvent(OperationId,Backend,Scope,Kind,State,Path,Target,Stamp,Source)
+                SELECT n,'synthetic','test','Move','Succeeded','ABC/%_'||n,'moved/'||n,1,'Engine' FROM ids;
+                """;
+            cmd.ExecuteNonQuery();
+        }
+        var first = _store.Activities(75);
+        _store.RecordActivity("extra", "native", "root", ActivityKind.Upload, ActivityState.Running, "abc");
+        var second = _store.Activities(75, after: first.Last());
+        Assert.Equal(100000, first.First().EventId);
+        Assert.Equal(99925, second.First().EventId);
+        Assert.Equal(99999, Assert.Single(_store.Activities(search: "abc/%_99999")).EventId);
+        Assert.Equal(75, _store.Activities(75, kind: ActivityKind.Move, oldest: true).Count);
+        Assert.Throws<ArgumentOutOfRangeException>(() => _store.Activities(5000));
+        Assert.Throws<OperationCanceledException>(() => _store.Activities(cancellationToken: new(true)));
+    }
+}

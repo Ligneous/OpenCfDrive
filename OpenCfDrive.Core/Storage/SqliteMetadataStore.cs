@@ -177,6 +177,7 @@ public sealed partial class SqliteMetadataStore
             );
         ";
         transfersTable.ExecuteNonQuery();
+        InitializeActivity(connection);
     }
 
     private static void EnsureColumn(SqliteConnection connection, string name, string definition)
@@ -353,13 +354,23 @@ public sealed partial class SqliteMetadataStore
         command.ExecuteNonQuery();
     }
 
-    public void MarkDehydrated(string remotePath)
+    public void MarkDehydrated(string remotePath) => CommitDehydration(remotePath, null, null);
+
+    internal void CommitDehydration(string remotePath, long? fileId, long? released)
     {
         using var connection = Open();
+        using var tx = connection.BeginTransaction();
         using var command = connection.CreateCommand();
-        command.CommandText = "UPDATE Files SET IsHydrated = 0 WHERE RemotePath = @remotePath;";
+        command.Transaction = tx;
+        command.CommandText = "UPDATE Files SET IsHydrated = 0 WHERE RemotePath = @remotePath AND ($id IS NULL OR FileId=$id);";
         command.Parameters.AddWithValue("@remotePath", remotePath);
-        command.ExecuteNonQuery();
+        command.Parameters.AddWithValue("$id", (object?)fileId ?? DBNull.Value);
+        if (command.ExecuteNonQuery() == 1 && fileId != null)
+            Append(command, Guid.NewGuid().ToString("N"), ActivityKind.Release,
+                released > 0 ? ActivityState.Succeeded : ActivityState.Unknown, remotePath,
+                released: released > 0 ? released : null,
+                reason: released > 0 ? null : "Allocation decrease not verified");
+        tx.Commit();
     }
 
     /// <summary>
@@ -533,13 +544,22 @@ public sealed partial class SqliteMetadataStore
     }
 
     /// <summary>Removes a tracked item after it was deleted locally and remotely.</summary>
-    public bool DeleteByRemotePath(string remotePath)
+    public bool DeleteByRemotePath(string remotePath) => DeleteByRemotePath(remotePath, false);
+
+    internal bool DeleteByRemotePath(string remotePath, bool confirmedLocalRemoval)
     {
         using var connection = Open();
+        using var tx = connection.BeginTransaction();
         using var command = connection.CreateCommand();
+        command.Transaction = tx;
         command.CommandText = "DELETE FROM Files WHERE RemotePath = @remotePath;";
         command.Parameters.AddWithValue("@remotePath", remotePath);
-        return command.ExecuteNonQuery() > 0;
+        var deleted = command.ExecuteNonQuery() > 0;
+        if (deleted && confirmedLocalRemoval)
+            Append(command, Guid.NewGuid().ToString("N"), ActivityKind.LocalDelete, ActivityState.Succeeded,
+                remotePath, source: ActivitySource.Remote);
+        tx.Commit();
+        return deleted;
     }
 
     /// <summary>Re-keys a tracked item after a local rename/move.</summary>
@@ -676,7 +696,9 @@ public sealed partial class SqliteMetadataStore
     public void AddTransfer(Transfer transfer, int keep)
     {
         using var connection = Open();
+        using var tx = connection.BeginTransaction();
         using var command = connection.CreateCommand();
+        command.Transaction = tx;
         command.CommandText = @"
             DELETE FROM Transfers WHERE Kind = @kind AND Path = @path COLLATE NOCASE;
             INSERT INTO Transfers(Kind, Path, Size, State, Time, Problem) VALUES (@kind, @path, @size, @state, @time, @problem);
@@ -689,6 +711,20 @@ public sealed partial class SqliteMetadataStore
         command.Parameters.AddWithValue("@problem", transfer.Problem ?? (object)DBNull.Value);
         command.Parameters.AddWithValue("@keep", keep);
         command.ExecuteNonQuery();
+        var state = transfer.State switch
+        {
+            TransferState.Done => ActivityState.Succeeded,
+            TransferState.Failed => ActivityState.Failed,
+            TransferState.Waiting => ActivityState.Waiting,
+            _ => ActivityState.Unknown
+        };
+        // The progress offset may include bytes already resident on this machine.
+        Append(command, transfer.OperationId ?? Guid.NewGuid().ToString("N"),
+            transfer.Kind == TransferKind.Download ? ActivityKind.Download : ActivityKind.Upload,
+            state, transfer.Path, size: transfer.Size >= 0 ? transfer.Size : null, transferred: transfer.Received,
+            reason: state == ActivityState.Succeeded ? null :
+                transfer.RetryAt != null ? "Retry scheduled" : "Check transfer status");
+        tx.Commit();
     }
 
     /// <summary>No longer keeps a transfer.</summary>

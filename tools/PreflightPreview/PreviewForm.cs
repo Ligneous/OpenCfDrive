@@ -96,6 +96,11 @@ internal sealed class PreviewForm : Form
                 _ => SystemColors.WindowText
             };
         };
+        _grid.EnableHeadersVisualStyles = false;
+        _grid.ColumnHeadersDefaultCellStyle.BackColor = Theme.Page;
+        _grid.ColumnHeadersDefaultCellStyle.ForeColor = SystemColors.ControlText;
+        _grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = Theme.Page;
+        _grid.ColumnHeadersDefaultCellStyle.SelectionForeColor = SystemColors.ControlText;
         _grid.DefaultCellStyle.WrapMode = DataGridViewTriState.True;
         _grid.DefaultCellStyle.Padding = new Padding(4, 3, 4, 3);
         foreach (var (label, width) in new[] { ("Finding", 18), ("Local path", 26), ("Remote path", 26), ("Content", 16), ("Scope", 16), ("Reason", 24) })
