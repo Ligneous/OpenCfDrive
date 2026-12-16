@@ -41,6 +41,7 @@ $queued = Join-Path $script:E2ESyncRoot 'queued-only.txt'
 $editor = $null
 try {
 foreach ($round in 1..2) {
+    Write-Host "Starting synthetic tray cycle $round."
     $tray = Start-Process -FilePath $app -ArgumentList '--background' -PassThru -WindowStyle Hidden
     $null = $tray.Handle
     if (!(Wait-ForCondition { Test-Path -LiteralPath (Get-StateDbPath $script:E2ESyncRoot) } -TimeoutSeconds 45)) {
@@ -64,6 +65,7 @@ foreach ($round in 1..2) {
     $counts = Get-ServiceAnswer 'status'
     $expected = if ($round -eq 1) { (Get-Item -LiteralPath $source).Length } else { 0 }
     if ($counts.BytesDownloaded -ne $expected) { throw 'Unexpected fetch count on first read or restart.' }
+    Write-Host "Resident bytes checked for cycle $round."
     if ($round -eq 1) {
         $editor = [IO.File]::Open($queued, 'CreateNew', 'ReadWrite', 'Read')
         $queuedData = [Text.Encoding]::UTF8.GetBytes('pending editor buffer')
@@ -78,7 +80,9 @@ foreach ($round in 1..2) {
         }).Count -eq 1
     })) { throw 'Missing queued local upload.' }
     if (Test-Path -LiteralPath (Join-Path $server 'queued-only.txt')) { throw 'Unexpected upload.' }
+    Write-Host "Verified the waiting transfer for cycle $round. Closing tray."
     if ((Invoke-Program $app @('--quit')) -ne 0 -or !$tray.WaitForExit(30000)) { throw 'Tray did not quit.' }
+    Write-Host "Stopping the verified worker for cycle $round."
     if (!(Get-ServiceAnswer 'stop').stopping -or !$worker.WaitForExit(30000)) { throw 'Service did not stop.' }
     Write-Host "Hosted tray and service cycle $round passed."
 }
@@ -94,6 +98,7 @@ try {
     $data = [Text.Encoding]::UTF8.GetBytes('never uploaded')
     $stream.Write($data, 0, $data.Length)
 } finally { $stream.Dispose() }
+Write-Host "Both service cycles stopped. Checking the queued and never-discovered local copies."
 $localReceipt = (Get-FileHash -LiteralPath $pending).Hash
 $assertRetained = {
     if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($queued)) -cne [Convert]::ToBase64String($queuedData) -or
