@@ -13,7 +13,7 @@ internal sealed class AdoptionSession : IDisposable
     private readonly List<string> _names = [];
     private readonly string _workId;
     private readonly SqliteMetadataStore _store;
-    private readonly Samples.Catalog _catalog;
+    private readonly IRemoteInventory _catalog;
     private readonly string _scope;
     private readonly string _root;
     private readonly string _rootId;
@@ -28,7 +28,8 @@ internal sealed class AdoptionSession : IDisposable
         _root = _work.CreateSubdirectory("sample").FullName;
         _rootId = CloudPlaceholderService.RootIdentity(_root) ?? throw new IOException();
         _scope = $"fixture/{library}/{folder}";
-        _catalog = new(folder);
+        _catalog = folder == Folder.Koofr ? new KoofrSample() : new Samples.Catalog(folder);
+        if (_catalog is KoofrSample sample) _scope = sample.Binding;
         _store = new(Path.Combine(_work.FullName, "rehearsal.db"));
         _store.Initialize();
         void Seed(string name, string text)
@@ -37,7 +38,11 @@ internal sealed class AdoptionSession : IDisposable
             _names.Add(name);
             output.Write(Encoding.UTF8.GetBytes(text));
         }
-        if (folder == Folder.Ready)
+        if (folder == Folder.Koofr)
+        {
+            foreach (var (name, text) in KoofrSample.Payloads()) Seed(name, text);
+        }
+        else if (folder == Folder.Ready)
         {
             for (int i = 0; i < 130; i++) Seed(Samples.SampleName(i), $"sample-{i}");
         }
@@ -83,7 +88,7 @@ internal sealed class AdoptionSession : IDisposable
                     entry.Digest.Split(':')[0], _ => { }, token);
                 ok = volume.Unchanged() && hash == entry.Digest && remote.TryGetValue(entry.Path, out var item) &&
                     item.Path == entry.Path && !item.IsDirectory && item.Size == entry.Stamp.Size &&
-                    FileVersions.SameHash(hash, item.Hash) == true;
+                    item.ModifiedTime == entry.Modified && FileVersions.SameHash(hash, item.Hash) == true;
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             status = new(status.Processed + 1, status.Verified + (ok ? 1 : 0), status.Failed + (ok ? 0 : 1),

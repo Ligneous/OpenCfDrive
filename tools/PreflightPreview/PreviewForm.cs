@@ -11,7 +11,7 @@ internal sealed class PreviewForm : Form
     private static readonly string[] Categories =
         ["Identical", "Different", "Local only", "Remote only", "Conflict", "Unknown", "Paired folders"];
     private readonly ComboBox _library = Choice("Local library", "Working copy", "Archive");
-    private readonly ComboBox _folder = Choice("Remote folder", "Sample / Documents", "Sample / Missing page", "Sample / Large catalog", "Sample / Unverified list", "Sample / Matched library");
+    private readonly ComboBox _folder = Choice("Remote folder", "Sample / Documents", "Sample / Missing page", "Sample / Large catalog", "Sample / Unverified list", "Sample / Matched library", "Koofr / Synthetic object checks");
     private readonly ComboBox _filter = Choice("Finding", ["All findings", .. Categories]);
     private readonly TextBox _search = new() { AccessibleName = "Search all findings", PlaceholderText = "Search paths or reasons", Dock = DockStyle.Fill };
     private readonly Button _start = Theme.Button("Start scan");
@@ -230,7 +230,7 @@ internal sealed class PreviewForm : Form
             var library = (Library)_library.SelectedIndex;
             var folder = (Folder)_folder.SelectedIndex;
             PreflightReport report;
-            if (folder is Folder.Ready or Folder.Documents)
+            if (folder is Folder.Ready or Folder.Documents or Folder.Koofr)
             {
                 _session = new AdoptionSession(library, folder);
                 report = await _session.ScanAsync(_store, latest, stop.Token);
@@ -240,7 +240,7 @@ internal sealed class PreviewForm : Form
             else
             {
                 report = await Samples.ScanAsync(library, folder, latest, stop.Token, _store.Append);
-                _outcome.Text = "Report-only sample. Choose Documents or Matched library for adoption.";
+                _outcome.Text = "Report only. Choose Documents, Matched library or Synthetic object checks to rehearse.";
             }
             _store.Finish(report);
             clock.Stop();
