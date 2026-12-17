@@ -1,5 +1,5 @@
 // Object-read shares the B-read fixture and strict JSON checks. Only the
-// reviewed build can connect, and only to the six fixed metadata targets.
+// reviewed builds can connect, each with its own fixed metadata scope.
 package main
 
 import (
@@ -23,7 +23,6 @@ import (
 )
 
 const origin = "https://app.koofr.net"
-const summary = "lists=2 matched_each=1003 files_info=2 versions_consistent=true content_requests=0"
 
 type scope struct{ user, mount, folder string }
 
@@ -36,10 +35,17 @@ func (s scope) targets() []string {
 	prefix := url.QueryEscape(s.folder + "/catalog")
 	list := mount + "/files/list?path=" + prefix
 	info := mount + "/files/info?path=" + prefix + "%2F"
+	if diagnostic {
+		return []string{"/api/v2/user", mount, list, info + "empty"}
+	}
 	return []string{"/api/v2/user", mount, list, info + "empty", info + "original", list}
 }
 func (s scope) seal() string {
-	fields := []string{"Object-read/v1", origin, "device", "hosted", s.user, s.mount, "GET"}
+	domain := "Object-read/v1"
+	if diagnostic {
+		domain = "Empty-info/v1"
+	}
+	fields := []string{domain, origin, "device", "hosted", s.user, s.mount, "GET"}
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(append(fields, s.targets()...), "\n"))))
 }
 
@@ -97,6 +103,7 @@ func capture(ctx context.Context, s scope, email, pass string, t http.RoundTripp
 	}
 	labels := []string{"identity", "mount", "listing-before", "info-empty", "info-original", "listing-after"}
 	var first map[string]catalog.Entry
+	var empty fields
 	parent := s.folder + "/catalog"
 	left := int64(2 * catalog.Limit)
 	for i, target := range s.targets() {
@@ -127,6 +134,9 @@ func capture(ctx context.Context, s scope, email, pass string, t http.RoundTripp
 				return catalog.Stop
 			}
 			for j, e := range c.Files {
+				if diagnostic && e.Name == "empty" {
+					empty = rows[j]
+				}
 				if !match(rows[j], e) || (i == 5 && !match(rows[j], first[e.Name])) {
 					return catalog.Stop
 				}
@@ -136,6 +146,9 @@ func capture(ctx context.Context, s scope, email, pass string, t http.RoundTripp
 			}
 		case 3, 4:
 			name := []string{"empty", "original"}[i-3]
+			if diagnostic {
+				explain(audit, f, empty, parent+"/"+name, first[name])
+			}
 			// Missing independent path is a stop, even when name and MD5 match.
 			if !eq(f, "path", parent+"/"+name) || !match(f, first[name]) {
 				fmt.Fprintf(audit, "%s object evidence missing or inconsistent\n", labels[i])
@@ -184,7 +197,7 @@ func run(args []string, input io.Reader, out io.Writer) error {
 		fmt.Fprintln(out, s.seal())
 		return nil
 	}
-	if next() != "OBJECT-READ "+s.seal() {
+	if next() != confirmation+" "+s.seal() {
 		return catalog.Stop
 	}
 	email, pass := next(), next()

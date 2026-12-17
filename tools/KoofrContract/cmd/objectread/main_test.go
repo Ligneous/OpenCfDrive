@@ -46,7 +46,7 @@ func TestOfflineAndGrants(t *testing.T) {
 	if run([]string{"scope"}, strings.NewReader(scopeInput), &out) != nil || out.String() != s.seal()+"\n" || len(s.seal()) != 64 {
 		t.Fatal("grant")
 	}
-	for _, input := range []string{scopeInput, scopeInput + "READ " + s.seal() + "\n", scopeInput + "OBJECT-READ " + (scope{s.user, s.mount + "-neighbor", s.folder}).seal() + "\n", scopeInput + "OBJECT-READ " + s.seal() + "\nfixture.invalid\nsample\nextra\n"} {
+	for _, input := range []string{scopeInput, scopeInput + "READ " + s.seal() + "\n", scopeInput + confirmation + " " + (scope{s.user, s.mount + "-neighbor", s.folder}).seal() + "\n", scopeInput + confirmation + " " + s.seal() + "\nfixture.invalid\nsample\nextra\n"} {
 		out.Reset()
 		if run([]string{"capture"}, strings.NewReader(input), &out) == nil || out.Len() != 0 {
 			t.Fatal("invalid scope accepted")
@@ -60,17 +60,32 @@ func TestOfflineAndGrants(t *testing.T) {
 	}
 }
 
-func TestSixGetsOnly(t *testing.T) {
-	for _, fault := range []struct {
+func TestFixedGetsOnly(t *testing.T) {
+	expected := int32(6)
+	if diagnostic {
+		expected = 4
+	}
+	if int32(len(sampleScope.targets())) != expected {
+		t.Fatal("target count")
+	}
+	faults := []struct {
 		kind string
 		sent int32
 	}{
-		{"ok", 6}, {"cancel", 0}, {"user", 1}, {"duplicate", 1}, {"owner", 2}, {"mount", 2}, {"shared", 2}, {"origin", 2}, {"permissions", 2},
+		{"ok", expected}, {"cancel", 0}, {"user", 1}, {"duplicate", 1}, {"owner", 2}, {"mount", 2}, {"shared", 2}, {"origin", 2}, {"permissions", 2},
 		{"extra", 3}, {"omission", 3}, {"path", 4}, {"null-path", 4}, {"missing-path", 4}, {"missing-size", 4}, {"wrong-type", 4}, {"case", 4},
 		{"hash", 4}, {"modified", 4}, {"wrong-name", 4}, {"duplicate-path", 4}, {"string-size", 4}, {"empty", 4}, {"oversize", 4}, {"denied", 4},
-		{"redirect", 4}, {"range", 4}, {"wrong-media", 4}, {"unexpected-link", 4}, {"canceled", 4}, {"lost", 4}, {"original", 5},
-		{"changed", 6}, {"duplicate-entry", 6}, {"missing", 6}, {"page", 6}, {"reordered", 6},
-	} {
+		{"redirect", 4}, {"range", 4}, {"wrong-media", 4}, {"unexpected-link", 4}, {"canceled", 4}, {"lost", 4},
+	}
+	if !diagnostic {
+		faults = append(faults, []struct {
+			kind string
+			sent int32
+		}{
+			{"original", 5}, {"changed", 6}, {"duplicate-entry", 6}, {"missing", 6}, {"page", 6}, {"reordered", 6},
+		}...)
+	}
+	for _, fault := range faults {
 		t.Run(fault.kind, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -202,6 +217,11 @@ func TestSixGetsOnly(t *testing.T) {
 			var out bytes.Buffer
 			err := capture(ctx, sampleScope, "fixture.invalid", "secret", wire{srv}, &out)
 			want := fault.kind == "ok" || fault.kind == "reordered"
+			if diagnostic && (fault.kind == "ok" || fault.kind == "missing-path") {
+				if strings.Count(out.String(), "field=") != 6 || count.Load() != 4 || (fault.kind == "missing-path" && !strings.Contains(out.String(), "field=path json=missing")) {
+					t.Fatal("diagnostic boundary")
+				}
+			}
 			if count.Load() != fault.sent || (err == nil) != want || strings.Contains(out.String(), summary) != want {
 				t.Fatalf("invalid disposition count=%d", count.Load())
 			}
