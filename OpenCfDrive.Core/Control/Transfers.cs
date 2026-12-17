@@ -6,6 +6,9 @@ public enum TransferKind
 {
     Upload,
     Download,
+
+    // A presentation row in the flyout only. Never submitted as a transfer.
+    Activity,
 }
 
 public enum TransferState
@@ -37,6 +40,20 @@ public sealed record Transfer(
     string? Problem = null,
     DateTimeOffset? RetryAt = null)
 {
+    [JsonIgnore]
+    public ActivityEvent? Activity { get; init; }
+
+    [JsonIgnore]
+    internal string? OperationId { get; init; }
+
+    [JsonIgnore]
+    internal long? Received { get; init; }
+
+    // Done means bytes were sent. Preserve the independent verification
+    // outcome across both the existing IPC contract and the recent cache.
+    [JsonIgnore]
+    public bool VerificationPending => State == TransferState.Done && Problem != null;
+
     /// <summary>The file's name.</summary>
     [JsonIgnore]
     public string Name => Path[(Path.LastIndexOf('/') + 1)..];
@@ -49,6 +66,7 @@ public sealed record Transfer(
 /// <summary>What is on its way now, oldest first, and what was lately, newest first.</summary>
 public sealed record TransferList(IReadOnlyList<Transfer> Active, IReadOnlyList<Transfer> Recent)
 {
+    public IReadOnlyList<ActivityEvent>? History { get; init; }
     public static TransferList Empty { get; } = new([], []);
 }
 
@@ -121,7 +139,18 @@ public sealed class TransferLog
         }
     }
 
+    internal void BindOperation(long id, string operationId)
+    {
+        lock (_gate)
+        {
+            var at = _active.FindIndex(t => t.Id == id);
+            if (at >= 0) _active[at] = _active[at] with { OperationId = operationId };
+        }
+    }
+
     public void Done(long id) => End(id, TransferState.Done, null);
+
+    internal void SentUnverified(long id) => End(id, TransferState.Done, "Upload verification pending");
 
     public void Failed(long id, string problem) => End(id, TransferState.Failed, problem);
 
@@ -211,9 +240,10 @@ public sealed class TransferLog
 
             var was = _active[at];
             _active.RemoveAt(at);
-            _received.Remove(id);
+            _received.Remove(id, out var received);
             ended = was with
             {
+                Received = received > 0 ? received : null,
                 State = state,
                 Time = _time.GetUtcNow(),
                 Bytes = state == TransferState.Done ? was.Size : was.Bytes,

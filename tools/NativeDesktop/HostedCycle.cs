@@ -1,0 +1,166 @@
+using System.Runtime.InteropServices;
+using System.Text;
+using OpenCfDrive.Core.CloudFiles;
+using OpenCfDrive.Core.Control;
+using OpenCfDrive.Core.Interop;
+using OpenCfDrive.Core.Storage;
+using OpenCfDrive.Lab;
+using PreflightPreview;
+
+namespace OpenCfDrive.App;
+
+// Compiled only for disposable hosted CI. The distributed desktop build
+// cannot parse a request to register a root or exercise the converter.
+internal static class HostedCycle
+{
+    private static void Check(bool value) { if (!value) throw new IOException(); }
+    internal static async Task<int> Verify()
+    {
+        if (!HostedVerifier.Hosted || Directory.Exists(NativeWorker.DirectoryPath)) return 10;
+        using (var form = new NativeSettings())
+        {
+            form.Show();
+            Application.DoEvents();
+            form.Hide();
+        }
+        return await Task.Run(async () =>
+        {
+            var stage = 11;
+            try
+            {
+                await using (var link = new WorkerLink())
+                {
+                    foreach (var (op, prefix) in new[]
+                    {
+                        ("start", "Ready"), ("range", "Blocked"), ("scan", "Matched 3"), ("approve", "Verified 3"),
+                        ("range", "Read "), ("exercise", "Scratch cycle"), ("cfapi", "Resident")
+                    })
+                    {
+                        if (!(await link.Send(op)).StartsWith(prefix, StringComparison.Ordinal)) return stage;
+                        stage++;
+                    }
+                }
+                var history = new SqliteMetadataStore(NativeWorker.History);
+                var first = history.Activities();
+                Check(first.Count(x => x.Kind == ActivityKind.Upload && x.State == ActivityState.Succeeded) == 2);
+                Check(first.Count(x => x.Kind == ActivityKind.RemoteDelete && x.State == ActivityState.Succeeded) == 2);
+                Check(first.Count(x => x.Kind == ActivityKind.Adopt && x.State == ActivityState.Succeeded) == 3);
+                Check(first.Any(x => x.Kind == ActivityKind.Release && x.Released > 0));
+                stage++;
+                await using (var restart = new WorkerLink())
+                {
+                    Check((await restart.Send("start")).StartsWith("Ready"));
+                    Check((await restart.Send("exercise")).StartsWith("Blocked"));
+                    Check(first.SequenceEqual(history.Activities()));
+                }
+                return 0;
+            }
+            catch { return stage; }
+        }).ConfigureAwait(false);
+    }
+
+    internal static async Task Run(SqliteMetadataStore history, CancellationToken token)
+    {
+        await ConvertSample(history, true, token);
+        await ConvertSample(history, false, token);
+    }
+
+    private static async Task ConvertSample(SqliteMetadataStore history, bool protectedOnly, CancellationToken token)
+    {
+        Check(HostedVerifier.Hosted);
+        var work = Directory.CreateTempSubdirectory("native-hosted-");
+        var root = work.CreateSubdirectory("drive").FullName;
+        var db = Path.Combine(work.FullName, "adoption.db");
+        var cloud = new CloudPlaceholderService();
+        using var catalog = new NativeSample();
+        var backend = catalog.Backend;
+        var store = new SqliteMetadataStore(db);
+        store.Initialize();
+        foreach (var (name, text) in NativeSample.Payloads())
+        {
+            using var file = new FileStream(Path.Combine(root, name), FileMode.CreateNew, FileAccess.Write);
+            file.Write(Encoding.UTF8.GetBytes(text));
+        }
+        var selection = new Core.Backends.ProtectedSample(backend);
+        Core.Migration.IRemoteInventory inventory = protectedOnly ? selection : catalog;
+        var scope = protectedOnly ? selection.Scope : catalog.Binding;
+        var (plan, report) = await store.PreviewAdoptionAsync(root, scope, inventory, token);
+        Check(protectedOnly ? plan.Excluded > 0 && plan.Header.Count == 1 && report.Partial :
+            plan.Excluded == 0 && report.MatchedFiles == 3 && report.ReusableBytes == 65543);
+        store.SaveAdoption(plan, plan.Approval);
+        int conversions = 0;
+        var target = new HostedVerifier(root, db, cloud, inventory, plan, () => conversions++) { Scope = scope };
+        var registration = new CF_SYNC_REGISTRATION
+        {
+            StructSize = (uint)Marshal.SizeOf<CF_SYNC_REGISTRATION>(),
+            ProviderName = "Native Desktop Fixture", ProviderVersion = "1.0"
+        };
+        var policy = new CF_SYNC_POLICIES
+        {
+            StructSize = (uint)Marshal.SizeOf<CF_SYNC_POLICIES>(),
+            Hydration = new() { Primary = (ushort)CF_HYDRATION_POLICY_PRIMARY.CF_HYDRATION_POLICY_FULL },
+            Population = new() { Primary = (ushort)CF_POPULATION_POLICY_PRIMARY.CF_POPULATION_POLICY_FULL }
+        };
+        Check(CloudPlaceholderService.RootIdentity(root) == plan.RootId && !SyncRootRegistrar.IsSyncRoot(root));
+        Check(CfApi.Succeeded(CfApi.CfRegisterSyncRoot(root, ref registration, ref policy,
+            CF_REGISTER_FLAGS.CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT)));
+        try
+        {
+            using var connection = new SyncRootConnection(store, backend);
+            Check(connection.Connect(root));
+            if (protectedOnly)
+            {
+                var single = await store.AdoptAsync(root, plan.Approval, target, null, token);
+                Check(single.Verified == 1 && single.Failed == 0 && conversions == 1);
+                foreach (var (name, text) in NativeSample.Payloads())
+                {
+                    var local = Path.Combine(root, name);
+                    Check(cloud.QueryState(local).IsPlaceholder == (name == "original"));
+                    Check(File.ReadAllText(local) == text);
+                }
+                Check(store.GetPendingChanges().Count == 0 && backend.BytesReceived == 0);
+                using var review = store.AcquireAdoption();
+                try { await store.CheckHandoffAsync(root, plan.Approval, target, review, token); }
+                catch (InvalidOperationException) { return; }
+                throw new IOException("Excluded objects must block activation.");
+            }
+            using var interrupt = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var first = await store.AdoptAsync(root, plan.Approval, target, p =>
+            {
+                if (p.Verified == 1) interrupt.Cancel();
+            }, interrupt.Token);
+            Check(first.Cancelled && first.Verified == 1);
+            var reopened = new SqliteMetadataStore(db);
+            var final = await reopened.AdoptAsync(root, plan.Approval, target, null, token);
+            Check(final.Verified == 3 && final.Failed == 0 && conversions == 3);
+            using var ownership = SqliteMetadataStore.OwnRoot(root);
+            using var lease = reopened.AcquireAdoption();
+            await reopened.CheckHandoffAsync(root, plan.Approval, target, lease, token);
+            Check(backend.BytesReceived == 0 && reopened.GetPendingChanges().Count == 0);
+            foreach (var row in reopened.Activities(kind: ActivityKind.Adopt))
+                history.RecordActivity(Guid.NewGuid().ToString("N"), "native-hosted", plan.RootId, row.Kind,
+                    row.State, row.Path, size: row.Size, transferred: row.Transferred);
+            const string key = "original";
+            var path = Path.Combine(root, key);
+            var pinned = await backend.StatAsync(key, token);
+            var original = Encoding.UTF8.GetBytes(NativeSample.Payloads().Single(f => f.Name == key).Text);
+            Check(File.ReadAllBytes(path).SequenceEqual(original) && backend.BytesReceived == 0);
+            var before = CloudPlaceholderService.GetOnDiskSize(path);
+            Check(pinned.Size == original.Length && cloud.Dehydrate(path, pinned.Size) && cloud.QueryState(path).Partial);
+            var after = CloudPlaceholderService.GetOnDiskSize(path);
+            Check(after >= 0 && before > after);
+            history.RecordActivity(Guid.NewGuid().ToString("N"), "native-hosted", plan.RootId, ActivityKind.Release,
+                ActivityState.Succeeded, key, released: before - after);
+            var bytes = await Task.Run(() => File.ReadAllBytes(path), token).WaitAsync(token);
+            Check(bytes.SequenceEqual(original) && backend.BytesReceived == original.Length && !cloud.QueryState(path).Partial);
+            history.RecordActivity(Guid.NewGuid().ToString("N"), "native-hosted", plan.RootId, ActivityKind.Download,
+                ActivityState.Succeeded, key, size: original.Length, transferred: backend.BytesReceived);
+        }
+        finally
+        {
+            Check(CloudPlaceholderService.RootIdentity(root) == plan.RootId);
+            Check(CfApi.Succeeded(CfApi.CfUnregisterSyncRoot(root)));
+            // Retain all data on this disposable runner, even on a failed assertion.
+        }
+    }
+}

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
+using OpenCfDrive.Core.Control;
 using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Migration;
 using OpenCfDrive.Core.Models;
@@ -70,6 +71,8 @@ public sealed partial class SqliteMetadataStore
         var data = cmd.Parameters.Add("$data", SqliteType.Text);
         var finding = cmd.Parameters.Add("$finding", SqliteType.Text);
         var count = 0;
+        var sample = remote as Backends.ProtectedSample;
+        if (sample != null && scope != sample.Scope) throw ChangedPlan();
         void Append(PreflightRow row)
         {
             reportRow?.Invoke(row);
@@ -83,6 +86,9 @@ public sealed partial class SqliteMetadataStore
                     FileVersions.SameHash(row.LocalHash, row.RemoteHash) == true)
                     entry = new(row.LocalPath, stamp, row.LocalHash!, row.RemoteModified, false);
             }
+            if (sample != null)
+                entry = sample.Select(row) ? new(row.LocalPath!, row.LocalStamp!.Value, row.LocalHash!,
+                    row.RemoteModified, false) : null;
             if (entry != null) count = checked(count + 1);
             path.Value = (object?)entry?.Path ?? DBNull.Value;
             folder.Value = entry?.Directory == true ? 1 : 0;
@@ -93,7 +99,13 @@ public sealed partial class SqliteMetadataStore
 
         var report = await MigrationPreflight.ScanAsync(root, remote, Append, progress, 50, token);
         token.ThrowIfCancellationRequested();
-        if (report.Partial || identity != CloudPlaceholderService.RootIdentity(root) ||
+        // A protected sample must retain an explicit gap in the seal. Both
+        // handoff and activation reject any plan that has exclusions.
+        var usable = sample == null ? !report.Partial :
+            count == 1 && report.Entries > count && !report.RemoteComplete && report.LocalComplete &&
+            !report.Cancelled && !report.Limited && report.IncompleteScopes == 1 &&
+            report.UnscannedDirectories == 0 && report.Counts[Finding.Conflict] == 0;
+        if (!usable || identity != CloudPlaceholderService.RootIdentity(root) ||
             revision != (remote as IRevisionInventory)?.Revision || revision == "")
             throw new InvalidDataException("Incomplete adoption inventory.");
         cmd.CommandText = """
@@ -242,7 +254,11 @@ public sealed partial class SqliteMetadataStore
         cmd.Parameters.AddWithValue("$approval", approval);
         var plan = JsonSerializer.Deserialize<AdoptionHeader>((string?)cmd.ExecuteScalar() ?? throw ChangedPlan())!;
         bool Current() => target.Scope == plan.Scope && CloudPlaceholderService.RootIdentity(root) == plan.RootId;
-        Task<bool> Fresh(AdoptionEntry item) => plan.Revision == null
+        if (target.Inventory is Backends.ProtectedSample selection &&
+            (plan.Scope != selection.Scope || plan.Excluded <= 0 || plan.Count != 1 || plan.Revision != null))
+            throw ChangedPlan();
+        Task<bool> Fresh(AdoptionEntry item) => target.Inventory is Backends.ProtectedSample sample
+            ? sample.Recheck(item, token) : plan.Revision == null
             ? CurrentRemoteAsync(target.Inventory, item, token)
             : Task.FromResult((target.Inventory as IRevisionInventory)?.Revision == plan.Revision);
         if (approval != Seal(cmd, plan, token) || !Current() || PendingHold() != null || GetPendingChanges().Count != 0)
@@ -316,6 +332,9 @@ public sealed partial class SqliteMetadataStore
                 update.Parameters.AddWithValue("$n", i);
                 update.Parameters.AddWithValue("$phase", done ? 2 : 1);
                 if (update.ExecuteNonQuery() != 1 || !Current()) throw ChangedPlan();
+                if (!done)
+                    Append(update, $"adopt/{i}", Control.ActivityKind.Adopt, ActivityState.Succeeded, key,
+                        size: size, transferred: 0, backend: "adoption", scope: Evidence(new { plan.RootId, plan.Scope }));
                 tx.Commit();
                 AdoptionWriteTime += Stopwatch.GetElapsedTime(began);
                 status = status with { Processed = i + 1, Verified = status.Verified + 1,

@@ -1,7 +1,11 @@
 using Microsoft.Data.Sqlite;
+using OpenCfDrive.Core.Control;
 using OpenCfDrive.Core.CloudFiles;
 
 namespace OpenCfDrive.Core.Storage;
+
+internal sealed record GuardActivity(string Operation, string Backend, string Scope, ActivityKind Kind, string Path,
+    string? Target, long? Size, long? Bytes, string Evidence);
 
 internal enum GuardDirection { Incoming, Outgoing }
 internal enum GuardSource { Sync, Replay, MoveOut, Explicit, BackendFailure }
@@ -123,7 +127,8 @@ public sealed partial class SqliteMetadataStore
 
     internal GuardReceipt ReserveImpact(GuardDirection direction, GuardSource source, Impact proposed,
         long baseline, RiskReason faults, RiskLimits? policy, DateTimeOffset now, bool preview = false, int filesAtRisk = 0,
-        GuardPlan? plan = null, bool chargeAttempt = false, Mutation? mutation = null)
+        GuardPlan? plan = null, bool chargeAttempt = false, Mutation? mutation = null,
+        GuardActivity? operation = null)
     {
         using var db = OpenGuard();
         using var transaction = db.BeginTransaction(deferred: false);
@@ -195,6 +200,16 @@ public sealed partial class SqliteMetadataStore
         command.Parameters.AddWithValue("$state", (int)state);
         var id = (long)command.ExecuteScalar()!;
         if (plan != null) SavePlan(command, id, plan, policy);
+        if (operation != null && state == GuardState.Executing)
+            RecordGuardActivity(command, id, operation, ActivityState.Running);
+        if (state is GuardState.Blocked or GuardState.Review)
+            Append(command, $"review/{id}", state == GuardState.Blocked ? ActivityKind.Block : ActivityKind.Review,
+                state == GuardState.Blocked ? ActivityState.Blocked : ActivityState.Waiting,
+                plan?.Rows.FirstOrDefault()?.RemotePath ?? "", reason: assessment.Reasons.ToString());
+        if (state == GuardState.Executing && mutation != null && plan != null)
+            Append(command, $"mutation/{id}", proposed.Moves > 0 ? ActivityKind.Move : ActivityKind.Upload,
+                ActivityState.Running, plan.Rows.FirstOrDefault()?.RemotePath ?? "", mutation.Target,
+                reason: "Intent recorded before dispatch");
         if (mutation != null && state == GuardState.Executing)
             SaveMutation(command, id, mutation);
         try { transaction.Commit(); }
@@ -206,12 +221,19 @@ public sealed partial class SqliteMetadataStore
         return new(id, direction, state, assessment.Decision, assessment.Reasons, 0);
     }
 
-    internal void RecordProgress(long id, long completed, GuardState state)
+    private static void RecordGuardActivity(SqliteCommand command, long id, GuardActivity entry, ActivityState state) =>
+        Append(command, entry.Operation, entry.Kind, state, entry.Path, entry.Target, entry.Size,
+            transferred: state == ActivityState.Succeeded ? entry.Bytes : null, source: ActivitySource.User,
+            related: $"plan/{id}/{entry.Evidence}", backend: entry.Backend, scope: entry.Scope);
+
+    internal void RecordProgress(long id, long completed, GuardState state, GuardActivity? operation = null)
     {
         if (state is not (GuardState.Executing or GuardState.Completed or GuardState.Uncertain or GuardState.Partial))
             throw new ArgumentOutOfRangeException(nameof(state));
         using var db = OpenGuard();
+        using var tx = db.BeginTransaction(deferred: false);
         using var command = db.CreateCommand();
+        command.Transaction = tx;
         command.CommandText = """
             UPDATE SyncGuard SET State=$state, Finished=$count
             WHERE Id=$id AND State=$running AND Finished <= $count
@@ -224,6 +246,25 @@ public sealed partial class SqliteMetadataStore
         command.Parameters.AddWithValue("$done", (int)GuardState.Completed);
         command.Parameters.AddWithValue("$count", completed);
         if (command.ExecuteNonQuery() != 1) throw new InvalidOperationException("Stale operation receipt.");
+        if (operation != null)
+        {
+            command.CommandText = """
+                SELECT count(*) FROM ActivityEvent
+                WHERE OperationId=$operation AND State='Running' AND Related=$reference AND Backend=$backend AND Scope=$scope
+                """;
+            command.Parameters.AddWithValue("$operation", operation.Operation);
+            command.Parameters.AddWithValue("$reference", $"plan/{id}/{operation.Evidence}");
+            command.Parameters.AddWithValue("$backend", operation.Backend);
+            command.Parameters.AddWithValue("$scope", operation.Scope);
+            if ((long)command.ExecuteScalar()! != 1) throw ChangedPlan();
+            RecordGuardActivity(command, id, operation,
+                state == GuardState.Completed ? ActivityState.Succeeded : ActivityState.Unknown);
+        }
+        if (operation == null && state is (GuardState.Partial or GuardState.Uncertain))
+            Append(command, $"hold/{id}", ActivityKind.Pause, ActivityState.Unknown, "",
+                reason: state == GuardState.Partial ? "Partial execution" : "Outcome pending verification",
+                related: $"plan/{id}");
+        tx.Commit();
     }
 
     internal void RecordRefusal(long receipt, IEnumerable<long> pending)
@@ -303,6 +344,17 @@ public sealed partial class SqliteMetadataStore
             command.Parameters.AddWithValue("$bytes", (object?)row.LocalSize ?? DBNull.Value);
             command.Parameters.AddWithValue("$time", (object?)row.LocalWriteUtc?.Ticks ?? DBNull.Value);
             if (command.ExecuteNonQuery() != 1) throw new InvalidOperationException("Stale deletion plan.");
+            command.CommandText = "SELECT Phase FROM GuardItem WHERE Plan=$plan AND ObjectId=$id;";
+            command.Parameters.AddWithValue("$plan", id);
+            var phase = (StepPhase)Convert.ToInt32(command.ExecuteScalar());
+            var state = phase switch
+            {
+                StepPhase.Applied => ActivityState.Acknowledged,
+                StepPhase.VerifiedAbsent => ActivityState.Succeeded,
+                _ => ActivityState.Cancelled
+            };
+            Append(command, $"delete/{id}/{row.Id}", ActivityKind.RemoteDelete, state, row.RemotePath,
+                size: row.Size >= 0 ? row.Size : null, reason: phase.ToString());
         }
     }
 }

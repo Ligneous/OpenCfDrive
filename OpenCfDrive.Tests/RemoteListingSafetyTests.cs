@@ -92,7 +92,30 @@ public sealed class RemoteListingSafetyTests
     internal sealed class Fixture : IAsyncDisposable
     {
         private readonly DirectoryInfo _temp;
-        private readonly HttpListener _listener = new();
+        private readonly HttpListener _listener;
+
+        // TCP port availability alone does not establish an HTTP.sys namespace
+        // reservation. Acquire the actual loopback listener before running the
+        // scenario. Never retry an engine, request, assertion or timeout.
+        private static HttpListener BindFixture()
+        {
+            for (var attempt = 1; ; attempt++)
+            {
+                var candidate = new HttpListener();
+                candidate.Prefixes.Add($"http://{IPAddress.Loopback}:{RcloneTestEnvironment.GetFreePort()}/");
+                try
+                {
+                    candidate.Start();
+                    return candidate;
+                }
+                catch (HttpListenerException error) when (attempt < 3 && error.NativeErrorCode is 5 or 183)
+                {
+                    candidate.Close();
+                    Console.WriteLine("Fixture listener address unavailable. Selecting a fresh loopback address.");
+                }
+                catch { candidate.Close(); throw; }
+            }
+        }
         public readonly CloudSyncEngine Engine;
         public readonly SqliteMetadataStore Store;
         public string Root => Path.Combine(_temp.FullName, "root");
@@ -115,9 +138,8 @@ public sealed class RemoteListingSafetyTests
             Store = new SqliteMetadataStore(Path.Combine(_temp.FullName, "test.db"));
             Store.Initialize();
             Store.UpsertFile("d/", Folder, "d/", 0, false, true, 0, null);
-            var url = $"http://{IPAddress.Loopback}:{RcloneTestEnvironment.GetFreePort()}/";
-            _listener.Prefixes.Add(url);
-            _listener.Start();
+            _listener = BindFixture();
+            var url = _listener.Prefixes.Single();
             Engine = new CloudSyncEngine(Root, "test:", url, Store.DbPath, forceSimulation: true) { ReviewPolicy = limits, AllowFixtureRecovery = true };
             Engine.BindExecutionRoot();
         }

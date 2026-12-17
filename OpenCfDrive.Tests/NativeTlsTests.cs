@@ -5,6 +5,7 @@ using System.Text.Json;
 using Xunit.Abstractions;
 using OpenCfDrive.Core.Backends;
 using OpenCfDrive.Core.Services;
+using OpenCfDrive.Core.Migration;
 using OpenCfDrive.Tests.TestSupport;
 
 namespace OpenCfDrive.Tests;
@@ -93,7 +94,7 @@ public sealed class NativeTlsTests(ITestOutputHelper output)
     {
         await using var server = Server();
         foreach (var fault in new[] { "drift", "ignored", "absent", "start", "end", "total",
-            "length", "compressed", "truncated" })
+            "length", "compressed", "truncated", "extra" })
         {
             server.Fault = "";
             using var backend = server.Connect();
@@ -196,7 +197,7 @@ public sealed class NativeTlsTests(ITestOutputHelper output)
     {
         var data = Enumerable.Range(0, 1024).ToDictionary(i => $"sample-{i}", i => BitConverter.GetBytes(i));
         await using var server = new NativeTlsFixture(data);
-        using var backend = server.Connect();
+        using var backend = server.Connect(shareProbeIdentity: false);
         var keys = data.Keys.Take(128).ToArray();
         var timer = Stopwatch.StartNew();
         var evidence = await backend.ProbeAsync("", keys, default);
@@ -210,6 +211,151 @@ public sealed class NativeTlsTests(ITestOutputHelper output)
         await Assert.ThrowsAsync<IOException>(() => backend.ProbeAsync("", data.Keys.Take(129).ToArray(), default));
         Assert.Equal(130, server.Identities);
         output.WriteLine($"probe_128_ms={timer.Elapsed.TotalMilliseconds:F1} metadata_bytes={server.MetadataBytes}");
+    }
+
+    [Theory]
+    [InlineData(1000, false)]
+    [InlineData(1000, true)]
+    [InlineData(10000, false)]
+    [InlineData(10000, true)]
+    public async Task CompareOneProbeUnderTheSameWireContract(int count, bool shared)
+    {
+        var files = Enumerable.Range(0, count).ToDictionary(i => $"sample-{i:D5}", BitConverter.GetBytes);
+        await using var server = new NativeTlsFixture(files);
+        using var backend = server.Connect(shareProbeIdentity: shared);
+        var keys = files.Keys.Take(128).ToArray();
+        var bytes = GC.GetTotalAllocatedBytes();
+        var timer = Stopwatch.StartNew();
+        var evidence = await backend.ProbeAsync("", keys, default);
+        var probe = timer.Elapsed;
+        var allocated = GC.GetTotalAllocatedBytes() - bytes;
+        Assert.Equal(keys, evidence.CheckedPaths);
+        Assert.Equal(count, evidence.Observed.Items.Count);
+        Assert.False(evidence.Observed.Complete);
+        Assert.Equal(128, server.InfoRequests);
+        Assert.Equal(2, server.ListRequests);
+        Assert.Equal(shared ? 2 : 130, server.Identities);
+        Assert.Equal(shared ? 2 : 130, server.Mounts);
+        Assert.Equal(shared ? 1 : 390, server.Connections);
+        Assert.Equal(0, server.ContentRequests + server.Rejected);
+
+        timer.Restart();
+        using var report = new ReportStore();
+        var summary = new PreflightReport();
+        foreach (var item in evidence.Observed.Items)
+        {
+            var row = new PreflightRow(null, item.Path, null, false, null, item.Size,
+                Finding.Unknown, "observation", RemoteHash: item.Hash);
+            summary.Add(row, 0);
+            report.Append(row);
+        }
+        report.Finish(summary);
+        var store = timer.Elapsed;
+        Assert.Equal(count, report.Read(Finding.Unknown, "", 0).Total);
+        output.WriteLine($"batch count={count} shared={shared} probe_ms={probe.TotalMilliseconds:F1} " +
+            $"metadata_bytes={server.MetadataBytes} allocated={allocated} report_ms={store.TotalMilliseconds:F1}");
+    }
+
+    [Theory]
+    [InlineData("disconnect")]
+    [InlineData("lost")]
+    [InlineData("revoked")]
+    public async Task SharedProbeInvalidatesOnDisconnectPermissionLossOrChangedOwner(string fault)
+    {
+        await using var server = Server();
+        using var backend = server.Connect();
+        server.Fault = fault;
+        await Refused(() => backend.ProbeAsync("", [Sample], default));
+        Assert.False(backend.Identity.VerifiedAccount);
+        Assert.Equal(fault == "disconnect" ? 0 : 1, server.InfoRequests);
+        Assert.Equal(0, server.ContentRequests);
+        server.Fault = "";
+        var previous = server.Identities;
+        var recovered = await backend.ProbeAsync("", [Sample], default);
+        Assert.Equal([Sample], recovered.CheckedPaths);
+        Assert.Equal(previous + 2, server.Identities);
+        Assert.False(recovered.Observed.Complete);
+    }
+
+    [Fact]
+    public async Task ChangedCredentialsAreStoppedBeforeNextRequest()
+    {
+        await using var server = Server();
+        using var backend = server.Connect(valid: () => server.ListRequests == 0);
+        await Refused(() => backend.ProbeAsync("", [Sample], default));
+        Assert.Equal(1, server.ListRequests);
+        Assert.Equal(0, server.InfoRequests + server.Rejected);
+        Assert.False(backend.Identity.VerifiedAccount);
+    }
+
+    [Fact]
+    public async Task RebindingCreatesAnIndependentReaderWithoutRefreshingAnOldPlaceholder()
+    {
+        var files = new Dictionary<string, byte[]> { [Sample] = "before"u8.ToArray() };
+        await using var server = new NativeTlsFixture(files);
+        using var backend = server.Connect();
+        var before = await backend.StatAsync(Sample, default);
+        await using var first = await backend.OpenRangeAsync(Sample, 1, 3);
+        files[Sample] = "change"u8.ToArray();
+        await Refused(() => backend.BindVersionAsync(before, default));
+        var after = Assert.Single((await backend.ListAsync("", default)).Items);
+        var reader = await backend.BindVersionAsync(after, default);
+        await Refused(() => backend.OpenRangeAsync(Sample, 1, 3));
+        await Refused(() => reader.OpenRangeAsync("other", 1, 3));
+        await using var second = await reader.OpenRangeAsync(Sample, 1, 3);
+        var bytes = new byte[3];
+        await first.ReadExactlyAsync(bytes);
+        Assert.Equal("efo"u8.ToArray(), bytes);
+        await second.ReadExactlyAsync(bytes);
+        Assert.Equal("han"u8.ToArray(), bytes);
+        Assert.Equal(2, server.ContentRequests);
+    }
+
+    [Fact]
+    public async Task FullDigestAndSpaceLimitPreventInvalidOrUnboundedReads()
+    {
+        await using var server = Server();
+        using var backend = server.Connect(scratchBudget: 10);
+        await backend.StatAsync(Sample, default);
+        server.Fault = "corrupt";
+        await Refused(() => backend.OpenRangeAsync(Sample, 0, 10));
+        Assert.Equal(0, backend.ReservedBytes);
+        server.Fault = "";
+        await using var full = await backend.OpenRangeAsync(Sample, 0, 10);
+        await Refused(() => backend.OpenRangeAsync(Sample, 0, 1));
+        Assert.Equal(10, backend.ReservedBytes);
+        Assert.Equal(2, server.ContentRequests);
+    }
+
+    [Fact]
+    public async Task ReaderSlotsAndReservedScratchOutliveTheDownload()
+    {
+        await using var server = Server();
+        using var backend = server.Connect();
+        await backend.StatAsync("empty", default);
+        await using var empty = await backend.OpenRangeAsync("empty", 0, 0);
+        Assert.Equal(-1, empty.ReadByte());
+        Assert.Equal(0, server.ContentRequests);
+        await backend.StatAsync(Sample, default);
+        await using var first = await backend.OpenRangeAsync(Sample, 1, 3);
+        await using var second = await backend.OpenRangeAsync(Sample, 3, 4);
+        Assert.Equal(7, backend.ReservedBytes);
+        Assert.False(first.CanWrite);
+        using var stop = new CancellationTokenSource();
+        var blocked = backend.OpenRangeAsync(Sample, 2, 5, stop.Token);
+        Assert.False(blocked.IsCompleted);
+        await stop.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => blocked);
+        Assert.Equal(2, server.ContentRequests);
+        first.Dispose();
+        first.Dispose();
+        Assert.Equal(4, backend.ReservedBytes);
+        await using var third = await backend.OpenRangeAsync(Sample, 0, 2);
+        Assert.Equal(6, backend.ReservedBytes);
+        backend.Dispose();
+        Assert.False(second.CanRead);
+        Assert.False(third.CanRead);
+        Assert.Equal(0, backend.ReservedBytes);
     }
 
     [Theory]
