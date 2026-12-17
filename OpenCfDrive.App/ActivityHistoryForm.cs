@@ -9,7 +9,7 @@ public sealed class ActivityHistoryForm : Form
     private const int PageSize = 75;
     private readonly SqliteMetadataStore _store;
     private readonly string _root;
-    private readonly TextBox _search = new() { PlaceholderText = "Search a name or path", AccessibleName = "Search paths", MaxLength = 4096, Width = 235 };
+    private readonly TextBox _search = new() { PlaceholderText = "Search a name or path", AccessibleName = "Search paths", MaxLength = 4096, Dock = DockStyle.Fill, Margin = new(0, 7, 12, 4) };
     private readonly ComboBox _kind = Filter("All operations", Enum.GetNames<ActivityKind>());
     private readonly ComboBox _state = Filter("All states", Enum.GetNames<ActivityState>());
     private readonly ComboBox _order = Filter("Newest first", ["Oldest first"]);
@@ -20,6 +20,11 @@ public sealed class ActivityHistoryForm : Form
     private readonly Button _locate = Theme.Button("Show in folder");
     private readonly Button _apply = Theme.Button("Refresh");
     private readonly Label _status = Theme.Text();
+    private readonly CheckBox _dates = new() { Text = "Date range", AutoSize = true, Margin = new(12, 7, 0, 0) };
+    private readonly CheckBox _events = new() { Text = "Show every event", AutoSize = true, Margin = new(12, 7, 0, 0) };
+    private readonly Button _timeline = Theme.Button("Timeline");
+    private bool _showingOperation;
+    private ActivityEvent? _operation;
     private readonly DataGridView _grid = new()
     {
         AccessibleName = "Activity events", AutoGenerateColumns = false, AllowUserToAddRows = false,
@@ -47,11 +52,11 @@ public sealed class ActivityHistoryForm : Form
         Text = "Activity history";
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Theme.Page;
-        MinimumSize = new Size(720, 530);
-        ClientSize = new Size(940, 640);
+        MinimumSize = new Size(750, 570);
+        ClientSize = new Size(988, 686);
         var layout = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill, ColumnCount = 1, Padding = new Padding(16), RowCount = 6,
+            Dock = DockStyle.Fill, ColumnCount = 1, Padding = new Padding(16), RowCount = 7,
             ColumnStyles = { new ColumnStyle(SizeType.Percent, 100) }
         };
         void Add(Control child, bool stretch = false)
@@ -60,11 +65,31 @@ public sealed class ActivityHistoryForm : Form
             layout.RowStyles.Add(stretch ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
             layout.Controls.Add(child, 0, row);
         }
-        Add(Theme.ButtonRow(_search, _kind, _state, _order));
-        Add(Theme.ButtonRow(Theme.Text("From"), _from, Theme.Text("Through"), _to, _apply));
+        // WrapRow auto-sizes text boxes to their preferred minimum. Give the
+        // path field a flexible column of its own, also at enlarged text sizes.
+        var searchBar = new TableLayoutPanel
+        {
+            AutoSize = true, Dock = DockStyle.Fill, Margin = Padding.Empty,
+            ColumnCount = 2, RowCount = 1, ColumnStyles =
+            {
+                new ColumnStyle(SizeType.Percent, 100), new ColumnStyle(SizeType.AutoSize)
+            }
+        };
+        searchBar.Controls.Add(_search, 0, 0);
+        searchBar.Controls.Add(_apply, 1, 0);
+        Add(searchBar);
+        Add(Theme.ButtonRow(_kind, _state, _order, _events, _dates));
+        var dates = Theme.ButtonRow(Theme.Text("From"), _from, Theme.Text("Through"), _to);
+        dates.Visible = false;
+        _dates.CheckedChanged += (_, _) =>
+        {
+            dates.Visible = _dates.Checked;
+            FiltersChanged(_dates, EventArgs.Empty);
+        };
+        Add(dates);
         Add(_grid, true);
         Add(_detail);
-        Add(Theme.ButtonRow(_previous, _next, _locate));
+        Add(Theme.ButtonRow(_previous, _next, _timeline, _locate));
         Add(_status);
         Controls.Add(layout);
 
@@ -74,12 +99,29 @@ public sealed class ActivityHistoryForm : Form
                 HeaderText = name, FillWeight = weight, MinimumWidth = 85,
                 SortMode = DataGridViewColumnSortMode.NotSortable
             });
+        _grid.DefaultCellStyle.BackColor = Theme.Card;
+        _grid.DefaultCellStyle.ForeColor = SystemColors.WindowText;
+        _grid.DefaultCellStyle.SelectionBackColor = SystemInformation.HighContrast ? SystemColors.Highlight : Theme.Selected;
+        _grid.DefaultCellStyle.SelectionForeColor = SystemInformation.HighContrast ? SystemColors.HighlightText : SystemColors.WindowText;
         _grid.ColumnHeadersDefaultCellStyle.BackColor = Theme.Page;
         _grid.ColumnHeadersDefaultCellStyle.ForeColor = SystemColors.ControlText;
         _grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = Theme.Page;
         _grid.ColumnHeadersDefaultCellStyle.SelectionForeColor = SystemColors.ControlText;
         _grid.SelectionChanged += (_, _) => DescribeSelection();
         _locate.Click += (_, _) => ShowLocation();
+        _timeline.Click += async (_, _) =>
+        {
+            if (_reading != null) return;
+            if (_showingOperation) await RefreshResultsAsync();
+            else if (Selected is { } entry)
+            {
+                _showingOperation = true;
+                _operation = entry;
+                await ReadPageAsync(null);
+            }
+        };
+        _grid.CellDoubleClick += (_, e) => { if (e.RowIndex >= 0 && !_showingOperation) _timeline.PerformClick(); };
+        _events.CheckedChanged += FiltersChanged;
 
         _previous.Click += async (_, _) => await ReadPageAsync(_previousPages.Pop());
         _next.Click += async (_, _) =>
@@ -120,16 +162,25 @@ public sealed class ActivityHistoryForm : Form
 
     private void FitRows()
     {
-        _detail.Height = Font.Height * 4;
+        _detail.Height = Font.Height * 5;
+        foreach (var c in new[] { _kind, _state, _order })
+            c.Width = c.Items.Cast<string>().Max(s => TextRenderer.MeasureText(s, c.Font).Width) + Font.Height * 2;
+        foreach (var d in new[] { _from, _to })
+            d.Width = Math.Max(Font.Height * 9, TextRenderer.MeasureText(d.Text, d.Font).Width + Font.Height * 4);
+        _grid.Columns[0].MinimumWidth = TextRenderer.MeasureText(DateTime.Now.ToString("g"), Font).Width + 12;
+        _grid.Columns[1].MinimumWidth = TextRenderer.MeasureText("RemoteDelete", Font).Width + 12;
+        _grid.Columns[2].MinimumWidth = TextRenderer.MeasureText("Acknowledged", Font).Width + 12;
+        _grid.Columns[3].MinimumWidth = Font.Height * 7;
         _grid.RowTemplate.Height = Font.Height * 2;
         foreach (DataGridViewRow row in _grid.Rows) row.Height = _grid.RowTemplate.Height;
     }
 
-    private (string Search, int Kind, int State, int Order, DateTime? From, DateTime? To) Filters() =>
+    private (string Search, int Kind, int State, int Order, DateTime? From, DateTime? To, bool All) Filters() =>
         (_search.Text, _kind.SelectedIndex, _state.SelectedIndex, _order.SelectedIndex,
-            _from.Checked ? _from.Value.Date : null, _to.Checked ? _to.Value.Date : null);
+            _dates.Checked && _from.Checked ? _from.Value.Date : null,
+            _dates.Checked && _to.Checked ? _to.Value.Date : null, _events.Checked);
 
-    private (string Search, int Kind, int State, int Order, DateTime? From, DateTime? To) _applied;
+    private (string Search, int Kind, int State, int Order, DateTime? From, DateTime? To, bool All) _applied;
     internal bool Reading => _reading != null;
 
     private void FiltersChanged(object? sender, EventArgs e)
@@ -143,6 +194,8 @@ public sealed class ActivityHistoryForm : Form
 
     private Task RefreshResultsAsync()
     {
+        _showingOperation = false;
+        _operation = null;
         _previousPages.Clear();
         return ReadPageAsync(null);
     }
@@ -152,7 +205,8 @@ public sealed class ActivityHistoryForm : Form
         _reading?.Cancel();
         using var reading = new CancellationTokenSource();
         _reading = reading;
-        _next.Enabled = _previous.Enabled = _locate.Enabled = false;
+        _next.Enabled = _previous.Enabled = _locate.Enabled = _timeline.Enabled = false;
+        _timeline.Text = _showingOperation ? "Back to results" : "Timeline";
         _status.Text = "Reading local history…";
         _grid.Rows.Clear();
         _cursor = after;
@@ -161,26 +215,41 @@ public sealed class ActivityHistoryForm : Form
         var state = _state.SelectedIndex == 0 ? (ActivityState?)null : Enum.Parse<ActivityState>(_state.Text);
         var search = _search.Text;
         var oldest = _order.SelectedIndex > 0;
-        DateTimeOffset? start = _from.Checked ? _from.Value.Date : null;
-        DateTimeOffset? end = _to.Checked ? _to.Value.Date.AddDays(1) : null;
+        DateTimeOffset? start = _applied.From;
+        DateTimeOffset? end = _applied.To?.AddDays(1);
         try
         {
-            var items = await Task.Run(() => _store.Activities(PageSize + 1, search, kind, state, start, end,
-                after, oldest, cancellationToken: reading.Token), reading.Token);
+            var all = _events.Checked;
+            var operation = _operation;
+            var items = await Task.Run(() => operation == null
+                ? _store.Activities(PageSize + 1, search, kind, state, start, end,
+                    after, oldest, cancellationToken: reading.Token, latestOnly: !all)
+                : _store.Activities(PageSize, oldest: true, operation: operation, cancellationToken: reading.Token),
+                reading.Token);
             if (reading.IsCancellationRequested || IsDisposed) return;
             foreach (var entry in items.Take(PageSize))
             {
                 var row = _grid.Rows[_grid.Rows.Add(entry.Time.LocalDateTime.ToString("g"), entry.Kind.ToString(),
                     entry.State.ToString(), entry.Target is null ? entry.Path : $"{entry.Path} → {entry.Target}")];
                 row.Tag = entry;
-                if (entry.State is ActivityState.Unknown or ActivityState.Blocked or ActivityState.Failed)
-                    row.Cells[2].Style.ForeColor = Theme.Problem;
+                if (!SystemInformation.HighContrast)
+                {
+                    var color = entry.State switch
+                    {
+                        ActivityState.Unknown or ActivityState.Blocked or ActivityState.Failed => Theme.Problem,
+                        ActivityState.Succeeded => Theme.Good,
+                        _ => Theme.Busy
+                    };
+                    row.Cells[2].Style.ForeColor = row.Cells[2].Style.SelectionForeColor = color;
+                }
             }
             _last = items.Take(PageSize).LastOrDefault();
             _next.Enabled = items.Count > PageSize;
-            _previous.Enabled = _previousPages.Count > 0;
+            _previous.Enabled = !_showingOperation && _previousPages.Count > 0;
+            _timeline.Enabled = _showingOperation || items.Count != 0;
             _status.Text = items.Count == 0 ? "No matching local events." :
-                $"Page {_previousPages.Count + 1}   ·   {_grid.Rows.Count} events   ·   Local time";
+                _showingOperation ? "Operation timeline   ·   All recorded states in local time" :
+                $"Page {_previousPages.Count + 1}   ·   {_grid.Rows.Count} {(all ? "events" : "operations")}   ·   Local time";
             DescribeSelection();
         }
         catch (Exception ex) when (reading.IsCancellationRequested || ex is Microsoft.Data.Sqlite.SqliteException
@@ -204,9 +273,10 @@ public sealed class ActivityHistoryForm : Form
             $"{entry.Time.LocalDateTime:G}   ·   {entry.Source}   ·   {entry.Backend}   ·   {entry.Kind} / {entry.State}",
             entry.Target == null ? entry.Path : $"{entry.Path} → {entry.Target}",
             $"Size {Bytes(entry.Size)}   ·   Transferred {Bytes(entry.Transferred)}   ·   Released {Bytes(entry.Released)}",
-            $"Event {entry.EventId}   ·   Operation {entry.OperationId}   {entry.Reason}");
+            $"Event {entry.EventId}   ·   Operation {entry.OperationId}   {entry.Reason}",
+            entry.Related == null ? "" : $"Related {entry.Related}");
         _locate.Enabled = entry != null && entry.Backend == "rclone" && entry.Kind is not (ActivityKind.LocalDelete or ActivityKind.RemoteDelete)
-            && !string.IsNullOrWhiteSpace(entry.Path);
+            && entry.State == ActivityState.Succeeded && !string.IsNullOrWhiteSpace(entry.Path);
     }
 
     private void ShowLocation()

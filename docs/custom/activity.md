@@ -2,6 +2,12 @@
 
 The tray keeps its progress cache and IPC transfer contract. Active files and retry notices stay above the recent section. A bounded set of operation events travels in the optional History field. Operation rows use the event kind and evidence state. Opening Activity shows the same root's local history even when the service is stopped. The synthetic desktop opens its own database.
 
+## Reading operations
+
+History and recent activity default to the latest event for each (backend, scope, operation ID) tuple. The order of events within an operation uses the append sequence even if the wall clock changes. Resolve the latest state across the entire journal before applying state, time and pagination filters. The operation index bounds lookups for each candidate row. The historical event API keeps its existing ungrouped default for audit consumers. The Timeline action isolates all events of the selected operation independently of the current page and filters. Show every event searches the underlying journal. Neither option collapses distinct retries or merges names across scopes. Paging across concurrent writes is a live view, so refresh after a change.
+
+The desktop tray supports one-click inspection, dismissal outside the panel, and a separate shortcut menu. Resume applies only to a user pause. A safety hold still requires independent review. The compatibility flyout aggregates known active transfer rates and remaining progress. Unknown counters stay unavailable. Instantaneous synthetic checks do not invent rates. The synthetic display has no access to credentials or authenticated cloud requests.
+
 ## Evidence and boundaries
 
 - ActivityEvent in the per-root SQLite database is append-only. Event IDs are local to one database. Each attempt has an operation ID. Backend, scope, operation ID and state deduplicate repeated notifications. A second, conflicting terminal disposition fails. A queued, running or uncertain record alone never implies completion. Related identifiers can link attempts. The guard journal and adoption tables remain authoritative for restart and review.

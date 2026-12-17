@@ -259,6 +259,10 @@ public sealed partial class SqliteMetadataStore
             if ((long)command.ExecuteScalar()! != 1) throw ChangedPlan();
             RecordGuardActivity(command, id, operation,
                 state == GuardState.Completed ? ActivityState.Succeeded : ActivityState.Unknown);
+#if ADOPTION_FIXTURE
+            if (operation.Backend == PairBackend && state == GuardState.Completed)
+                SettleDesktopPair(command, operation);
+#endif
         }
         if (operation == null && state is (GuardState.Partial or GuardState.Uncertain))
             Append(command, $"hold/{id}", ActivityKind.Pause, ActivityState.Unknown, "",

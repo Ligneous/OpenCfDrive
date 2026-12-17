@@ -12,9 +12,115 @@ public sealed class DesktopWorkerTests : IDisposable
     private string History => Path.Combine(_folder.FullName, "history.db");
     public void Dispose()
     {
+        var lab = Path.Combine(_folder.FullName, "Samples");
+        if (Directory.Exists(lab) && (File.GetAttributes(lab) & FileAttributes.ReparsePoint) == 0)
+        {
+            foreach (var file in Directory.EnumerateFiles(lab))
+            {
+                if (!System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(file),
+                        "^(edit|sent|received)-[a-f0-9]{32}[.]txt$")) throw new IOException();
+                File.Delete(file);
+            }
+            Directory.Delete(lab);
+        }
         SqliteMetadataStore.Delete(History);
         File.Delete(History + ".generation");
         _folder.Delete(false);
+    }
+
+    [Fact]
+    public void ExistingSamplesWithoutJournalNeverInitializeAsAnEmptyDrive()
+    {
+        _folder.CreateSubdirectory("Samples");
+        Assert.Throws<IOException>(() => new NativeWorker(History));
+        Assert.False(File.Exists(History));
+    }
+
+    [Fact]
+    public async Task PauseAndQueueSurviveWorkerRestartWithoutImplicitDispatch()
+    {
+        async Task Approve(NativeWorker worker)
+        {
+            Assert.StartsWith("Matched 3", await worker.Command("scan", default));
+            Assert.StartsWith("Verified 3", await worker.Command("approve", default));
+        }
+        var samples = Path.Combine(_folder.FullName, "Samples");
+        await using (var worker = new NativeWorker(History))
+        {
+            Assert.StartsWith("Ready", await worker.Command("start", default));
+            Assert.StartsWith("Blocked", await worker.Command("queue", default));
+            await Approve(worker);
+            Assert.StartsWith("Queued", await worker.Command("queue", default));
+            Assert.StartsWith("Waiting", await worker.Command("queue", default));
+            Assert.StartsWith("Paused by you", await worker.Command("pause", default));
+            Assert.StartsWith("Paused by you", await worker.Command("sync", default));
+        }
+        var original = Assert.Single(Directory.GetFiles(samples));
+        var content = File.ReadAllBytes(original);
+        var history = new SqliteMetadataStore(History);
+        var pending = Assert.Single(history.Activities(kind: ActivityKind.Upload));
+        Assert.Equal(ActivityState.Queued, pending.State);
+        await using (var restart = new NativeWorker(History))
+        {
+            Assert.StartsWith("Paused by you", await restart.Command("start", default));
+            Assert.StartsWith("Ready", await restart.Command("resume", default));
+            Assert.StartsWith("Blocked", await restart.Command("sync", default));
+            Assert.Single(Directory.GetFiles(samples));
+            await Approve(restart);
+            Assert.Equal("Open samples", await restart.Command("folder", default));
+            Assert.StartsWith("Protected", await restart.Command("sync", default));
+            Assert.StartsWith("Ready", await restart.Command("sync", default));
+        }
+        Assert.Equal(content, File.ReadAllBytes(original));
+        Assert.Equal(content, File.ReadAllBytes(Assert.Single(Directory.GetFiles(samples, "sent-*.txt"))));
+        Assert.Equal(new string('x', 65536), File.ReadAllText(Assert.Single(Directory.GetFiles(samples, "received-*.txt"))));
+        var uploads = history.Activities(kind: ActivityKind.Upload);
+        Assert.Equal([ActivityState.Succeeded, ActivityState.Running, ActivityState.Queued],
+            uploads.Select(t => t.State));
+        Assert.All(uploads, a => Assert.Equal(pending.OperationId, a.OperationId));
+        Assert.Empty(history.GetConfig(SqliteMetadataStore.PairSlot));
+        Assert.Null(history.PendingHold());
+    }
+
+    [Theory]
+    [InlineData("changed")]
+    [InlineData("replaced")]
+    [InlineData("lost")]
+    [InlineData("cancelled")]
+    public async Task AChangedFileOrLostReplyNeverDropsTheOnlyCopy(string scenario)
+    {
+        using var sample = new NativeSample();
+        var store = new SqliteMetadataStore(History);
+        store.Initialize();
+        Assert.True(store.BindScope(sample.Binding));
+        var pair = new SyntheticPair(store, sample.Backend) { LoseReceipt = scenario == "lost" };
+        await pair.QueueAsync(default);
+        var samples = Path.Combine(_folder.FullName, "Samples");
+        var original = Assert.Single(Directory.GetFiles(samples));
+        if (scenario == "changed") File.WriteAllText(original, "unreviewed");
+        if (scenario == "replaced")
+        {
+            var copy = File.ReadAllBytes(original);
+            File.Delete(original);
+            File.WriteAllBytes(original, copy);
+        }
+        var expected = File.ReadAllBytes(original);
+        if (scenario == "cancelled")
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pair.SyncAsync(new CancellationToken(true)));
+        else await Assert.ThrowsAsync<IOException>(() => pair.SyncAsync(default));
+        Assert.Equal(expected, File.ReadAllBytes(original));
+        var reopened = new SqliteMetadataStore(History);
+        Assert.NotEmpty(reopened.GetConfig(SqliteMetadataStore.PairSlot));
+        Assert.Empty(reopened.Activities(state: ActivityState.Succeeded));
+        if (scenario == "lost")
+        {
+            Assert.Equal(GuardState.Uncertain, reopened.PendingHold()!.State);
+            Assert.Equal(ActivityState.Unknown, reopened.Activities().First().State);
+            Assert.Throws<InvalidOperationException>(() => pair.SetPaused(false));
+            await Assert.ThrowsAsync<IOException>(() => new SyntheticPair(reopened, sample.Backend).SyncAsync(default));
+            Assert.Single(Directory.GetFiles(samples, "sent-*.txt"));
+        }
+        else Assert.Single(Directory.GetFiles(samples));
     }
 
     [Fact]

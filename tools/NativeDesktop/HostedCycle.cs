@@ -52,7 +52,36 @@ internal static class HostedCycle
                     Check((await restart.Send("start")).StartsWith("Ready"));
                     Check((await restart.Send("exercise")).StartsWith("Blocked"));
                     Check(first.SequenceEqual(history.Activities()));
+                    Check((await restart.Send("scan")).StartsWith("Matched 3"));
+                    Check((await restart.Send("approve")).StartsWith("Verified 3"));
+                    Check((await restart.Send("queue")).StartsWith("Queued"));
+                    Check((await restart.Send("pause")).StartsWith("Paused by you"));
                 }
+                stage++;
+                var pending = history.Activities(kind: ActivityKind.Upload, state: ActivityState.Queued)
+                    .Single(e => e.Backend == SqliteMetadataStore.PairBackend);
+                var local = Directory.GetFiles(NativeWorker.SamplesPath).Single();
+                var original = File.ReadAllBytes(local);
+                Check(Path.GetFileName(local) == pending.Path && original.Length == pending.Size);
+                await using (var recovery = new WorkerLink())
+                {
+                    Check((await recovery.Send("start")).StartsWith("Paused by you"));
+                    Check((await recovery.Send("sync")).StartsWith("Paused by you"));
+                    Check((await recovery.Send("resume")).StartsWith("Ready"));
+                    Check((await recovery.Send("sync")).StartsWith("Blocked"));
+                    Check(Directory.GetFiles(NativeWorker.SamplesPath).Length == 1);
+                    Check((await recovery.Send("scan")).StartsWith("Matched 3"));
+                    Check((await recovery.Send("approve")).StartsWith("Verified 3"));
+                    Check((await recovery.Send("sync")).StartsWith("Protected"));
+                    Check((await recovery.Send("sync")).StartsWith("Ready"));
+                }
+                stage++;
+                Check(File.ReadAllBytes(local).SequenceEqual(original));
+                var copy = Directory.GetFiles(NativeWorker.SamplesPath, "sent-*.txt").Single();
+                Check(File.ReadAllBytes(copy).SequenceEqual(original));
+                Check(history.Activities(kind: ActivityKind.Upload, state: ActivityState.Succeeded)
+                    .Count(e => e.OperationId == pending.OperationId) == 1);
+                Check(history.GetConfig(SqliteMetadataStore.PairSlot) == "" && history.PendingHold() == null);
                 return 0;
             }
             catch { return stage; }
@@ -145,6 +174,24 @@ internal static class HostedCycle
             var pinned = await backend.StatAsync(key, token);
             var original = Encoding.UTF8.GetBytes(NativeSample.Payloads().Single(f => f.Name == key).Text);
             Check(File.ReadAllBytes(path).SequenceEqual(original) && backend.BytesReceived == 0);
+            // The same attribute transitions Explorer uses. Confirm both
+            // independently of the later explicit release and recall.
+            foreach (var pin in new[] { true, false })
+            {
+                var command = new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "attrib.exe"))
+                {
+                    UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    ArgumentList = { pin ? "-U" : "-P", pin ? "+P" : "+U", path }
+                };
+                using var change = System.Diagnostics.Process.Start(command) ?? throw new IOException();
+                await change.WaitForExitAsync(token);
+                var attributes = (uint)File.GetAttributes(path);
+                Check(change.ExitCode == 0 && (attributes & 0x00180000) == (pin ? 0x00080000u : 0x00100000u));
+                Check(!cloud.QueryState(path).Partial && backend.BytesReceived == 0);
+                history.RecordActivity(Guid.NewGuid().ToString("N"), "native-hosted", plan.RootId,
+                    pin ? ActivityKind.Pin : ActivityKind.Unpin, ActivityState.Succeeded, key);
+            }
             var before = CloudPlaceholderService.GetOnDiskSize(path);
             Check(pinned.Size == original.Length && cloud.Dehydrate(path, pinned.Size) && cloud.QueryState(path).Partial);
             var after = CloudPlaceholderService.GetOnDiskSize(path);

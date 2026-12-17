@@ -313,7 +313,7 @@ public sealed partial class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var now = _transfers.Now();
         try
         {
-            now = now with { History = _store.Activities(12, excludeTransfers: true, cancellationToken: cancellationToken) };
+            now = now with { History = _store.Activities(12, excludeTransfers: true, cancellationToken: cancellationToken, latestOnly: true) };
         }
         catch (Microsoft.Data.Sqlite.SqliteException) when (!cancellationToken.IsCancellationRequested)
         {

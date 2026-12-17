@@ -7,7 +7,7 @@ using OpenCfDrive.Core.Storage;
 
 namespace OpenCfDrive.Service;
 
-public sealed class SyncWorker(
+public sealed partial class SyncWorker(
     ILogger<SyncWorker> logger,
     ActivityLog activity,
     IHostApplicationLifetime lifetime) : BackgroundService
@@ -32,7 +32,14 @@ public sealed class SyncWorker(
     // whichever of a pulse and a status is newer.
     private long _revision = 1;
 
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
+#if NATIVE_DESKTOP
+        RunNativeSessionAsync(stoppingToken);
+#else
+        ExecuteDriveAsync(stoppingToken);
+#endif
+
+    private async Task ExecuteDriveAsync(CancellationToken stoppingToken)
     {
         DriveSettings saved;
         try

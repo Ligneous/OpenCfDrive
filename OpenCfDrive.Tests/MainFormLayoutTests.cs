@@ -42,6 +42,99 @@ public sealed class MainFormLayoutTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ActivityHistoryAndPanel_ShowOneRowPerOperationAndAnUnfilteredTimeline(bool dark) => Sta.Run(() =>
+    {
+        using var mode = ColorMode.Use(dark);
+        if (mode.Unavailable) return;
+        var temp = Directory.CreateTempSubdirectory("activity-layout-");
+        var store = new SqliteMetadataStore(Path.Combine(temp.FullName, "synthetic.db"));
+        try
+        {
+            store.Initialize();
+            void SaveEvent(string id, ActivityKind kind, ActivityState state, string path,
+                string? target = null, long? released = null) => store.RecordActivity(
+                id, "synthetic", "sample", kind, state, path, target, released: released);
+            SaveEvent("1", ActivityKind.Pin, ActivityState.Succeeded, "Documents/Travel.pdf");
+            SaveEvent("2", ActivityKind.Release, ActivityState.Succeeded, "Images/Beach.jpg", released: 40960);
+            SaveEvent("3", ActivityKind.Adopt, ActivityState.Succeeded, "Work/Report.xlsx");
+            SaveEvent("4", ActivityKind.Rename, ActivityState.Succeeded, "Notes.txt", "Résumé.txt");
+            SaveEvent("5", ActivityKind.RemoteDelete, ActivityState.Acknowledged, "Draft.txt");
+            foreach (var state in new[] { ActivityState.Queued, ActivityState.Running, ActivityState.Unknown })
+                SaveEvent("6", ActivityKind.Upload, state, $"Documents/{new string('x', 112)}.txt");
+
+            using var form = new ActivityHistoryForm(store.DbPath, temp.FullName) { Opacity = 0 };
+            form.Show();
+            var controls = Descendants(form).ToList();
+            var grid = controls.OfType<DataGridView>().Single();
+            var search = controls.OfType<TextBox>().Single(b => b.AccessibleName == "Search paths");
+            var status = controls.OfType<ComboBox>().Single(b => b.AccessibleName == "All states");
+            Button Find(string name) => controls.OfType<Button>().Single(b => b.Text == name);
+            void WaitFor(int expected)
+            {
+                var limit = Environment.TickCount64 + 10000;
+                while ((form.Reading || grid.RowCount != expected) && Environment.TickCount64 < limit)
+                {
+                    Application.DoEvents();
+                    Thread.Yield();
+                }
+                Assert.False(form.Reading);
+                Assert.Equal(expected, grid.RowCount);
+            }
+            WaitFor(6);
+            Assert.Equal("Unknown", grid.Rows[0].Cells[2].Value);
+            using var panel = new NativeActivityPanel(_ => { }) { Opacity = 0 };
+            panel.Display("Paused by you", store.Activities(), true, false);
+            panel.Size = new Size(panel.Font.Height * 25, panel.Font.Height * 31);
+            panel.Show();
+            Application.DoEvents();
+            var list = Descendants(panel).OfType<TransferListBox>().Single();
+            Assert.Equal(6, list.Items.Count);
+            Assert.Contains("Unknown", list.Items[0]!.ToString());
+            Assert.True(Descendants(panel).OfType<Button>().Single(b => b.Text == "Resume").Enabled);
+            if (Pictures is { Length: > 0 })
+                Save(panel, Path.Combine(Pictures, $"panel-{panel.DeviceDpi}{mode.Suffix}.png"));
+            panel.Hide();
+
+            // Exercise font-driven layout independently of the monitor's actual DPI.
+            foreach (var percent in new[] { 100, 125, 150, 200 })
+            {
+                using var bigger = new Font(SystemFonts.MessageBoxFont!.FontFamily,
+                    SystemFonts.MessageBoxFont.SizeInPoints * percent / 100f);
+                form.Font = bigger;
+                form.Size = new(form.MinimumSize.Width + (percent - 100) * 4,
+                    form.MinimumSize.Height + (percent - 100) * 5);
+                Application.DoEvents();
+                Assert.True(search.Width >= form.ClientSize.Width / 2);
+                Assert.False(search.Bounds.IntersectsWith(Find("Refresh").Bounds));
+                Assert.True(grid.Height > grid.ColumnHeadersHeight + grid.RowTemplate.Height);
+                if (Pictures is { Length: > 0 })
+                    Save(form, Path.Combine(Pictures, $"history-{form.DeviceDpi}-font{percent}{mode.Suffix}.png"));
+                form.Font = SystemFonts.MessageBoxFont;
+            }
+
+            status.SelectedItem = "Unknown";
+            Find("Refresh").PerformClick();
+            WaitFor(1);
+            Find("Timeline").PerformClick();
+            WaitFor(3);
+            Assert.Equal("Queued", grid.Rows[0].Cells[2].Value);
+            Find("Back to results").PerformClick();
+            WaitFor(1);
+            status.SelectedIndex = 0;
+            controls.OfType<CheckBox>().Single(c => c.Text == "Show every event").Checked = true;
+            Find("Refresh").PerformClick();
+            WaitFor(8);
+        }
+        finally
+        {
+            SqliteMetadataStore.Delete(store.DbPath);
+            temp.Delete();
+        }
+    });
+
     [Fact]
     public void ActivityHistory_PagesAndFiltersConfirmedEvents() => Sta.Run(() =>
     {

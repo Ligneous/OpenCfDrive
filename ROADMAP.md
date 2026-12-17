@@ -24,4 +24,10 @@ P0.2 combines the original execution, reconciliation and omission drafts. Troubl
 
 The [isolated synthetic prototype](https://github.com/Ligneous/OpenCfDrive/pull/13) passed the [merged main matrix](https://github.com/Ligneous/OpenCfDrive/actions/runs/49415529951). Production adoption requires verified conversion, recovery and backend identity. No production entry, automatic release or sync on conversion. Prioritize reversible filename mapping in the [native Koofr backend](docs/custom/native.md). Defer a separate rclone fork. Keep existing rclone drives on the compatibility path and use one synchronization engine. Native adoption and reads are synthetic experiments only. Desktop labs remain separate, with a VM optional for stronger isolation. [AeroFTP](https://github.com/axpdev-lab/aeroftp/blob/main/src-tauri/src/providers/koofr.rs) is a research reference for future recovery work.
 
+## Current integration candidate
+
+P0.3 and P1.1 proceed together. The [portable synthetic worker](docs/custom/desktop.md) exercises queue persistence, review and restart. The [activity panel](docs/custom/activity.md) groups events by scoped operation and keeps the underlying timeline. Next connect durable, verified outcomes from a continuously running native service and exercise installation, recovery and retention of pending local edits on a disposable runner.
+
+The owner's diagnostic isolated an omitted path on the empty object. Use the [bounded metadata profile](docs/custom/object-read.md) to distinguish observed membership and request binding from a returned path. Neither authorizes hydration, writes, production conversion or ordinary startup. Keep live content tests and mutations separately gated.
+
 Record evidence, outstanding risks and the relevant baseline after each significant change. Keep proposals separate from verified results.
