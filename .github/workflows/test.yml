@@ -115,6 +115,10 @@ jobs:
           go test -mod=readonly -count=1 -tags objectread ./cmd/objectread
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -mod=readonly -count=1 -tags objectdiag ./cmd/objectread
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -mod=readonly -count=1 -tags metaread ./cmd/objectread
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet run --project ../MetadataVault -- --check
 
       - name: Sum up the coverage
         if: always() && hashFiles('TestResults/**/coverage.cobertura.xml') != ''

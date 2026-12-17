@@ -210,7 +210,7 @@ func run(args []string, input io.Reader, out io.Writer) error {
 	defer t.CloseIdleConnections()
 	return capture(ctx, s, email, pass, t, out)
 }
-func main() {
+func legacyMain() {
 	if run(os.Args[1:], os.Stdin, os.Stdout) != nil {
 		fmt.Fprintln(os.Stderr, catalog.Stop)
 		os.Exit(1)

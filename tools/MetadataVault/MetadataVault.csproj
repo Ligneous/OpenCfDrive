@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <OutputType>Exe</OutputType>
+    <DisableWinExeOutputInference>true</DisableWinExeOutputInference>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>MetadataVault</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <AssemblyMetadata Include="CollectorDigest" Value="$(CollectorDigest)" />
+  </ItemGroup>
+</Project>
