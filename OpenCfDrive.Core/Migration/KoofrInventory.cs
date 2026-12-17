@@ -14,8 +14,8 @@ internal sealed record KoofrScope(string Account, string Mount, string Root, str
 
 internal sealed record KoofrIdentity(KoofrScope Scope, string Owner, string Type, string Origin,
     bool Primary, bool Shared, bool Online, bool Read);
-internal sealed record NativeMember(string Parent, string Name, bool Directory, long? Size,
-    string? Md5, long? ModifiedMs);
+internal sealed record NativeMember(string? Parent, string Name, bool Directory, long? Size,
+    string? Md5, long? ModifiedMs, string? ObjectHint = null, string? VersionHint = null);
 internal sealed record NativeListing(KoofrIdentity Identity, string Parent, IReadOnlyList<NativeMember> Members,
     bool ResponseFinished);
 internal sealed record MappedListing(string Binding, string Directory, IReadOnlyList<CloudItem> Items)
@@ -33,10 +33,13 @@ internal sealed record MappedListing(string Binding, string Directory, IReadOnly
 // against its own scope before using any future live implementation.
 internal sealed record InfoQuery(string RelativePath, string RequestTarget);
 
-internal sealed record ObjectProbe(InventoryListing Observed, IReadOnlyList<string> CheckedPaths);
+internal enum PathBasis { Returned, BoundRequestAndParent }
+internal sealed record ObjectProbe(InventoryListing Observed, IReadOnlyList<string> CheckedPaths,
+    IReadOnlyDictionary<string, PathBasis> PathEvidence, IReadOnlyDictionary<string, NativeMember> Returned);
 
 internal enum ObjectSource { Projection, IndependentInfo }
-internal sealed record KoofrObject(KoofrIdentity Identity, ObjectSource Source, NativeMember Member);
+internal sealed record KoofrObject(KoofrIdentity Identity, ObjectSource Source, NativeMember Member,
+    InfoQuery? BoundRequest = null);
 
 // No HTTP client, credential, content method or mutation capability. Implementations
 // supply direct metadata. Only compatibility mode requires a separate RC view.
@@ -152,36 +155,53 @@ internal sealed class KoofrInventory : IRemoteInventory
         };
     }
 
-    internal static NativeMember ParseInfo(ReadOnlyMemory<byte> payload)
+    internal static string? Hint(JsonElement obj, string key)
+    {
+        if (!obj.TryGetProperty(key, out var hint)) return null;
+        return hint.ValueKind switch
+        {
+            JsonValueKind.String when hint.GetString() is { Length: > 0 and <= 256 } => hint.GetRawText(),
+            JsonValueKind.Number when hint.TryGetUInt64(out _) => hint.GetRawText(),
+            _ => throw Refused()
+        };
+    }
+
+    internal static bool Aliased(JsonProperty field) =>
+        field.Name.ToLowerInvariant() is "path" or "id" or "version" && field.Name != field.Name.ToLowerInvariant();
+
+    internal static NativeMember ParseInfo(ReadOnlyMemory<byte> payload, bool allowAbsentPath = false)
     {
         if (payload.Length is 0 or > 16384) throw Refused();
         using var doc = JsonDocument.Parse(payload, new JsonDocumentOptions { MaxDepth = 8 });
         var obj = doc.RootElement;
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if (obj.ValueKind != JsonValueKind.Object || obj.EnumerateObject().Any(p => !names.Add(p.Name)))
+        if (obj.ValueKind != JsonValueKind.Object || obj.EnumerateObject().Any(p => !names.Add(p.Name) || Aliased(p)))
             throw Refused();
         string Text(string key) => obj.TryGetProperty(key, out var field) && field.ValueKind == JsonValueKind.String
             ? field.GetString()! : throw Refused();
         long Number(string key) => obj.TryGetProperty(key, out var field) && field.ValueKind == JsonValueKind.Number &&
             field.TryGetInt64(out var value) ? value : throw Refused();
-        var path = Text("path");
+        var path = allowAbsentPath && !obj.TryGetProperty("path", out _) ? null : Text("path");
         var name = Text("name");
         if (Text("type") != "file" || !MigrationPreflight.ValidName(name) ||
-            !path.StartsWith('/') || !ValidRelative(path[1..]) || !path.EndsWith("/" + name, StringComparison.Ordinal))
+            path != null && (!path.StartsWith('/') || !ValidRelative(path[1..]) || !path.EndsWith("/" + name, StringComparison.Ordinal)))
             throw Refused();
-        return new(path[..path.LastIndexOf('/')], name, false, Number("size"), Text("hash"), Number("modified"));
+        return new(path == null ? null : path[..path.LastIndexOf('/')], name, false, Number("size"), Text("hash"),
+            Number("modified"), Hint(obj, "id"), Hint(obj, "version"));
     }
 
     // Bounded probes only. Bracket independent info requests with parent
     // membership checks. A successful probe still cannot authorize absence.
     internal async Task<ObjectProbe> ProbeAsync(string directory, IReadOnlyList<string> paths,
-        CancellationToken token)
+        CancellationToken token, bool allowBoundObservation = false)
     {
         if (paths.Count is < 1 or > 128) throw Refused();
         var selected = paths.Take(129).ToArray();
         if (selected.Length != paths.Count || selected.Length is < 1 or > 128) throw Refused();
         var before = await ReadAsync(directory, token).ConfigureAwait(false);
         var seen = new HashSet<string>(StringComparer.Ordinal);
+        var evidence = new Dictionary<string, PathBasis>(StringComparer.Ordinal);
+        var returned = new Dictionary<string, NativeMember>(StringComparer.Ordinal);
         foreach (var path in selected)
         {
             token.ThrowIfCancellationRequested();
@@ -190,14 +210,32 @@ internal sealed class KoofrInventory : IRemoteInventory
             if (absolute.Contains('%')) throw Refused();
             var target = "/api/v2/mounts/" + _scope.Mount + "/files/info?path=" +
                 Uri.EscapeDataString(absolute).Replace("%20", "+", StringComparison.Ordinal);
-            var info = await _source.InfoAsync(new(path, target), token).ConfigureAwait(false);
+            var query = new InfoQuery(path, target);
+            var info = await _source.InfoAsync(query, token).ConfigureAwait(false);
             Check(info.Identity);
-            if (info.Source != ObjectSource.IndependentInfo || info.Member != entry.Native) throw Refused();
+            var actual = info.Member;
+            var expected = entry.Native;
+            if (info.Source != ObjectSource.IndependentInfo || info.BoundRequest != null && info.BoundRequest != query ||
+                actual.Name != expected.Name || actual.Directory || actual.Size != expected.Size ||
+                actual.Md5 != expected.Md5 || actual.ModifiedMs != expected.ModifiedMs ||
+                actual.ObjectHint != null && expected.ObjectHint != null && actual.ObjectHint != expected.ObjectHint ||
+                actual.VersionHint != null && expected.VersionHint != null && actual.VersionHint != expected.VersionHint)
+                throw Refused();
+            if (actual.Parent == null)
+            {
+                // Missing is distinct from null on the wire. This branch is
+                // observation-only and never constructs an independent path.
+                if (!allowBoundObservation || info.BoundRequest != query || _source is IKoofrMetadata) throw Refused();
+                evidence.Add(path, PathBasis.BoundRequestAndParent);
+            }
+            else if (actual.Parent == expected.Parent) evidence.Add(path, PathBasis.Returned);
+            else throw Refused();
+            returned.Add(path, actual);
         }
         var after = await ReadAsync(directory, token).ConfigureAwait(false);
         if (before.Count != after.Count || before.Any(p => !after.TryGetValue(p.Key, out var row) ||
             row.Native != p.Value.Native)) throw Refused();
         return new(new(after.Values.Select(r => r.Mapped).ToArray(), false,
-            ObservationOnly: true, TrustedObservations: true), Array.AsReadOnly(selected));
+            ObservationOnly: true, TrustedObservations: true), Array.AsReadOnly(selected), evidence.AsReadOnly(), returned.AsReadOnly());
     }
 }
