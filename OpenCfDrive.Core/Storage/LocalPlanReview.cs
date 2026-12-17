@@ -227,6 +227,9 @@ public sealed partial class SqliteMetadataStore
         if (cmd.ExecuteNonQuery() != 1) throw ChangedPlan();
         cmd.Parameters.Clear();
         if (applied) FinishDeletion(cmd, plan.Id, plan.Steps.Select(s => s.Row).ToList());
+        Append(cmd, $"settle/{plan.Id}", Control.ActivityKind.Recovery, Control.ActivityState.Succeeded,
+            "", source: Control.ActivitySource.Recovery, related: $"plan/{plan.Id}",
+            reason: applied ? "Acknowledgements settled locally" : "Plan retired with queue retained");
         tx.Commit();
         return (new(applied ? "Acknowledged deletions settled locally. Recheck before restart." :
             "Unsent plan retired. Original notifications retained for fresh planning on restart.", []), null);

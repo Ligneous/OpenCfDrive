@@ -17,6 +17,15 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
     private readonly HttpClient _http;
     private readonly Func<AuthenticationHeaderValue> _credential;
     private readonly SemaphoreSlim _reads = new(2);
+    private readonly SemaphoreSlim _probes = new(1);
+    private readonly bool _shareProbeIdentity;
+    private AuthenticationHeaderValue? _sessionAuth;
+    private readonly long _scratchBudget;
+    private readonly CancellationTokenSource _stop = new();
+    private readonly HashSet<Lease> _leases = [];
+    private long _reserved;
+    private const long MaxScratch = 512L << 20;
+    internal long ReservedBytes { get { lock (_leases) return _reserved; } }
     private readonly ConcurrentDictionary<string, NativeMember> _pins = new(StringComparer.Ordinal);
     private readonly KoofrInventory _inventory;
     internal abstract class OfflineHandler : HttpMessageHandler { }
@@ -28,7 +37,7 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
     internal ConnectionState State { get; private set; }
 
     internal NativeKoofrBackend(HttpMessageHandler handler, Uri origin, KoofrScope expected,
-        Func<AuthenticationHeaderValue> credential)
+        Func<AuthenticationHeaderValue> credential, bool shareProbeIdentity = true, long scratchBudget = MaxScratch)
     {
         if (expected != LabScope || origin.Scheme != "https" || origin.Host != "127.0.0.1" ||
             origin.UserInfo.Length != 0 || origin.PathAndQuery != "/" || origin.Fragment.Length != 0 ||
@@ -38,6 +47,21 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
                 AutomaticDecompression: DecompressionMethods.None,
                 SslOptions.RemoteCertificateValidationCallback: null
             }) throw new ArgumentException("Only synthetic transports are supported.");
+        if (scratchBudget is < 0 or > MaxScratch) throw new ArgumentOutOfRangeException(nameof(scratchBudget));
+        _scratchBudget = scratchBudget;
+        _shareProbeIdentity = shareProbeIdentity;
+        if (shareProbeIdentity && handler is SocketsHttpHandler sockets)
+        {
+            // Never allow a continuation to reconnect under earlier identity
+            // evidence, even if the HTTP handler retries a stale connection.
+            var connect = sockets.ConnectCallback!;
+            sockets.ConnectCallback = (context, token) =>
+            {
+                if (context.InitialRequestMessage.Options.TryGetValue(Continuation, out _))
+                    throw Invalid();
+                return connect(context, token);
+            };
+        }
         _http = new HttpClient(handler) { BaseAddress = origin, Timeout = TimeSpan.FromSeconds(20) };
         _credential = credential;
         _inventory = new(expected, this);
@@ -52,17 +76,30 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
             .Replace("%20", "+", StringComparison.Ordinal);
     }
 
-    private HttpRequestMessage Request(string target)
+    private static readonly HttpRequestOptionsKey<bool> Continuation = new("NativeProbeContinuation");
+
+    private HttpRequestMessage Request(string target, Batch? batch = null)
     {
+        var auth = _credential() ?? throw Invalid();
+        // Replacing credentials requires a new backend, including new pins.
+        // Reject a change between identity, metadata and content requests.
+        if (Interlocked.CompareExchange(ref _sessionAuth, auth, null) is { } bound && !bound.Equals(auth))
+        {
+            State = ConnectionState.AccessDenied;
+            _stop.Cancel();
+            throw Invalid();
+        }
+        _stop.Token.ThrowIfCancellationRequested();
         var request = new HttpRequestMessage(HttpMethod.Get, target);
-        request.Headers.Authorization = _credential();
-        request.Headers.ConnectionClose = true;
+        request.Headers.Authorization = auth;
+        if (batch == null) request.Headers.ConnectionClose = true;
+        else batch.Bind(request);
         return request;
     }
 
-    private async Task<byte[]> Metadata(string route, CancellationToken token, int limit = 16384)
+    private async Task<byte[]> Metadata(string route, CancellationToken token, int limit = 16384, Batch? batch = null)
     {
-        using var request = Request(route);
+        using var request = Request(route, batch);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(20));
         using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token)
@@ -72,6 +109,7 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
             State = ConnectionState.AccessDenied;
             throw Invalid();
         }
+        if (batch != null && response.Headers.ConnectionClose is true) throw Invalid();
         var headers = response.Content.Headers;
         if (response.StatusCode != HttpStatusCode.OK || headers.ContentType?.MediaType != "application/json" ||
             headers.Contains("Content-Range") || headers.Contains("Content-Encoding") || headers.ContentLength > limit ||
@@ -111,12 +149,12 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
     private static long Number(JsonElement obj, string name) =>
         Field(obj, name, JsonValueKind.Number).TryGetInt64(out var n) ? n : throw Invalid();
 
-    private async Task<KoofrIdentity> Authenticate(CancellationToken token)
+    private async Task<KoofrIdentity> Authenticate(CancellationToken token, Batch? batch = null)
     {
         State = ConnectionState.Unavailable;
-        using var user = Document(await Metadata("/api/v2/user", token).ConfigureAwait(false));
+        using var user = Document(await Metadata("/api/v2/user", token, batch: batch).ConfigureAwait(false));
         if (Text(user.RootElement, "id") != LabScope.Account) throw Invalid();
-        using var mount = Document(await Metadata(Mount, token).ConfigureAwait(false));
+        using var mount = Document(await Metadata(Mount, token, batch: batch).ConfigureAwait(false));
         var m = mount.RootElement;
         if (Text(m, "id") != LabScope.Mount || Text(m, "origin") != "hosted" || Text(m, "type") != "device" ||
             Text(Field(m, "owner", JsonValueKind.Object), "id") != LabScope.Account) throw Invalid();
@@ -137,14 +175,64 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
     public Task<InventoryListing> ListAsync(string directory, CancellationToken token) =>
         _inventory.ListAsync(directory, token);
 
-    internal Task<ObjectProbe> ProbeAsync(string directory, IReadOnlyList<string> selection, CancellationToken token) =>
-        _inventory.ProbeAsync(directory, selection, token);
+    // Neither identity nor authority escapes a single bounded read-only
+    // probe. KoofrInventory still compares both lists and every object.
+    private sealed class Batch(NativeKoofrBackend owner) : INativeMetadata
+    {
+        private KoofrIdentity? _identity;
+        private int _requests;
 
-    public async Task<NativeListing> NativeAsync(string directory, CancellationToken token)
+        internal void Bind(HttpRequestMessage request)
+        {
+            if (++_requests > 134) throw Invalid();
+            if (_requests > 1) request.Options.Set(Continuation, true);
+        }
+
+        internal async Task VerifyAsync(CancellationToken token) =>
+            _identity = await owner.Authenticate(token, this).ConfigureAwait(false);
+
+        public async Task<NativeListing> NativeAsync(string directory, CancellationToken token)
+        {
+            if (_identity == null) await VerifyAsync(token).ConfigureAwait(false);
+            return await owner.ListMembers(directory, _identity!, this, token).ConfigureAwait(false);
+        }
+
+        public Task<KoofrObject> InfoAsync(InfoQuery query, CancellationToken token) =>
+            owner.ReadInfo(query, _identity ?? throw Invalid(), this, token);
+    }
+
+    internal async Task<ObjectProbe> ProbeAsync(string directory, IReadOnlyList<string> selection, CancellationToken token)
+    {
+        if (!_shareProbeIdentity)
+            return await _inventory.ProbeAsync(directory, selection, token).ConfigureAwait(false);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token, _stop.Token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(45));
+        await _probes.WaitAsync(deadline.Token).ConfigureAwait(false);
+        try
+        {
+            var session = new Batch(this);
+            var result = await new KoofrInventory(LabScope, session)
+                .ProbeAsync(directory, selection, deadline.Token).ConfigureAwait(false);
+            await session.VerifyAsync(deadline.Token).ConfigureAwait(false);
+            deadline.Token.ThrowIfCancellationRequested();
+            return result;
+        }
+        catch
+        {
+            if (State != ConnectionState.AccessDenied) State = ConnectionState.Unavailable;
+            throw;
+        }
+        finally { _probes.Release(); }
+    }
+
+    public Task<NativeListing> NativeAsync(string directory, CancellationToken token) =>
+        ListMembers(directory, null, null, token);
+
+    private async Task<NativeListing> ListMembers(string directory, KoofrIdentity? identity, Batch? batch, CancellationToken token)
     {
         var target = Mount + "/files/list" + Query(directory);
-        var identity = await Authenticate(token).ConfigureAwait(false);
-        using var doc = Document(await Metadata(target, token, 32 << 20).ConfigureAwait(false));
+        identity ??= await Authenticate(token).ConfigureAwait(false);
+        using var doc = Document(await Metadata(target, token, 32 << 20, batch).ConfigureAwait(false));
         var files = Field(doc.RootElement, "files", JsonValueKind.Array);
         if (doc.RootElement.GetPropertyCount() != 1 || files.GetArrayLength() > MigrationPreflight.DirectoryLimit)
             throw Invalid();
@@ -163,13 +251,16 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
         return new(identity, parent, rows, true);
     }
 
-    public async Task<KoofrObject> InfoAsync(InfoQuery query, CancellationToken token)
+    public Task<KoofrObject> InfoAsync(InfoQuery query, CancellationToken token) =>
+        ReadInfo(query, null, null, token);
+
+    private async Task<KoofrObject> ReadInfo(InfoQuery query, KoofrIdentity? identity, Batch? batch, CancellationToken token)
     {
         var relative = query.RelativePath;
         var target = Mount + "/files/info" + Query(relative);
         if (relative.Length == 0 || target != query.RequestTarget) throw Invalid();
-        var identity = await Authenticate(token).ConfigureAwait(false);
-        var item = KoofrInventory.ParseInfo(await Metadata(target, token).ConfigureAwait(false));
+        identity ??= await Authenticate(token).ConfigureAwait(false);
+        var item = KoofrInventory.ParseInfo(await Metadata(target, token, batch: batch).ConfigureAwait(false));
         if (item.Parent + "/" + item.Name != LabScope.Root + "/" + relative) throw Invalid();
         return new(identity, ObjectSource.IndependentInfo, item);
     }
@@ -189,34 +280,96 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
     async Task<CloudItem?> ICloudBackend.StatAsync(string path, CancellationToken token) =>
         await StatAsync(path, token).ConfigureAwait(false);
 
+    // The old path-based pins stay immutable. A reviewed replacement gets
+    // its own reader. Attaching it to a refreshed placeholder is a separate
+    // decision that must retire prior callbacks first.
+    internal async Task<IRangeSource> BindVersionAsync(CloudItem expected, CancellationToken token)
+    {
+        var path = expected.Path;
+        var slash = path.LastIndexOf('/');
+        var folder = slash >= 0 ? path[..slash] : "";
+        var probe = await ProbeAsync(folder, [path], token).ConfigureAwait(false);
+        var item = probe.Observed.Items.Single(row => row.Path == path);
+        if (item.IsDirectory || expected.IsDirectory || expected.Size != item.Size ||
+            expected.Name != item.Name || expected.Hash != item.Hash || expected.ModifiedTime != item.ModifiedTime)
+            throw Invalid();
+        var parent = LabScope.Root + (folder.Length == 0 ? "" : "/" + folder);
+        return new BoundReader(this, path, new(parent, item.Name, false, item.Size, item.Hash![4..],
+            item.ModifiedTime!.Value.ToUnixTimeMilliseconds()));
+    }
+
+    private sealed class BoundReader(NativeKoofrBackend owner, string bound, NativeMember pin) : IRangeSource
+    {
+        public Task<Stream> OpenRangeAsync(string path, long offset, long length, CancellationToken cancellationToken = default) =>
+            path == bound ? owner.ReadRange(path, pin, offset, length, cancellationToken) : throw Invalid();
+    }
+
+    private async Task VerifyVersion(string path, NativeMember pin, CancellationToken token)
+    {
+        var actual = await InfoAsync(new(path, Mount + "/files/info" + Query(path)), token).ConfigureAwait(false);
+        if (actual.Member != pin)
+        {
+            State = ConnectionState.EvidenceChanged;
+            throw Invalid();
+        }
+    }
+
     // Hold a verified range on a private scratch handle until both the wire
     // length and the second FilesInfo agree. Never expose a partial receipt.
-    public async Task<Stream> OpenRangeAsync(string path, long offset, long length, CancellationToken cancellationToken = default)
+    public Task<Stream> OpenRangeAsync(string path, long offset, long length, CancellationToken cancellationToken = default) =>
+        _pins.TryGetValue(path, out var pin) ? ReadRange(path, pin, offset, length, cancellationToken) : throw Invalid();
+
+    private async Task<Stream> ReadRange(string path, NativeMember pin, long offset, long length, CancellationToken cancellationToken)
     {
-        if (!_pins.TryGetValue(path, out var pin) || pin.Size is not long size ||
-            offset < 0 || length <= 0 || length > size || offset > size - length) throw Invalid();
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (pin.Size is not long size || offset < 0 || length < 0 || length == 0 && size != 0 ||
+            length > size || offset > size - length || length > _scratchBudget) throw Invalid();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stop.Token);
         deadline.CancelAfter(TimeSpan.FromSeconds(45));
         var token = deadline.Token;
         await _reads.WaitAsync(token).ConfigureAwait(false);
+        bool reserved = false, handedOff = false;
         try
         {
-            await StatAsync(path, token).ConfigureAwait(false);
+            await VerifyVersion(path, pin, token).ConfigureAwait(false);
+            if (size == 0)
+            {
+                if (!string.Equals(pin.Md5, Convert.ToHexString(MD5.HashData([])), StringComparison.OrdinalIgnoreCase))
+                    throw Invalid();
+                return Stream.Null;
+            }
+            var temp = Path.GetTempPath();
+            lock (_leases)
+            {
+                if (length > _scratchBudget - _reserved ||
+                    new DriveInfo(Path.GetPathRoot(temp)!).AvailableFreeSpace < length + _reserved + (64L << 20))
+                    throw Invalid();
+                _reserved += length;
+                reserved = true;
+            }
             using var request = Request("/content" + Mount + "/files/get" + Query(path));
             var last = offset + length - 1;
             request.Headers.Range = new RangeHeaderValue(offset, last);
             using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
                 .ConfigureAwait(false);
+            if (response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.Unauthorized)
+            {
+                State = ConnectionState.AccessDenied;
+                throw Invalid();
+            }
             var h = response.Content.Headers;
             if (response.StatusCode != HttpStatusCode.PartialContent || h.ContentRange is not { Unit: "bytes" } range ||
                 range.From != offset || range.To != last || range.Length != size || h.ContentLength != length ||
-                h.GetValues("Content-Range").Count() != 1 || h.Contains("Content-Encoding") ||
+                h.GetValues("Content-Range").Count() != 1 || h.GetValues("Content-Length").Count() != 1 ||
+                h.Contains("Content-Encoding") ||
                 response.Headers.TransferEncoding.Count != 0 ||
                 h.ContentType?.MediaType?.StartsWith("multipart/", StringComparison.OrdinalIgnoreCase) == true) throw Invalid();
             using var input = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
-            var output = new FileStream(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()),
-                FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 65536,
-                FileOptions.Asynchronous | FileOptions.DeleteOnClose | FileOptions.SequentialScan);
+            var output = new FileStream(Path.Combine(temp, Path.GetRandomFileName()), new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew, Access = FileAccess.ReadWrite, Share = FileShare.None,
+                BufferSize = 65536, PreallocationSize = length,
+                Options = FileOptions.Asynchronous | FileOptions.DeleteOnClose | FileOptions.SequentialScan
+            });
             try
             {
                 using var hash = IncrementalHash.CreateHash(HashAlgorithmName.MD5);
@@ -233,14 +386,69 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
                 if (await input.ReadAsync(buffer.AsMemory(0, 1), token).ConfigureAwait(false) != 0 ||
                     length == size && !string.Equals(pin.Md5, Convert.ToHexString(hash.GetHashAndReset()),
                         StringComparison.OrdinalIgnoreCase)) throw Invalid();
-                await StatAsync(path, token).ConfigureAwait(false);
+                await VerifyVersion(path, pin, token).ConfigureAwait(false);
                 output.Position = 0;
-                return output;
+                lock (_leases)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var lease = new Lease(this, output, length);
+                    _leases.Add(lease);
+                    handedOff = true;
+                    return lease;
+                }
             }
             catch { output.Dispose(); throw; }
         }
-        finally { _reads.Release(); }
+        finally
+        {
+            if (!handedOff)
+            {
+                if (reserved) lock (_leases) _reserved -= length;
+                _reads.Release();
+            }
+        }
     }
 
-    public void Dispose() => _http.Dispose();
+    // Keep both limits until the reader actually leaves the caller's hands.
+    private sealed class Lease(NativeKoofrBackend owner, FileStream file, long length) : Stream
+    {
+        public override bool CanRead => file.CanRead;
+        public override bool CanSeek => file.CanSeek;
+        public override bool CanWrite => false;
+        public override long Length => file.Length;
+        public override long Position { get => file.Position; set => file.Position = value; }
+        public override int Read(byte[] buffer, int offset, int count) => file.Read(buffer, offset, count);
+        public override int Read(Span<byte> buffer) => file.Read(buffer);
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default) =>
+            file.ReadAsync(buffer, token);
+        public override long Seek(long offset, SeekOrigin origin) => file.Seek(offset, origin);
+        public override void Flush() { }
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                file.Dispose();
+                lock (owner._leases)
+                {
+                    if (owner._leases.Remove(this))
+                    {
+                        owner._reserved -= length;
+                        owner._reads.Release();
+                    }
+                }
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    public void Dispose()
+    {
+        _stop.Cancel();
+        _http.Dispose();
+        Lease[] open;
+        lock (_leases) open = [.. _leases];
+        foreach (var lease in open) lease.Dispose();
+    }
 }

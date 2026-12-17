@@ -5,11 +5,16 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
+  <PropertyGroup Condition="'$(AdoptionLab)' == 'true'">
+    <DefineConstants>$(DefineConstants);ADOPTION_FIXTURE</DefineConstants>
+  </PropertyGroup>
+
   <ItemGroup>
     <InternalsVisibleTo Include="OpenCfDrive.Tests" />
     <InternalsVisibleTo Include="SyncCrashProbe" />
     <InternalsVisibleTo Include="AdoptionProbe" Condition="'$(AdoptionLab)' == 'true'" />
     <InternalsVisibleTo Include="PreflightPreview" />
+    <InternalsVisibleTo Include="OpenCfDriveNativeLab" Condition="'$(NativeDesktopLab)' == 'true'" />
     <InternalsVisibleTo Include="OpenCfDrive" Condition="'$(AdoptionLab)' == 'true'" />
   </ItemGroup>
 
