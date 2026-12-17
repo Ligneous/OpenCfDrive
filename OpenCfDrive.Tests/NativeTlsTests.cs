@@ -125,6 +125,11 @@ public sealed class NativeTlsTests(ITestOutputHelper output)
     {
         await using var server = new NativeTlsFixture(new() { ["original"] = "fixture-a"u8.ToArray() });
         using var backend = server.Connect();
+        await Refused(() => backend.OpenRangeAsync("original", 1, 2));
+        Assert.Equal(0, server.ContentRequests);
+        var version = await backend.StatAsync("original", default);
+        Assert.Equal(9, version.Size);
+        Assert.Equal("md5:" + Convert.ToHexStringLower(MD5.HashData("fixture-a"u8)), version.Hash);
         await using var stream = await backend.OpenRangeAsync("original", 1, 2);
         using var bytes = new MemoryStream();
         await stream.CopyToAsync(bytes);
