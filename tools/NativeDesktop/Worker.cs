@@ -18,6 +18,8 @@ internal sealed class NativeWorker : IAsyncDisposable
     private readonly SyncScheduler _scheduler;
     private readonly NativeSample _inventory = new();
     private readonly SyntheticPair _pair;
+    private volatile ContinuousSync? _sync;
+    private volatile bool _paused;
     private AdoptionSession? _session;
     private bool _reviewed;
     private bool _scanned;
@@ -27,7 +29,9 @@ internal sealed class NativeWorker : IAsyncDisposable
     private const string Label = "Koofr Native Lab";
 
     internal static string DirectoryPath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OpenCfDrive.Native.Synthetic.17");
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OpenCfDrive.Native.Synthetic.18");
+    internal static string LocalPath => Path.Combine(DirectoryPath, "LabLocal");
+    internal static string RemotePath => Path.Combine(DirectoryPath, "LabRemote");
     internal static string SamplesPath => Path.Combine(DirectoryPath, "Samples");
     internal static string History => Path.Combine(DirectoryPath, "activity.db");
 
@@ -37,7 +41,7 @@ internal sealed class NativeWorker : IAsyncDisposable
             () => !Directory.EnumerateFileSystemEntries(Path.GetDirectoryName(history)!).Any());
         if (!_store.BindScope(Scope)) throw new IOException();
         _pair = new SyntheticPair(_store, _inventory.Backend);
-        _scheduler = new SyncScheduler(Poll, SyncScheduler.DefaultInterval);
+        _scheduler = new SyncScheduler(Poll, TimeSpan.FromSeconds(15));
     }
 
     private async Task Poll(bool full, CancellationToken token)
@@ -47,11 +51,13 @@ internal sealed class NativeWorker : IAsyncDisposable
         {
             _healthy = false;
             if (!_store.StillCurrent(_store.ExpectedGeneration) || _store.PendingHold() != null) return;
-            if (_pair.Paused) return;
+            _paused = _pair.Paused;
+            if (_paused) return;
             var backend = _inventory.Backend;
             if (await backend.CheckAsync(token) != ConnectionState.Ready ||
                 !(await _inventory.ListAsync("", token)).Complete) throw new IOException();
             _healthy = true;
+            if (_reviewed && _sync != null) await _sync.Run(token);
         }
         catch
         {
@@ -64,6 +70,17 @@ internal sealed class NativeWorker : IAsyncDisposable
 
     public async Task<string> Command(string command, CancellationToken token)
     {
+        // A running copy owns the scheduler gate. Progress and the interrupt
+        // signal must not wait behind that copy. Only the command loop changes
+        // the pause bit, and only after dispatch has stopped or settled.
+        if (command == "progress")
+        {
+            var snapshot = _paused ? new DesktopProgress("Paused by you", Paused: true)
+                : !_healthy ? new DesktopProgress("Checking • Review required if this persists", Blocked: true)
+                : _sync?.Progress ?? new DesktopProgress("Ready • Review samples first");
+            return System.Text.Json.JsonSerializer.Serialize(snapshot);
+        }
+        if (command is "pause" or "cancel") _sync?.Cancel();
         if (command == "resume")
         {
             await _gate.WaitAsync(token);
@@ -72,6 +89,8 @@ internal sealed class NativeWorker : IAsyncDisposable
                 if (!_store.StillCurrent(_store.ExpectedGeneration) || _store.PendingHold() != null || !_pair.Paused)
                     return "Blocked • Cannot resume without independent review";
                 _pair.SetPaused(false);
+                _paused = false;
+                _sync?.Resume();
                 _healthy = false;
             }
             finally { _gate.Release(); }
@@ -88,9 +107,15 @@ internal sealed class NativeWorker : IAsyncDisposable
             switch (command)
             {
                 case "pause":
+                case "cancel":
                     _pair.SetPaused(true);
+                    _paused = true;
                     _healthy = false;
                     return "Paused by you • History and queued files retained";
+                case "local" when _reviewed && _sync?.CanOpen() == true:
+                    return "Open local";
+                case "remote" when _reviewed && _sync?.CanOpen() == true:
+                    return "Open remote";
                 case "folder" when _pair.CanOpen():
                     return "Open samples";
                 case "queue" when _reviewed:
@@ -103,6 +128,8 @@ internal sealed class NativeWorker : IAsyncDisposable
                     return _reviewed ? "Protected • Rehearsal checked • Sync blocked" : "Ready • Synthetic catalog only";
                 case "scan":
                     _scanned = _reviewed = false;
+                    _sync?.Dispose();
+                    _sync = null;
                     _session?.Dispose();
                     _session = new(Library.WorkingCopy, Folder.Native);
                     using (var report = new ReportStore())
@@ -116,11 +143,13 @@ internal sealed class NativeWorker : IAsyncDisposable
                 case "approve" when _session != null && _scanned && !_reviewed:
                     var check = await _session.RehearseAsync(_ => { }, token);
                     if (check.Cancelled || check.Failed != 0 || check.Verified != 3) throw new IOException();
+                    _sync = new ContinuousSync(_store, Scope, _scheduler.RequestLocalRun);
                     _store.RecordActivity(Guid.NewGuid().ToString("N"), Label, Scope, ActivityKind.Review,
                         ActivityState.Succeeded, "catalog", size: check.VerifiedBytes,
                         source: ActivitySource.User, reason: "Rehearsal only. Files unchanged.");
                     _reviewed = true;
-                    return "Verified 3 • No conversion • Sync blocked";
+                    _scheduler.RequestLocalRun();
+                    return "Verified 3 • Watching lab folders only";
                 case "range" when _reviewed:
                     var id = Guid.NewGuid().ToString("N");
                     _store.RecordActivity(id, Label, Scope, ActivityKind.Download, ActivityState.Running, "original", size: 4096);
@@ -166,7 +195,9 @@ internal sealed class NativeWorker : IAsyncDisposable
 #endif
     public async ValueTask DisposeAsync()
     {
+        _sync?.Cancel();
         await _scheduler.DisposeAsync();
+        _sync?.Dispose();
         _session?.Dispose();
         _inventory.Dispose();
         _gate.Dispose();

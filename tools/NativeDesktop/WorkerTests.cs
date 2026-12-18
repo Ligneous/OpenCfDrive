@@ -12,6 +12,11 @@ public sealed class DesktopWorkerTests : IDisposable
     private string History => Path.Combine(_folder.FullName, "history.db");
     public void Dispose()
     {
+        foreach (var name in new[] { "LabLocal", "LabRemote", "LabVault" })
+        {
+            var directory = Path.Combine(_folder.FullName, name);
+            if (Directory.Exists(directory)) Directory.Delete(directory, false);
+        }
         var lab = Path.Combine(_folder.FullName, "Samples");
         if (Directory.Exists(lab) && (File.GetAttributes(lab) & FileAttributes.ReparsePoint) == 0)
         {

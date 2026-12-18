@@ -10,5 +10,6 @@
   </PropertyGroup>
   <ItemGroup>
     <AssemblyMetadata Include="CollectorDigest" Value="$(CollectorDigest)" />
+    <AssemblyMetadata Include="RangeDigest" Value="$(RangeDigest)" />
   </ItemGroup>
 </Project>

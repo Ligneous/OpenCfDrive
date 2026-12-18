@@ -56,7 +56,7 @@ internal sealed class TrayFlyout : Form
         _sync.Click += async (_, _) => await _app.SyncNowAsync();
         _list.Chosen += transfer =>
         {
-            if (transfer.Activity != null) Go(OpenHistory);
+            if (transfer.Activity is { } operation) Go(() => OpenHistory(operation));
             else Go(() => _app.ShowItem(transfer.Path));
         };
         _list.TabIndex = 0;
@@ -71,13 +71,16 @@ internal sealed class TrayFlyout : Form
 
     internal TransferListBox List => _list;
 
-    private void OpenHistory()
+    private void OpenHistory() => OpenHistory(null);
+
+    private void OpenHistory(ActivityEvent? selected)
     {
         if (string.IsNullOrWhiteSpace(_root)) return;
         if (_all == null || _all.IsDisposed)
             _all = new ActivityHistoryForm(SyncStatePaths.DatabasePath(_root), _root);
         _all.Show();
         _all.Activate();
+        if (selected != null) _ = _all.ShowOperationAsync(selected);
     }
 
     public void ShowSnapshot(DriveSnapshot snapshot)

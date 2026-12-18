@@ -1,0 +1,155 @@
+#if ADOPTION_FIXTURE
+using Microsoft.Data.Sqlite;
+using OpenCfDrive.Core.Control;
+
+namespace OpenCfDrive.Core.Storage;
+
+internal sealed record ContinuousReceipt(string? Both);
+internal sealed record ContinuousJob(GuardActivity Activity, string Proof);
+internal sealed record ContinuousState(Dictionary<string, string> Files, Dictionary<string, string> Queue);
+
+public sealed partial class SqliteMetadataStore
+{
+    internal const string ContinuousBackend = "NativeContinuous";
+
+    // The disposable desktop has a separate schema. Losing either table is
+    // a continuity failure. Never reconstruct a missing baseline on startup.
+    internal ContinuousState Continuous(string binding, bool initialize)
+    {
+        using var db = OpenGuard();
+        using var tx = db.BeginTransaction(deferred: !initialize);
+        using var cmd = db.CreateCommand();
+        cmd.Transaction = tx;
+        if (initialize)
+        {
+            cmd.CommandText = """
+                CREATE TABLE LabIndex(Path TEXT PRIMARY KEY, State TEXT NOT NULL);
+                CREATE TABLE LabQueue(Id TEXT PRIMARY KEY, Proof TEXT UNIQUE NOT NULL, Digest TEXT NOT NULL);
+                INSERT INTO Config(Key,Value) VALUES ('desktop-roots',$binding);
+                """;
+            cmd.Parameters.AddWithValue("$binding", binding);
+            cmd.ExecuteNonQuery();
+        }
+        cmd.CommandText = "SELECT Value FROM Config WHERE Key='desktop-roots';";
+        if (!Equals(cmd.ExecuteScalar(), binding)) throw ChangedPlan();
+        Dictionary<string, string> Load(string sql)
+        {
+            cmd.CommandText = sql;
+            using var reader = cmd.ExecuteReader();
+            var items = new Dictionary<string, string>();
+            while (reader.Read())
+            {
+                if (items.Count >= 8192) throw ChangedPlan();
+                items.Add(reader.GetString(0), reader.GetString(1));
+            }
+            return items;
+        }
+
+        var state = new ContinuousState(Load("SELECT Path, State FROM LabIndex;"),
+            Load("SELECT Proof, Id FROM LabQueue;"));
+        tx.Commit();
+        return state;
+    }
+
+    internal void PrepareContinuous(ContinuousState state, IReadOnlyDictionary<string, string?> matched,
+        IReadOnlyList<ContinuousJob> tasks, IReadOnlyList<GuardActivity> conflicts, string scope)
+    {
+        using var db = OpenGuard();
+        using var tx = db.BeginTransaction(deferred: false);
+        using var cmd = db.CreateCommand();
+        cmd.Transaction = tx;
+        if (PendingHold(cmd) != null) throw ChangedPlan();
+        foreach (var (path, evidence) in matched)
+            SaveObservation(cmd, path, evidence);
+
+        var keep = tasks.Select(t => t.Activity.Operation).ToHashSet();
+        foreach (var id in state.Queue.Values.Where(id => !keep.Contains(id)))
+        {
+            // Only unsent proposals can be superseded. Any running guard
+            // would block this transaction, including after process death.
+            cmd.Parameters.Clear();
+            cmd.CommandText = """
+                SELECT Kind,Path,Target FROM ActivityEvent WHERE Backend=$backend AND Scope=$scope
+                    AND OperationId=$id AND State='Queued';
+                """;
+            cmd.Parameters.AddWithValue("$backend", ContinuousBackend);
+            cmd.Parameters.AddWithValue("$scope", scope);
+            cmd.Parameters.AddWithValue("$id", id);
+            using (var row = cmd.ExecuteReader())
+            {
+                if (!row.Read()) throw ChangedPlan();
+                var kind = Enum.Parse<ActivityKind>(row.GetString(0));
+                var path = row.GetString(1);
+                string? target = row.IsDBNull(2) ? null : row.GetString(2);
+                row.Close();
+                Append(cmd, id, kind, ActivityState.Cancelled, path, target, reason: "Unsent plan superseded",
+                    backend: ContinuousBackend, scope: scope);
+            }
+            cmd.CommandText = "DELETE FROM LabQueue WHERE Id=$id;";
+            if (cmd.ExecuteNonQuery() != 1) throw ChangedPlan();
+        }
+
+        foreach (var job in tasks)
+        {
+            if (state.Queue.ContainsKey(job.Proof)) continue;
+            var a = job.Activity;
+            cmd.Parameters.Clear();
+            cmd.CommandText = "INSERT INTO LabQueue(Id,Proof,Digest) VALUES ($id,$proof,$digest);";
+            cmd.Parameters.AddWithValue("$id", a.Operation);
+            cmd.Parameters.AddWithValue("$proof", job.Proof);
+            cmd.Parameters.AddWithValue("$digest", a.Evidence);
+            cmd.ExecuteNonQuery();
+            Append(cmd, a.Operation, a.Kind, ActivityState.Queued, a.Path, a.Target, a.Size,
+                backend: ContinuousBackend, scope: scope);
+        }
+        foreach (var a in conflicts)
+            Append(cmd, a.Operation, ActivityKind.Conflict, ActivityState.Blocked, a.Path,
+                reason: "Both versions retained. Resolve the difference in the lab folders.",
+                backend: ContinuousBackend, scope: scope);
+        tx.Commit();
+    }
+
+    private static void SaveObservation(SqliteCommand cmd, string path, string? state)
+    {
+        cmd.Parameters.Clear();
+        cmd.Parameters.AddWithValue("$path", path);
+        if (state == null) cmd.CommandText = "DELETE FROM LabIndex WHERE Path=$path;";
+        else
+        {
+            cmd.CommandText = "INSERT OR REPLACE INTO LabIndex(Path,State) VALUES($path,$state);";
+            cmd.Parameters.AddWithValue("$state", state);
+        }
+        cmd.ExecuteNonQuery();
+    }
+
+    private static void RequireQueuedContinuous(SqliteCommand cmd, GuardActivity activity)
+    {
+        if (!Guid.TryParseExact(activity.Operation, "N", out var id) || id.ToString("N") != activity.Operation)
+            throw ChangedPlan();
+        cmd.CommandText = """
+            SELECT COUNT(*) FROM LabQueue q JOIN ActivityEvent a ON a.OperationId=q.Id
+              WHERE q.Id=$job AND q.Digest=$evidence AND a.Backend=$backend AND a.Scope=$scope
+              AND a.Path=$path AND a.Kind=$kind AND a.State='Queued';
+            """;
+        cmd.Parameters.AddWithValue("$job", activity.Operation);
+        cmd.Parameters.AddWithValue("$evidence", activity.Evidence);
+        cmd.Parameters.AddWithValue("$backend", ContinuousBackend);
+        cmd.Parameters.AddWithValue("$scope", activity.Scope);
+        cmd.Parameters.AddWithValue("$path", activity.Path);
+        cmd.Parameters.AddWithValue("$kind", activity.Kind.ToString());
+        if ((long)cmd.ExecuteScalar()! != 1) throw ChangedPlan();
+    }
+
+    private static void SettleContinuous(SqliteCommand cmd, GuardActivity activity)
+    {
+        var receipt = activity.LabReceipt ?? throw ChangedPlan();
+        cmd.Parameters.Clear();
+        cmd.CommandText = "DELETE FROM LabQueue WHERE Id=$id AND Digest=$digest;";
+        cmd.Parameters.AddWithValue("$id", activity.Operation);
+        cmd.Parameters.AddWithValue("$digest", activity.Evidence);
+        if (cmd.ExecuteNonQuery() != 1) throw ChangedPlan();
+        if (activity.Target != null) SaveObservation(cmd, activity.Path, null);
+        SaveObservation(cmd, activity.Target ?? activity.Path, receipt.Both);
+    }
+}
+#endif

@@ -17,6 +17,11 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
     private readonly HttpClient _http;
     private readonly Func<AuthenticationHeaderValue> _credential;
     private readonly SemaphoreSlim _reads = new(2);
+    // Retain at most one complete digest-verified small file in this session.
+    // A partial response never becomes a reusable block or a version proof.
+    private sealed record CachedFile(string Path, NativeMember Pin, byte[] Bytes);
+    private CachedFile? _lastFull;
+    private readonly SemaphoreSlim _smallRead = new(1, 1);
     private readonly SemaphoreSlim _probes = new(1);
     private readonly bool _shareProbeIdentity;
     private AuthenticationHeaderValue? _sessionAuth;
@@ -327,6 +332,48 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
         }
     }
 
+    // Random-access adapter for clients that read past EOF. CFAPI still
+    // requires the exact, non-clipped OpenRangeAsync contract below.
+    internal async Task<int> ReadAtAsync(string path, long offset, Memory<byte> destination, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        _stop.Token.ThrowIfCancellationRequested();
+        if (!_pins.TryGetValue(path, out var pin) || pin.Directory || pin.Size is not long size || offset < 0)
+            throw Invalid();
+        if (offset >= size || destination.IsEmpty) return 0;
+        int length = (int)Math.Min(Math.Min(size - offset, destination.Length), 1024 * 1024);
+        bool small = size <= Math.Min(_scratchBudget, 256 * 1024);
+        if (small) await _smallRead.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            if (small && Volatile.Read(ref _lastFull) is { } cached && cached.Path == path && cached.Pin == pin)
+            {
+                await VerifyVersion(path, pin, token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                _stop.Token.ThrowIfCancellationRequested();
+                cached.Bytes.AsMemory((int)offset, length).CopyTo(destination);
+                return length;
+            }
+            await using var stream = await ReadRange(path, pin, offset, length, token).ConfigureAwait(false);
+            var buffer = new byte[length];
+            await stream.ReadExactlyAsync(buffer, token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            lock (_leases)
+            {
+                _stop.Token.ThrowIfCancellationRequested();
+                if (small && length == size) Volatile.Write(ref _lastFull, new(path, pin, buffer));
+                buffer.AsMemory().CopyTo(destination);
+            }
+            return length;
+        }
+        catch
+        {
+            if (small) Volatile.Write(ref _lastFull, null);
+            throw;
+        }
+        finally { if (small) _smallRead.Release(); }
+    }
+
     // Hold a verified range on a private scratch handle until both the wire
     // length and the second FilesInfo agree. Never expose a partial receipt.
     public Task<Stream> OpenRangeAsync(string path, long offset, long length, CancellationToken cancellationToken = default) =>
@@ -373,7 +420,7 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
             if (response.StatusCode != HttpStatusCode.PartialContent || h.ContentRange is not { Unit: "bytes" } range ||
                 range.From != offset || range.To != last || range.Length != size || h.ContentLength != length ||
                 h.GetValues("Content-Range").Count() != 1 || h.GetValues("Content-Length").Count() != 1 ||
-                h.Contains("Content-Encoding") ||
+                h.Contains("Content-Encoding") || response.Headers.Contains("Location") || response.Headers.Contains("Link") ||
                 response.Headers.TransferEncoding.Count != 0 ||
                 h.ContentType?.MediaType?.StartsWith("multipart/", StringComparison.OrdinalIgnoreCase) == true) throw Invalid();
             using var input = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
@@ -461,7 +508,11 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
         _stop.Cancel();
         _http.Dispose();
         Lease[] open;
-        lock (_leases) open = [.. _leases];
+        lock (_leases)
+        {
+            Volatile.Write(ref _lastFull, null);
+            open = [.. _leases];
+        }
         foreach (var lease in open) lease.Dispose();
     }
 }

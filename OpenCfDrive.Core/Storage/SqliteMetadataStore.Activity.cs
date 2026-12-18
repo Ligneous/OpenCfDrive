@@ -128,14 +128,6 @@ public sealed partial class SqliteMetadataStore
         var clauses = new List<string> { "Stamp >= $from", "Stamp < $until" };
         cmd.Parameters.AddWithValue("$from", from?.UtcTicks ?? 0);
         cmd.Parameters.AddWithValue("$until", until?.UtcTicks ?? long.MaxValue);
-        // Resolve the current state before filtering or paging. Filtering for queued
-        // must not resurrect an operation that has already reached a conclusion.
-        if (latestOnly)
-            clauses.Add("""
-                NOT EXISTS (SELECT 1 FROM ActivityEvent later
-                    WHERE later.Backend = a.Backend AND later.Scope = a.Scope
-                      AND later.OperationId = a.OperationId AND later.EventId > a.EventId)
-                """);
         if (operation != null)
         {
             clauses.Add("Backend=$backend AND Scope=$scope AND OperationId=$operation");
@@ -156,8 +148,19 @@ public sealed partial class SqliteMetadataStore
         if (excludeTransfers) clauses.Add("Kind NOT IN ('Upload','Download')");
         if (search.Length > 0)
         {
-            db.CreateFunction<string, bool>("contains_text", p => p.Contains(search, StringComparison.OrdinalIgnoreCase));
-            clauses.Add("(contains_text(Path) OR contains_text(coalesce(Target,'')))");
+            // Literal CJK, digits and punctuation have no casing. Avoid marshaling
+            // both strings to managed code for every candidate on wide scans.
+            if (search.All(c => c is >= '\u4e00' and <= '\u9fff' or >= '\u3400' and <= '\u4dbf'
+                    or >= ' ' and <= '@' or >= '[' and <= '`' or >= '{' and <= '~'))
+            {
+                cmd.Parameters.AddWithValue("$term", search);
+                clauses.Add("(instr(Path,$term)>0 OR (Target IS NOT NULL AND instr(Target,$term)>0))");
+            }
+            else
+            {
+                db.CreateFunction<string, bool>("contains_text", p => p.Contains(search, StringComparison.OrdinalIgnoreCase));
+                clauses.Add("(contains_text(Path) OR (Target IS NOT NULL AND contains_text(Target)))");
+            }
         }
         if (after != null)
         {
@@ -165,6 +168,14 @@ public sealed partial class SqliteMetadataStore
             cmd.Parameters.AddWithValue("$stamp", after.Time.UtcTicks);
             cmd.Parameters.AddWithValue("$id", after.EventId);
         }
+        // Check the indexed operation history for surviving candidates. The subquery
+        // always covers the whole journal, independent of the page and filters.
+        if (latestOnly)
+            clauses.Add("""
+                NOT EXISTS (SELECT 1 FROM ActivityEvent later
+                    WHERE later.Backend = a.Backend AND later.Scope = a.Scope
+                      AND later.OperationId = a.OperationId AND later.EventId > a.EventId)
+                """);
         var direction = oldest ? "ASC" : "DESC";
         cmd.CommandText = $"""
             SELECT EventId,OperationId,Backend,Scope,Kind,State,Path,Target,Stamp,Size,Transferred,Released,

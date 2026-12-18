@@ -67,179 +67,449 @@ internal sealed class WorkerLink : IAsyncDisposable
 internal sealed class NativeSettings : Form
 {
     private readonly NotifyIcon _tray;
+    private readonly TrayIcons _icons = new(SystemInformation.SmallIconSize);
     private readonly NativeActivityPanel _panel;
+    private readonly Label _status = Theme.Text();
+    private readonly Label _batch = Theme.Text();
+    private readonly Label _current = new() { AutoEllipsis = true, Dock = DockStyle.Fill, UseMnemonic = false };
+    private readonly ProgressBar _progress = new() { Maximum = 1000, Height = 6, Dock = DockStyle.Top, AccessibleName = "File progress" };
+    private readonly ToolTip _tips = new();
+    private readonly Button _scan = Theme.Button("Scan samples");
+    private readonly Button _review = Theme.Button("Review plan");
+    private readonly Button _pause = Theme.Button("Pause");
+    private readonly Button _cancel = Theme.Button("Cancel transfer");
+    private readonly Button _local = Theme.Button("Open folder");
+    private readonly Button _remote = Theme.Button("Lab remote");
+    private readonly Button _power = Theme.Button("Start worker");
+    private readonly Button _diagnostics = Theme.Button("Diagnostics");
+    private readonly ContextMenuStrip _tools = new();
+    private readonly ListView _recent = new() { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true,
+        AccessibleName = "Recent native activity", HideSelection = false, ShowItemToolTips = true };
+    private readonly System.Windows.Forms.Timer _timer = new() { Interval = 900 };
+    private readonly SemaphoreSlim _io = new(1);
+    private readonly Font _heading, _title;
+    private long _lastRead;
+    private WorkerLink? _link;
+    private bool _busy, _exiting, _scanned, _reviewed;
     private IReadOnlyList<ActivityEvent> _rows = [];
     private ActivityHistoryForm? _history;
-    private readonly Label _status = new() { Dock = DockStyle.Fill, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft };
-    private readonly ListView _recent = new() { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true,
-        AccessibleName = "Recent native activity", HideSelection = false };
-    private readonly System.Windows.Forms.Timer _timer = new() { Interval = 5000 };
-    private readonly WrapRow _buttons = new();
-    private WorkerLink? _link;
-    private bool _busy, _exiting;
-    private long _latest;
+    private DesktopProgress? _snapshot;
+    private string _scanSummary = "";
 
-    internal NativeSettings()
+    internal NativeSettings(bool startWorker = true)
     {
         Text = "OpenCfDrive Native Lab    /    Settings";
         Font = new Font("Segoe UI", 10);
-        AutoScaleDimensions = new(96, 96);
-        AutoScaleMode = AutoScaleMode.Dpi;
+        _heading = Theme.Heading(Font);
+        _title = Theme.Title(Font);
         BackColor = Theme.Page;
         StartPosition = FormStartPosition.CenterScreen;
-        MinimumSize = new(690, 550);
-        ClientSize = new(850, 620);
-        var grid = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new(22), ColumnCount = 1, RowCount = 6 };
-        grid.ColumnStyles.Add(new(SizeType.Percent, 100));
-        foreach (var height in new[] { 46, 52, 48, 0, 38, -1 })
-            grid.RowStyles.Add(height == -1 ? new(SizeType.Percent, 100) :
-                height == 0 ? new(SizeType.AutoSize) : new(SizeType.Absolute, height));
-        grid.Controls.Add(new Label { Text = "Koofr Native   /   Synthetic Lab", Font = new(Font.FontFamily, 17, FontStyle.Bold),
-            Dock = DockStyle.Fill, AutoEllipsis = true });
-        grid.Controls.Add(new Label { Text = "Generated files only. No account or rclone. Review leaves files resident. " +
-            "Queue and sync use a separate local sample folder. The scratch cycle stays in memory.", Dock = DockStyle.Fill, AutoEllipsis = true });
-        grid.Controls.Add(_status);
-        grid.Controls.Add(_buttons);
-        grid.Controls.Add(new Label { Text = "Recent activity", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft });
-        grid.Controls.Add(_recent);
+        MinimumSize = new(615, 530);
+        ClientSize = new(828, 632);
+        var grid = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new(20, 6, 20, 12), ColumnCount = 1,
+            AutoScroll = true, ColumnStyles = { new ColumnStyle(SizeType.Percent, 100) } };
+        void Add(Control c, bool fill = false)
+        {
+            var row = grid.RowStyles.Count;
+            grid.RowCount = row + 1;
+            grid.RowStyles.Add(fill ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
+            grid.Controls.Add(c, 0, row);
+        }
+        Add(Theme.Heading("Koofr Native   /   Synthetic Lab", _title));
+        Add(Theme.Hint("Two folders on this PC. Use generated files only. No cloud account or rclone."));
+        Add(Theme.ButtonRow(_scan, _review, _local, _remote));
+        var card = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, BackColor = Theme.Card,
+            Margin = new Padding(0, 8, 0, 0), Padding = new Padding(14, 9, 14, 9), ColumnCount = 1,
+            ColumnStyles = { new ColumnStyle(SizeType.Percent, 100) } };
+        _status.Font = _heading;
+        _current.MinimumSize = new Size(0, Font.Height + 8);
+        _current.Margin = new Padding(0, 2, 0, 3);
+        _batch.ForeColor = Theme.Subtle;
+        _progress.Margin = new Padding(0, 4, 0, 4);
+        card.Controls.Add(_status);
+        card.Controls.Add(_current);
+        card.Controls.Add(_progress);
+        card.Controls.Add(_batch);
+        Add(card);
+        Add(Theme.ButtonRow(_pause, _cancel, _power, _diagnostics));
+        var history = Theme.Button("All activity");
+        var hide = Theme.Button("Hide to tray");
+        var bar = new TableLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, ColumnCount = 2, Margin = Padding.Empty,
+            ColumnStyles = { new ColumnStyle(SizeType.Percent, 100), new ColumnStyle(SizeType.AutoSize) } };
+        bar.Controls.Add(Theme.Heading("Recent activity", _heading));
+        bar.Controls.Add(Theme.ButtonRow(history, hide));
+        Add(bar);
+        _recent.MinimumSize = new Size(0, Font.Height * 6);
+        _recent.BorderStyle = BorderStyle.None;
+        _recent.BackColor = Theme.Card;
+        _recent.ForeColor = SystemColors.WindowText;
+        _recent.HeaderStyle = ColumnHeaderStyle.Nonclickable;
+        Add(_recent, true);
         Controls.Add(grid);
-        _recent.Columns.Add("Time", 110);
-        _recent.Columns.Add("Action", 125);
-        _recent.Columns.Add("Status", 140);
-        _recent.Columns.Add("Item", 280);
-        _recent.Resize += (_, _) => _recent.Columns[3].Width = Math.Max(LogicalToDeviceUnits(160),
-            _recent.ClientSize.Width - _recent.Columns.Cast<ColumnHeader>().Take(3).Sum(c => c.Width) - 4);
-        _recent.ItemActivate += (_, _) => History();
+        _recent.Columns.Add("Time", 100);
+        _recent.Columns.Add("Action", 130);
+        _recent.Columns.Add("Status", 130);
+        _recent.Columns.Add("Item", 315);
+        _recent.Resize += (_, _) => FitColumns();
+        DpiChanged += (_, _) => FitColumns();
+        _recent.ItemActivate += (_, _) => History(_recent.SelectedItems.Count == 1 ? _recent.SelectedItems[0].Tag as ActivityEvent : null);
         _panel = new NativeActivityPanel(op =>
         {
             if (op == "settings") Restore();
             else if (op == "history") History();
             else Run(op);
-        });
-        _tray = new NotifyIcon { Text = "OpenCfDrive Native Lab", Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath),
-            ContextMenuStrip = new ContextMenuStrip(), Visible = true };
+        }, entry => History(entry));
+        _tray = new NotifyIcon { Text = "OpenCfDrive Native Lab", Icon = _icons.For(DriveIndicator.Paused),
+            ContextMenuStrip = new ContextMenuStrip(), Visible = startWorker };
         _tray.MouseClick += (_, e) =>
         {
             if (e.Button != MouseButtons.Left || _exiting) return;
             RefreshPanel();
             _panel.Toggle(Cursor.Position);
         };
-        _tray.ContextMenuStrip.Items.Add("Settings and activity", null, (_, _) => Restore());
-        _tray.ContextMenuStrip.Items.Add("All activity", null, (_, _) => History());
-        _tray.ContextMenuStrip.Items.Add("Open samples", null, (_, _) => Run("folder"));
-        _tray.ContextMenuStrip.Items.Add("Exit lab", null, (_, _) => Close());
-        void ActionButton(string title, Action action)
+        var menu = _tray.ContextMenuStrip.Items;
+        menu.Add("Open folder", null, (_, _) => Run("local"));
+        menu.Add("All activity", null, (_, _) => History());
+        var pauseItem = menu.Add("Pause", null, (_, _) => Run(IsPaused ? "resume" : "pause"));
+        _tray.ContextMenuStrip.Opening += (_, _) =>
         {
-            var button = Theme.Button(title);
-            button.Click += (_, _) => action();
-            _buttons.Controls.Add(button);
-        }
-        ActionButton("Start worker", () => Run("start"));
-        ActionButton("Stop", () => Run("stop"));
-        ActionButton("1   Scan samples", () => Run("scan"));
-        ActionButton("2   Review plan", () =>
+            menu[0].Enabled = _local.Enabled;
+            pauseItem.Enabled = _pause.Enabled;
+            pauseItem.Text = _pause.Text;
+        };
+        menu.Add("Settings", null, (_, _) => Restore());
+        menu.Add("Exit lab", null, (_, _) => Close());
+        _power.Click += (_, _) => Run(_link == null ? "start" : "stop");
+        _pause.Click += (_, _) => Run(IsPaused ? "resume" : "pause");
+        _cancel.Click += (_, _) => Run("cancel");
+        _tips.SetToolTip(_cancel, "Stop copying before commit and pause. Pending items are retained.");
+        _scan.Click += (_, _) => Run("scan");
+        _review.Click += (_, _) =>
         {
-            if (MessageBox.Show(this, "Verify the selected synthetic files? This does not register a drive or enable sync.",
-                Text, MessageBoxButtons.OKCancel) == DialogResult.OK) Run("approve");
-        });
-        ActionButton("Read 4 KiB", () => Run("range"));
-        ActionButton("Run scratch cycle", () => Run("exercise"));
-        ActionButton("Queue local edit", () => Run("queue"));
-        ActionButton("Sync pair", () => Run("sync"));
-        ActionButton("Open samples", () => Run("folder"));
-        ActionButton("Pause", () => Run("pause"));
-        ActionButton("Resume", () => Run("resume"));
-        ActionButton("All activity", History);
-        ActionButton("Hide to tray", Hide);
-        _status.Text = "Stopped • Start the independent worker to begin";
-        _timer.Tick += (_, _) => { if (_link != null && !_busy) Run("status"); };
-        _timer.Start();
+            if (!_scanned || _busy || _exiting) return;
+            using var plan = new NativePlan(_scanSummary);
+            if (plan.ShowDialog(this) == DialogResult.OK && _scanned && !IsPaused) Run("approve");
+        };
+        _local.Click += (_, _) => Run("local");
+        _remote.Click += (_, _) => Run("remote");
+        history.Click += (_, _) => History();
+        hide.Click += (_, _) => Hide();
+        void Diagnostic(string label, string command) => _tools.Items.Add(label, null, (_, _) => Run(command));
+        Diagnostic("Read 4 KiB", "range");
+        Diagnostic("Run scratch cycle", "exercise");
+        Diagnostic("Queue local edit", "queue");
+        Diagnostic("Sync pair", "sync");
+        Diagnostic("Open samples", "folder");
+        _diagnostics.Click += (_, _) => _tools.Show(_diagnostics, new Point(0, _diagnostics.Height));
+        AutoScaleDimensions = new(96, 96);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        _status.Text = "Worker stopped";
+        RefreshPanel();
+        _timer.Tick += async (_, _) => await PollAsync();
+        Shown += (_, _) =>
+        {
+            FitColumns();
+#if !HOSTED_NATIVE
+            if (startWorker) Run("start");
+#endif
+            _timer.Start();
+        };
     }
+
+    private void FitColumns()
+    {
+        var first = _recent.Columns;
+        first[0].Width = TextRenderer.MeasureText(DateTime.Now.ToShortTimeString(), Font).Width + 24;
+        first[1].Width = TextRenderer.MeasureText("RemoteDelete", Font).Width + 24;
+        first[2].Width = TextRenderer.MeasureText("Acknowledged", Font).Width + 24;
+        first[3].Width = Math.Max(LogicalToDeviceUnits(160), _recent.ClientSize.Width - first[0].Width - first[1].Width - first[2].Width - 8);
+    }
+
+    private bool IsPaused => _snapshot?.Paused == true || _status.Text.StartsWith("Paused by you", StringComparison.Ordinal);
 
     private void Restore() { Show(); WindowState = FormWindowState.Normal; Activate(); }
 
-    private void History()
+    private void History(ActivityEvent? entry = null)
     {
         if (!File.Exists(NativeWorker.History)) { _status.Text = "Start the worker to initialize history"; return; }
         if (_history == null || _history.IsDisposed)
-            _history = new ActivityHistoryForm(NativeWorker.History, NativeWorker.DirectoryPath);
+            _history = new ActivityHistoryForm(NativeWorker.History, NativeWorker.LocalPath) { ReviewedFolder = LocateAsync };
         _history.Show();
         _history.Activate();
+        if (entry != null) _ = _history.ShowOperationAsync(entry);
+    }
+
+    private async Task<string?> LocateAsync()
+    {
+        await _io.WaitAsync();
+        try
+        {
+            if (_exiting || !_reviewed || _link == null) return null;
+            return await _link.Send("local") == "Open local" ? NativeWorker.LocalPath : null;
+        }
+        catch { await DisconnectAsync(); return null; }
+        finally { _io.Release(); }
     }
 
     private void RefreshPanel()
     {
-        var caption = "Native Lab • " + _status.Text;
+        if (_exiting) return;
+        var message = _status.Text;
+        var p = _snapshot;
+        var blocked = p?.Blocked == true || message.StartsWith("Blocked") || message.StartsWith("Paused") && !IsPaused;
+        var moving = p is { Active: true } && !blocked && !IsPaused;
+        var on = _link != null;
+        _tray.Icon = _icons.For(!on ? DriveIndicator.Paused : blocked ? DriveIndicator.Problem :
+            IsPaused ? DriveIndicator.Paused : moving || _busy ? DriveIndicator.Syncing :
+            !_reviewed ? DriveIndicator.NotSetUp : p?.Remaining > 0 ? DriveIndicator.Warning : DriveIndicator.UpToDate);
+        var caption = "Native Lab • " + message;
         _tray.Text = caption.Length > 120 ? caption[..119] + "…" : caption;
-        _panel.Display(_status.Text, _rows, _link != null, _busy);
+        _pause.Text = IsPaused ? "Resume" : "Pause";
+        _pause.Enabled = on && !_busy;
+        _power.Text = on ? "Stop worker" : "Start worker";
+        _power.Enabled = !_busy;
+        _scan.Enabled = on && !_reviewed && !_busy && !IsPaused;
+        _review.Enabled = _scanned && !_reviewed && on && !_busy && !IsPaused && !blocked;
+        _remote.Enabled = _local.Enabled = on && _reviewed && !_busy && !IsPaused;
+        _diagnostics.Enabled = _local.Enabled && !blocked && !IsPaused;
+        _cancel.Visible = moving;
+        _cancel.Enabled = !_busy && moving;
+        _current.Visible = _progress.Visible = moving;
+        if (moving && p != null)
+        {
+            _current.Text = $"{(p.Upload ? "↑ Upload" : "↓ Download")}   {p.Path}";
+            _tips.SetToolTip(_current, p.Path);
+            _progress.Value = p.Size > 0 ? (int)Math.Clamp((double)p.Done / p.Size * _progress.Maximum, 0, _progress.Maximum) : 0;
+        }
+        var summary = NativeActivityPanel.BatchSummary(p);
+        _batch.Text = moving && p != null ? $"{MainForm.FormatBytes(p.Done)} of {MainForm.FormatBytes(p.Size)}" +
+            (p.Speed > 0 ? $"  ·  {MainForm.FormatBytes(p.Speed)}/s" : "") + Environment.NewLine + summary :
+            summary.Length > 0 ? summary :
+            blocked ? "Keep both copies and check All activity before continuing." :
+            !on ? "Start the worker to review the sample catalog." :
+            IsPaused ? "Pending items are retained. Resume to continue." :
+            _reviewed ? "Changes in the two lab folders are monitored automatically." :
+            _scanned ? "Review the matched originals before starting the lab." : "Scan the generated catalog to begin.";
+        _panel.Display(message, _rows, on, _busy, p, _reviewed);
+    }
+
+    private async Task PollAsync()
+    {
+        if (_busy || _exiting || _link == null || !_io.Wait(0)) return;
+        try
+        {
+            var value = await _link.Send("progress");
+            if (_exiting) return;
+            var next = System.Text.Json.JsonSerializer.Deserialize<DesktopProgress>(value) ?? throw new IOException();
+            var refresh = _snapshot != next;
+            if (refresh)
+            {
+                _snapshot = next;
+                if (_reviewed || next.Paused || next.Blocked) _status.Text = next.Status;
+                RefreshPanel();
+            }
+            // Avoid repeated database reads for each sampled buffer.
+            _timer.Interval = next.Active ? 250 : _reviewed ? 750 : 2000;
+            if (Environment.TickCount64 - _lastRead >= (refresh ? 600 : 2500)) await LoadActivityAsync();
+        }
+        catch { await DisconnectAsync(); }
+        finally { _io.Release(); }
+    }
+
+    private async Task LoadActivityAsync()
+    {
+        var rows = await Task.Run(() => new SqliteMetadataStore(NativeWorker.History).Activities(25, latestOnly: true));
+        _lastRead = Environment.TickCount64;
+        ShowRecent(rows);
+    }
+
+    internal void ShowRecent(IReadOnlyList<ActivityEvent> rows)
+    {
+        if (_exiting || _rows.SequenceEqual(rows)) return;
+        _rows = rows;
+        _recent.BeginUpdate();
+        try
+        {
+            _recent.Items.Clear();
+            foreach (var e in rows)
+            {
+                var path = e.Target == null ? e.Path : e.Path + " → " + e.Target;
+                var item = new ListViewItem(new[] { e.Time.LocalDateTime.ToShortTimeString(),
+                    e.Kind.ToString(), e.State.ToString(), path }) { Tag = e, ToolTipText = path };
+                if (!SystemInformation.HighContrast)
+                {
+                    item.UseItemStyleForSubItems = false;
+                    item.SubItems[2].ForeColor = e.State switch
+                    {
+                        ActivityState.Blocked or ActivityState.Unknown or ActivityState.Failed => Theme.Problem,
+                        ActivityState.Succeeded => Theme.Good,
+                        _ => Theme.Busy
+                    };
+                }
+                _recent.Items.Add(item);
+            }
+        }
+        finally { _recent.EndUpdate(); }
+        RefreshPanel();
+    }
+
+    private async Task DisconnectAsync()
+    {
+        _reviewed = _scanned = false;
+        _snapshot = null;
+        if (Interlocked.Exchange(ref _link, null) is { } old)
+        {
+            try { await old.DisposeAsync(); }
+            catch { /* Closed pipe. Never repeat the request. */ }
+        }
+        if (!_exiting)
+        {
+            _status.Text = "Paused • Check the worker and history. No automatic replay.";
+            RefreshPanel();
+        }
     }
 
     private async void Run(string command)
     {
         if (_busy || _exiting) return;
         _busy = true;
-        _buttons.Enabled = false;
+        await _io.WaitAsync();
         try
         {
+            if (_exiting) return;
             if (command == "stop")
             {
-                if (Interlocked.Exchange(ref _link, null) is { } old) await old.DisposeAsync();
+                await DisconnectAsync();
                 _status.Text = "Stopped • Activity retained";
                 return;
             }
             if (command == "start") _link ??= new WorkerLink();
             if (_link == null) { _status.Text = "Start the worker first"; return; }
-            if (command != "status")
-            {
-                _status.Text = "Checking…";
-                RefreshPanel();
-            }
+            _status.Text = "Checking…";
+            _snapshot = null;
+            RefreshPanel();
             var result = await _link.Send(command);
-            if (command != "status" || result.StartsWith("Paused")) _status.Text = result;
-            if (command == "folder" && result == "Open samples")
+            if (_exiting) return;
+            _status.Text = result;
+            if (command == "scan")
             {
-                var folder = NativeWorker.SamplesPath;
+                _reviewed = false;
+                _scanned = result.StartsWith("Matched 3 • Excluded 0 • ", StringComparison.Ordinal);
+                _scanSummary = result;
+            }
+            if (command == "approve")
+            {
+                _scanned = false;
+                _reviewed = result.StartsWith("Verified 3", StringComparison.Ordinal);
+            }
+            var folder = (command, result) switch
+            {
+                ("folder", "Open samples") => NativeWorker.SamplesPath,
+                ("local", "Open local") => NativeWorker.LocalPath,
+                ("remote", "Open remote") => NativeWorker.RemotePath,
+                _ => null
+            };
+            if (folder != null)
+            {
                 if ((File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0) throw new IOException();
                 using var explorer = Process.Start(new ProcessStartInfo("explorer.exe")
                     { UseShellExecute = false, ArgumentList = { folder } });
             }
-            var rows = await Task.Run(() => new SqliteMetadataStore(NativeWorker.History).Activities(25, latestOnly: true));
-            _rows = rows;
-            if (rows.Count == 0 || rows[0].EventId == _latest) return;
-            _latest = rows[0].EventId;
-            _recent.BeginUpdate();
-            _recent.Items.Clear();
-            foreach (var e in rows)
-            {
-                var item = new ListViewItem(new[] { e.Time.LocalDateTime.ToShortTimeString(),
-                    e.Kind.ToString(), e.State.ToString(), e.Target == null ? e.Path : e.Path + " → " + e.Target });
-                if (e.State is ActivityState.Blocked or ActivityState.Unknown or ActivityState.Failed)
-                    item.ForeColor = Theme.Problem;
-                _recent.Items.Add(item);
-            }
-            _recent.EndUpdate();
+            await LoadActivityAsync();
         }
-        catch { _status.Text = "Paused • Check the worker and history. No automatic replay."; }
-        finally { _busy = false; _buttons.Enabled = true; RefreshPanel(); }
+        catch { await DisconnectAsync(); }
+        finally { _io.Release(); _busy = false; RefreshPanel(); }
     }
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { _timer.Dispose(); _tray.Dispose(); _history?.Dispose(); _panel.Dispose(); }
+        if (disposing)
+        {
+            _timer.Dispose();
+            _tray.ContextMenuStrip?.Dispose();
+            _tray.Dispose();
+            _history?.Dispose();
+            _panel.Dispose();
+            _tools.Dispose();
+            _tips.Dispose();
+            _icons.Dispose();
+            _heading.Dispose();
+            _title.Dispose();
+        }
         base.Dispose(disposing);
     }
 
     protected override async void OnFormClosing(FormClosingEventArgs e)
     {
         base.OnFormClosing(e);
-        if (_exiting) return;
+        if (_exiting) { e.Cancel = _link != null; return; }
         e.Cancel = true;
-        if (_busy) { _status.Text = "Waiting for the active request • Close again after it finishes"; return; }
         _exiting = true;
-        _timer.Dispose();
-        _tray.Dispose();
-        try { if (_link != null) await _link.DisposeAsync(); }
-        catch { /* Closed pipe. Never repeat the request. */ }
-        BeginInvoke(Close);
+        _timer.Stop();
+        _tray.Visible = false;
+        _status.Text = "Finishing the current operation…";
+        await _io.WaitAsync();
+        try { await DisconnectAsync(); }
+        finally { _io.Release(); }
+        if (!IsDisposed) BeginInvoke(Close);
+    }
+}
+
+// A portable plan reviews the generated catalog only. No credential, real
+// directory, conversion or permanent approval can be selected in this dialog.
+internal sealed class NativePlan : Form
+{
+    private readonly Font _title;
+    private readonly Font _heading;
+
+    internal NativePlan(string scan)
+    {
+        Text = "Review adoption plan";
+        Font = new Font("Segoe UI", 10);
+        _title = Theme.Title(Font);
+        _heading = Theme.Heading(Font);
+        StartPosition = FormStartPosition.CenterParent;
+        BackColor = Theme.Page;
+        MinimizeBox = false;
+        ShowInTaskbar = false;
+        ClientSize = new Size(656, 478);
+        MinimumSize = new Size(510, 392);
+        var body = new TableLayoutPanel { Dock = DockStyle.Fill, AutoScroll = true, Padding = new(20, 6, 20, 16),
+            ColumnCount = 1, ColumnStyles = { new ColumnStyle(SizeType.Percent, 100) } };
+        body.Controls.Add(Theme.Heading("Keep existing content", _title));
+        body.Controls.Add(Theme.Text(scan, Theme.Good));
+        var files = new TableLayoutPanel { ColumnCount = 3, Dock = DockStyle.Fill, AutoSize = true,
+            BackColor = Theme.Card, Padding = new(12, 8, 12, 8), Margin = new(0, 8, 0, 0),
+            ColumnStyles = { new ColumnStyle(SizeType.Percent, 100), new ColumnStyle(SizeType.AutoSize),
+                new ColumnStyle(SizeType.AutoSize) } };
+        foreach (var row in PreflightPreview.NativeSample.Payloads())
+        {
+            files.Controls.Add(Theme.Text(row.Name));
+            var bytes = Theme.Text($"{Encoding.UTF8.GetByteCount(row.Text):N0} B");
+            bytes.Margin = new(20, 3, 20, 3);
+            bytes.TextAlign = ContentAlignment.MiddleRight;
+            files.Controls.Add(bytes);
+            files.Controls.Add(Theme.Text("Matched", Theme.Good));
+        }
+        body.Controls.Add(files);
+        body.Controls.Add(Theme.Heading("Start the isolated lab", _heading));
+        body.Controls.Add(Theme.Text("Recheck these samples without uploading or downloading them. This rehearsal does not convert files or register a drive."));
+        body.Controls.Add(Theme.Text("Then watch LabLocal and LabRemote on this PC. Changes in either folder can affect the other. Use only synthetic files. Approval ends when the worker stops."));
+        var cancel = Theme.Button("Cancel");
+        cancel.DialogResult = DialogResult.Cancel;
+        var confirm = Theme.Button("Verify and start lab");
+        confirm.DialogResult = DialogResult.OK;
+        body.Controls.Add(Theme.ButtonRow(confirm, cancel));
+        Controls.Add(body);
+        CancelButton = cancel;
+        AutoScaleDimensions = new(96, 96);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        Shown += (_, _) => body.AutoScrollPosition = Point.Empty;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { _title.Dispose(); _heading.Dispose(); }
+        base.Dispose(disposing);
     }
 }
