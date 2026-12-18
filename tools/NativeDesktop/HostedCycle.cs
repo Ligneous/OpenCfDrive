@@ -54,6 +54,7 @@ internal static class HostedCycle
                     Check(first.SequenceEqual(history.Activities()));
                     Check((await restart.Send("scan")).StartsWith("Matched 3"));
                     Check((await restart.Send("approve")).StartsWith("Verified 3"));
+                    await VerifyAutomaticPair(history);
                     Check((await restart.Send("queue")).StartsWith("Queued"));
                     Check((await restart.Send("pause")).StartsWith("Paused by you"));
                 }
@@ -86,6 +87,34 @@ internal static class HostedCycle
             }
             catch { return stage; }
         }).ConfigureAwait(false);
+    }
+
+    private static async Task VerifyAutomaticPair(SqliteMetadataStore history)
+    {
+        const string key = "watched.txt";
+        var local = Path.Combine(NativeWorker.LocalPath, key);
+        var remote = Path.Combine(NativeWorker.RemotePath, key);
+        async Task AwaitReceipt(ActivityKind kind, string path, byte value)
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            while (!history.Activities(kind: kind, state: ActivityState.Succeeded)
+                .Any(e => e.Backend == SqliteMetadataStore.ContinuousBackend && e.Path == key))
+                await Task.Delay(100, deadline.Token);
+            Check(File.ReadAllBytes(path).SequenceEqual(new byte[] { value }));
+        }
+        using (var stream = new FileStream(local, FileMode.CreateNew, FileAccess.Write)) stream.WriteByte(1);
+        await AwaitReceipt(ActivityKind.Upload, remote, 1);
+        using (var stream = new FileStream(remote, FileMode.Open, FileAccess.Write)) stream.WriteByte(2);
+        await AwaitReceipt(ActivityKind.Download, local, 2);
+    }
+
+    private sealed class Omitted(Core.Migration.IRemoteInventory source) : Core.Migration.IRemoteInventory
+    {
+        public async Task<Core.Migration.InventoryListing> ListAsync(string directory, CancellationToken token)
+        {
+            var result = await source.ListAsync(directory, token);
+            return result with { Items = result.Items.Where(item => item.Name != "original").ToArray() };
+        }
     }
 
     internal static async Task Run(SqliteMetadataStore history, CancellationToken token)
@@ -164,7 +193,28 @@ internal static class HostedCycle
             Check(final.Verified == 3 && final.Failed == 0 && conversions == 3);
             using var ownership = SqliteMetadataStore.OwnRoot(root);
             using var lease = reopened.AcquireAdoption();
+            var events = reopened.Activities();
+            var drift = new HostedVerifier(root, db, cloud, new Omitted(inventory), plan,
+                () => conversions++) { Scope = scope };
+            var refused = false;
+            try { await reopened.CheckHandoffAsync(root, plan.Approval, drift, lease, token); }
+            catch (IOException e) when (e.Message == "Stale scope or remote.") { refused = true; }
+            Check(refused && conversions == 3 && reopened.Count() == 3);
             await reopened.CheckHandoffAsync(root, plan.Approval, target, lease, token);
+            // Exercise protected read-only scans. Never activate unrestricted sync.
+            int scans = 0;
+            await using (var scheduler = new SyncScheduler(async (_, ct) =>
+            {
+                await reopened.CheckHandoffAsync(root, plan.Approval, target, lease, ct);
+                if (reopened.GetAll().All(row => row.IsPlaceholder && row.IsHydrated && row.InSync))
+                    scans++;
+            }, Timeout.InfiniteTimeSpan))
+            {
+                await scheduler.SyncNowAsync();
+                await scheduler.SyncNowAsync();
+            }
+            Check(scans == 2 && conversions == 3 && reopened.Count() == 3 &&
+                reopened.PendingHold() == null && events.SequenceEqual(reopened.Activities()));
             Check(backend.BytesReceived == 0 && reopened.GetPendingChanges().Count == 0);
             foreach (var row in reopened.Activities(kind: ActivityKind.Adopt))
                 history.RecordActivity(Guid.NewGuid().ToString("N"), "native-hosted", plan.RootId, row.Kind,

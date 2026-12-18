@@ -1,0 +1,350 @@
+using Stopwatch = System.Diagnostics.Stopwatch;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using OpenCfDrive.Core.CloudFiles;
+using OpenCfDrive.Core.Control;
+using OpenCfDrive.Core.Migration;
+using OpenCfDrive.Core.Storage;
+using Node = OpenCfDrive.App.ContinuousFiles.Node;
+
+namespace OpenCfDrive.App;
+
+// An opt-in, bounded two-folder experiment. The catalog and the local
+// adoption proof remain separate. No endpoint, caller path or cloud key.
+internal sealed class ContinuousSync : IDisposable
+{
+    private const string Backend = SqliteMetadataStore.ContinuousBackend;
+    private sealed record Pair(Node Local, Node Remote);
+    private sealed record Change(string Path, bool Upload, Node? From, Node? Prior, string? To = null)
+    {
+        internal long Bytes => To == null ? From?.Size ?? 0 : 0;
+        internal ActivityKind Kind => To != null
+            ? PathPrefix(Path) == PathPrefix(To) ? ActivityKind.Rename : ActivityKind.Move
+            : From == null ? Upload ? ActivityKind.RemoteDelete : ActivityKind.LocalDelete
+            : From.Directory ? Upload ? ActivityKind.RemoteAdd : ActivityKind.LocalAdd
+            : Upload ? ActivityKind.Upload : ActivityKind.Download;
+        private static string PathPrefix(string name) => name[..(name.LastIndexOf('/') + 1)];
+    }
+
+    private readonly SqliteMetadataStore _store;
+    private readonly string _scope;
+    private readonly ContinuousFiles _files;
+    private readonly List<FileSystemWatcher> _watch = [];
+    private DesktopProgress _progress = new("Checking for changes");
+    private readonly object _control = new();
+    private CancellationTokenSource? _inFlight;
+    private bool _interrupt;
+    public DesktopProgress Progress => Volatile.Read(ref _progress);
+    internal Action<DesktopProgress>? Observe { get; init; }
+    internal bool LoseReceipt { get; init; }
+
+    internal ContinuousSync(SqliteMetadataStore store, string scope, Action request)
+    {
+        _store = store;
+        var initialize = store.GetConfig("desktop-roots") == "";
+        _files = new ContinuousFiles(Path.GetDirectoryName(store.DbPath)!, initialize);
+        _scope = Digest(scope + "/" + _files.Binding);
+        try
+        {
+            _files.Check();
+            store.Continuous(_files.Binding, initialize);
+            foreach (var root in new[] { _files.Local, _files.Remote })
+            {
+                var watcher = new FileSystemWatcher(root) { IncludeSubdirectories = true };
+                _watch.Add(watcher);
+                // Events only accelerate a full rescan. No notification can
+                // supply a trusted path, proof of deletion or transfer result.
+                watcher.Created += (_, _) => request();
+                watcher.Deleted += (_, _) => request();
+                watcher.Changed += (_, _) => request();
+                watcher.Renamed += (_, _) => request();
+                watcher.Error += (_, _) => request();
+                watcher.EnableRaisingEvents = true;
+            }
+        }
+        catch { Dispose(); throw; }
+    }
+
+    internal bool CanOpen()
+    {
+        _files.Check();
+        return _store.GetConfig("desktop-roots") == _files.Binding;
+    }
+
+    private static string Digest(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+
+    private void Show(DesktopProgress progress)
+    {
+        Volatile.Write(ref _progress, progress);
+        Observe?.Invoke(progress);
+    }
+
+    internal void Cancel()
+    {
+        lock (_control)
+        {
+            _interrupt = true;
+            _inFlight?.Cancel();
+        }
+    }
+
+    internal void Resume()
+    {
+        lock (_control) _interrupt = false;
+    }
+
+    internal async Task Run(CancellationToken stop)
+    {
+        using var active = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        lock (_control)
+        {
+            if (_interrupt) return;
+            _inFlight = active;
+        }
+        try
+        {
+            if (!_store.StillCurrent(_store.ExpectedGeneration) || _store.PendingHold() != null)
+            {
+                Show(new("Paused • Independent review required", Blocked: true));
+                return;
+            }
+            if (_store.GetConfig(SqliteMetadataStore.PairPause) == "yes") return;
+            await Reconcile(active.Token);
+        }
+        catch (OperationCanceledException) when (active.IsCancellationRequested)
+        {
+            Show(new("Paused by you", Paused: true));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Show(new("Waiting • Busy, changed or unsafe file", Blocked: true));
+        }
+        catch
+        {
+            Show(new("Blocked • Check history", Blocked: true));
+        }
+        finally { lock (_control) _inFlight = null; }
+    }
+
+    private async Task Reconcile(CancellationToken token)
+    {
+        _files.Check();
+        var db = _store.Continuous(_files.Binding, false);
+        var baseline = db.Files.ToDictionary(x => x.Key, x =>
+            JsonSerializer.Deserialize<Pair>(x.Value) ?? throw new IOException(), StringComparer.OrdinalIgnoreCase);
+        var left = await _files.Snapshot(_files.Local, token);
+        var right = await _files.Snapshot(_files.Remote, token);
+        var names = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in left.Keys.Concat(right.Keys).Concat(baseline.Keys))
+        {
+            var key = path.Normalize();
+            if (!names.TryAdd(key, path) && names[key] != path) throw new IOException();
+        }
+
+        var matched = new Dictionary<string, string?>();
+        var changes = new List<Change>();
+        var conflicts = new List<GuardActivity>();
+        foreach (var path in names.Values)
+        {
+            token.ThrowIfCancellationRequested();
+            var a = left.GetValueOrDefault(path);
+            var b = right.GetValueOrDefault(path);
+            var old = baseline.GetValueOrDefault(path);
+            if (a == old?.Local && b == old?.Remote) continue;
+            if (a == null && b == null) { matched.Add(path, null); continue; }
+            if (a != null && b != null && a.SameBytes(b))
+            {
+                matched.Add(path, JsonSerializer.Serialize(new Pair(a, b)));
+                continue;
+            }
+            var upload = b == old?.Remote;
+            if ((!upload && a != old?.Local) || (a != null && b != null && a.Directory != b.Directory))
+            {
+                var stamp = Digest(JsonSerializer.Serialize(new { path, a, b, old }));
+                conflicts.Add(new(stamp, Backend, _scope, ActivityKind.Conflict, path, null, null, null, stamp));
+                continue;
+            }
+            changes.Add(new(path, upload, upload ? a : b, upload ? b : a));
+        }
+
+        // An unchanged NTFS object that moved can keep its peer's bytes.
+        // Create parents first and retire old empty directories last.
+        var additions = changes.Where(c => c is { From.Directory: false, Prior: null })
+            .ToDictionary(c => (c.Upload, c.From!));
+        var moves = new List<Change>();
+        foreach (var remove in changes.Where(c => c is { From: null, Prior.Directory: false }).ToList())
+        {
+            var prior = baseline[remove.Path];
+            if (!additions.Remove((remove.Upload, remove.Upload ? prior.Local : prior.Remote), out var arrival))
+                continue;
+            changes.Remove(remove);
+            changes.Remove(arrival);
+            moves.Add(remove with { From = arrival.From, To = arrival.Path });
+        }
+        changes.AddRange(moves);
+        // A parent with divergent versions must not turn a descendant
+        // into a one-sided deletion. Keep unrelated paths eligible.
+        var blocked = conflicts.Select(c => c.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var ancestors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        static IEnumerable<string> Parents(string path)
+        {
+            for (var i = path.IndexOf('/'); i >= 0; i = path.IndexOf('/', i + 1)) yield return path[..i];
+        }
+        foreach (var path in blocked) ancestors.UnionWith(Parents(path));
+        changes.RemoveAll(c => ancestors.Contains(c.Path) || Parents(c.Path).Any(blocked.Contains) ||
+            (c.To != null && Parents(c.To).Any(blocked.Contains)));
+        // Include retained originals and a single in-flight staging file
+        // before preparing the batch, not only on the next rescan.
+        var retain = changes.Where(c => c.Prior is { Directory: false } && c.To == null).ToArray();
+        var staged = changes.Where(c => c.From is { Directory: false } && c.To == null).ToArray();
+        _files.Check(retain.Length + Math.Min(1, staged.Length),
+            retain.Sum(c => c.Prior!.Size) + staged.Select(c => c.Bytes).DefaultIfEmpty().Max());
+        var jobs = changes.OrderBy(c => c.From?.Directory == true ? 0 : c.From != null ? 1 : 2)
+            .ThenBy(c => c.From == null ? -c.Path.Length : c.Path.Length)
+            .Select(c =>
+            {
+                var proof = JsonSerializer.Serialize(c);
+                var id = db.Queue.GetValueOrDefault(proof) ?? Guid.NewGuid().ToString("N");
+                var activity = new GuardActivity(id, Backend, _scope, c.Kind, c.Path,
+                    c.To, c.From?.Size ?? c.Prior?.Size, c.Bytes, Digest(proof));
+                return (Change: c, Job: new ContinuousJob(activity, proof));
+            }).ToArray();
+
+        // Never schedule a copy that would put either destination beyond
+        // the inventory bounds, even temporarily within the current batch.
+        foreach (var upload in new[] { true, false })
+        {
+            var destination = upload ? right : left;
+            var items = destination.Count;
+            var bytes = destination.Values.Sum(node => node.Size);
+            foreach (var (c, _) in jobs)
+            {
+                if (c.Upload != upload || c.To != null) continue;
+                items += c.Prior == null ? 1 : c.From == null ? -1 : 0;
+                bytes += (c.From?.Size ?? 0) - (c.Prior?.Size ?? 0);
+                if (items > ContinuousFiles.MaxEntries || bytes > ContinuousFiles.MaxBytes)
+                    throw new IOException();
+            }
+        }
+        if (jobs.Length + conflicts.Count + matched.Count + db.Queue.Count != 0)
+            _store.PrepareContinuous(db, matched, jobs.Select(j => j.Job).ToArray(), conflicts, _scope);
+        var total = jobs.Sum(j => j.Change.Bytes);
+        var outstanding = total;
+        for (int i = 0; i < jobs.Length; i++)
+        {
+            token.ThrowIfCancellationRequested();
+            var (change, job) = jobs[i];
+            var sw = Stopwatch.StartNew();
+            var transfer = change.Kind is ActivityKind.Upload or ActivityKind.Download;
+            var label = transfer ? change.Upload ? "Uploading" : "Downloading" : change.Kind switch
+            {
+                ActivityKind.LocalDelete or ActivityKind.RemoteDelete =>
+                    change.Prior!.Directory ? "Removing empty folder" : "Retaining prior version",
+                ActivityKind.Move or ActivityKind.Rename => "Moving",
+                _ => "Creating folder"
+            };
+            void Progress(long copied) => Show(new(label,
+                change.Path, change.Upload, copied, change.Bytes,
+                sw.ElapsedMilliseconds >= 100 ? copied * 1000 / sw.ElapsedMilliseconds : 0,
+                jobs.Length - i, outstanding - copied, transfer, false, false, jobs.Length, total,
+                job.Activity.Operation));
+
+            Progress(0);
+            await Apply(change, job.Activity, change.Upload ? left : right, change.Upload ? right : left, Progress, token);
+            outstanding -= change.Bytes;
+        }
+        Show(conflicts.Count == 0 ? new("Watching both lab folders")
+            : new("Needs attention • Conflicting edits", Blocked: true));
+    }
+
+    private async Task Apply(Change c, GuardActivity activity, Dictionary<string, Node> source,
+        Dictionary<string, Node> target, Action<long> progress, CancellationToken token)
+    {
+        var from = c.Upload ? _files.Local : _files.Remote;
+        var into = c.Upload ? _files.Remote : _files.Local;
+        var current = c.To ?? c.Path;
+        using var a = ContinuousFiles.Parent(from, current, source, out var missing, c.From == null);
+        using var b = ContinuousFiles.Parent(into, current, target, out _);
+        using var oldSource = c.To == null ? null : ContinuousFiles.Parent(from, c.Path, source, out missing, true);
+        using var oldTarget = c.To == null ? null : ContinuousFiles.Parent(into, c.Path, target, out _);
+        var input = ContinuousFiles.Full(from, current);
+        var prior = ContinuousFiles.Full(into, c.Path);
+        var output = ContinuousFiles.Full(into, current);
+        using var src = c.From == null ? null : ContinuousFiles.Lock(input, c.From);
+        using var previous = c.Prior == null ? null : ContinuousFiles.Lock(prior, c.Prior, true);
+        if (previous != null)
+        {
+            await ContinuousFiles.Verify(previous, c.Prior!, token);
+            if (c.Prior!.Directory && Directory.EnumerateFileSystemEntries(prior).Any()) throw new IOException();
+        }
+
+        using var staged = c.From is { Directory: false } && c.To == null
+            ? await _files.Stage(src!, c.From, progress, token) : null;
+        GuardReceipt reserved;
+        try
+        {
+            if (c.To != null) await ContinuousFiles.Verify(src!, c.From!, token);
+            if (c.To != null || c.From == null) ContinuousFiles.Absent(missing ?? ContinuousFiles.Full(from, c.Path));
+            if (c.To != null || c.Prior == null) ContinuousFiles.Absent(output);
+            if (!_store.StillCurrent(_store.ExpectedGeneration)) throw new IOException();
+            token.ThrowIfCancellationRequested();
+            var direction = c.Upload ? GuardDirection.Outgoing : GuardDirection.Incoming;
+            var risk = c.From == null ? new Impact(1, 0, 0, 0, c.Prior!.Size) : c.To != null
+                ? new Impact(0, 0, 1, 0, 0) : new Impact(0, 1, 0, 0, c.From.Size);
+            reserved = _store.ReserveImpact(direction, GuardSource.Sync, risk,
+                Math.Max(1, target.Count), RiskReason.None, null, DateTimeOffset.UtcNow, operation: activity);
+            if (reserved.State != GuardState.Executing) throw new IOException();
+        }
+        catch
+        {
+            if (staged != null) ContinuousFiles.DropUnpublished(staged);
+            throw;
+        }
+
+        // After dispatch, finish verification even on pause or shutdown.
+        // An interruption leaves a durable guard. Never retry it from a scan.
+        string? after = null;
+        try
+        {
+            if (c.To != null) ContinuousFiles.Rename(previous!, output);
+            else
+            {
+                if (c.Prior?.Directory == true) ContinuousFiles.RemoveEmpty(previous!);
+                else if (previous != null) _files.Retain(previous, activity.Operation);
+                if (c.From?.Directory == true) ContinuousFiles.NewFolder(output);
+                else if (staged != null) ContinuousFiles.Rename(staged, output);
+            }
+            if (LoseReceipt) throw new IOException();
+            if (c.From == null || c.To != null)
+            {
+                ContinuousFiles.Absent(missing ?? ContinuousFiles.Full(from, c.Path));
+                ContinuousFiles.Absent(prior);
+                target.Remove(c.Path);
+            }
+            if (c.From != null)
+            {
+                using var folder = c.From.Directory ? LocalInventory.Open(output, true) : null;
+                var result = folder ?? staged ?? previous!;
+                var actual = LocalInventory.Inspect(result, c.From.Directory);
+                var node = c.From.Directory ? Node.Folder(actual) : new Node(actual, c.From.Hash);
+                await ContinuousFiles.Verify(result, c.From, CancellationToken.None);
+                target[current] = node;
+                after = JsonSerializer.Serialize(c.Upload ? new Pair(c.From, node) : new Pair(node, c.From));
+            }
+        }
+        catch
+        {
+            _store.RecordProgress(reserved.Id, 0, GuardState.Uncertain, activity);
+            throw;
+        }
+        _store.RecordProgress(reserved.Id, 1, GuardState.Completed,
+            activity with { LabReceipt = new ContinuousReceipt(after) });
+    }
+
+    public void Dispose()
+    {
+        foreach (var watch in _watch) watch.Dispose();
+        _files.Dispose();
+    }
+}

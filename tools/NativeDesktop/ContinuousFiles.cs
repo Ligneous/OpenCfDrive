@@ -1,0 +1,277 @@
+using Microsoft.Win32.SafeHandles;
+using OpenCfDrive.Core.Migration;
+using System.Buffers.Binary;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace OpenCfDrive.App;
+
+// Each side of the desktop experiment is an ordinary generated folder.
+// Hold the roots and each relevant chain of parents against replacement.
+// Never follow a reparse point, hydrate a placeholder or copy a hard link.
+internal sealed class ContinuousFiles : IDisposable
+{
+    internal const int MaxEntries = 2048;
+    private const long MiB = 1024 * 1024;
+    internal const long MaxBytes = 256 * MiB;
+    internal sealed record Node(LocalInventory.Stamp Stamp, string? Hash)
+    {
+        public bool Directory => Hash == null;
+        public long Size => Directory ? 0 : Stamp.Size;
+        public bool SameBytes(Node other) => Hash == other.Hash && Size == other.Size;
+        internal static Node Folder(LocalInventory.Stamp stamp) => new(stamp with { WriteTime = 0, Size = 0 }, null);
+    }
+
+    private readonly List<SafeFileHandle> _handles = [];
+    internal string Local { get; }
+    internal string Remote { get; }
+    private string Vault { get; }
+    public string Binding { get; }
+
+    public ContinuousFiles(string parent, bool initialize)
+    {
+        Local = Path.Combine(parent, "LabLocal");
+        Remote = Path.Combine(parent, "LabRemote");
+        Vault = Path.Combine(parent, "LabVault");
+        using var safe = new LocalInventory(parent, null);
+        try
+        {
+            var binding = new List<string>();
+            foreach (var folder in new[] { Local, Remote, Vault })
+            {
+                if (initialize && !CreateDirectoryW(folder, IntPtr.Zero)) throw new IOException();
+                var handle = LocalInventory.Open(folder, true);
+                _handles.Add(handle);
+                var stamp = LocalInventory.Inspect(handle, true);
+                if (stamp.Id == 0 || initialize && Directory.EnumerateFileSystemEntries(folder).Any())
+                    throw new IOException();
+                binding.Add($"{stamp.Volume:x}-{stamp.Id:x}-{stamp.Created:x}");
+            }
+            Binding = string.Join("/", binding);
+        }
+        catch { Dispose(); throw; }
+    }
+
+    internal void Check(int reserveEntries = 0, long reserveBytes = 0)
+    {
+        foreach (var root in _handles) LocalInventory.Inspect(root, true);
+        long retained = reserveBytes;
+        int count = reserveEntries;
+        if (count > 4096 || retained > 512 * MiB) throw new IOException();
+        using var vault = new LocalInventory(Vault, null);
+        foreach (var file in vault.Children("", default))
+        {
+            if (file.Snapshot == null || ++count > 4096 ||
+                (retained = checked(retained + file.Size.GetValueOrDefault())) > 512 * MiB)
+                throw new IOException();
+        }
+    }
+
+    internal async Task<Dictionary<string, Node>> Snapshot(string root, CancellationToken token)
+    {
+        var all = new Dictionary<string, Node>(StringComparer.OrdinalIgnoreCase);
+        var forms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        long bytes = 0;
+        async Task Scan(string path, LocalInventory.Stamp? expected, int depth)
+        {
+            if (depth > 24) throw new IOException();
+            using var folder = new LocalInventory(Path.Combine(root, path), expected);
+            foreach (var entry in folder.Children(path, token))
+            {
+                if (entry.Snapshot is not { } stamp || stamp.Id == 0 || all.Count >= MaxEntries ||
+                    entry.Path.Length > 900 || !forms.Add(entry.Path.Normalize())) throw new IOException();
+                if (entry.Directory)
+                {
+                    all.Add(entry.Path, Node.Folder(stamp));
+                    await Scan(entry.Path, stamp, depth + 1);
+                    continue;
+                }
+                if (stamp.Size < 0 || stamp.Size > 128 * MiB || (bytes += stamp.Size) > MaxBytes)
+                    throw new IOException();
+                var digest = await LocalInventory.HashAsync(root, entry, "sha256", _ => { }, token);
+                all.Add(entry.Path, new(stamp, digest));
+            }
+            if (!folder.Unchanged()) throw new IOException();
+        }
+
+        await Scan("", null, 0);
+        return all;
+    }
+
+    internal static string Full(string root, string path)
+    {
+        if (!path.Split('/').All(MigrationPreflight.ValidName)) throw new IOException();
+        return Path.Combine(root, path.Replace('/', '\\'));
+    }
+
+    // Existing parent IDs must still match the snapshot. New directories
+    // enter the map only after verified creation. A removed source subtree
+    // requires independent absence starting at its first missing ancestor.
+    internal static LocalInventory Parent(string root, string path, Dictionary<string, Node> tree,
+        out string? missing, bool allowMissing = false)
+    {
+        missing = null;
+        var at = root;
+        var relative = "";
+        var parents = new List<(string Path, Node Expected)>();
+        foreach (var component in path.Split('/').SkipLast(1))
+        {
+            relative = relative.Length == 0 ? component : relative + "/" + component;
+            if (!tree.TryGetValue(relative, out var expected))
+            {
+                if (!allowMissing) throw new IOException();
+                missing = Full(root, relative);
+                break;
+            }
+            at = Full(root, relative);
+            parents.Add((at, expected));
+        }
+        // Hold the whole verified chain continuously from the identity
+        // checks until the dispatch has been settled. Never probe descendants
+        // of a missing directory that might now contain a junction.
+        var chain = new LocalInventory(at, null);
+        try
+        {
+            foreach (var parent in parents)
+            {
+                using var directory = LocalInventory.Open(parent.Path, true);
+                if (Node.Folder(LocalInventory.Inspect(directory, true)) != parent.Expected)
+                    throw new IOException();
+            }
+            if (missing != null) Absent(missing);
+            return chain;
+        }
+        catch { chain.Dispose(); throw; }
+    }
+
+    internal static void Absent(string path)
+    {
+        try { _ = File.GetAttributes(path); }
+        catch (FileNotFoundException) { return; }
+        catch (DirectoryNotFoundException) { return; }
+        throw new IOException();
+    }
+
+    private const uint Read = 0x80000000, Delete = 0x10000;
+    private static SafeFileHandle Open(string path, uint access, bool create = false)
+    {
+        var handle = CreateFileW(path, access, FileShare.Read, IntPtr.Zero,
+            create ? FileMode.CreateNew : FileMode.Open, 0x02300000, IntPtr.Zero);
+        if (!handle.IsInvalid) return handle;
+        handle.Dispose();
+        throw new IOException("Cannot lock lab entry.");
+    }
+
+    internal static SafeFileHandle Lock(string path, Node node, bool changing = false)
+    {
+        var handle = Open(path, (node.Directory ? 0x80 : Read) | (changing ? Delete : 0));
+        try
+        {
+            var stamp = LocalInventory.Inspect(handle, node.Directory);
+            if (node.Directory ? Node.Folder(stamp) != node : stamp != node.Stamp) throw new IOException();
+            return handle;
+        }
+        catch { handle.Dispose(); throw; }
+    }
+
+    internal static async Task Verify(SafeFileHandle handle, Node expected, CancellationToken token)
+    {
+        if (expected.Directory) return;
+        await Copy(handle, expected, null, _ => { }, token);
+    }
+
+    private static async Task Copy(SafeFileHandle source, Node expected, SafeFileHandle? destination,
+        Action<long> progress, CancellationToken token)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = new byte[65536];
+        long position = 0;
+        while (position < expected.Size)
+        {
+            token.ThrowIfCancellationRequested();
+            var count = await RandomAccess.ReadAsync(source, buffer.AsMemory(0,
+                (int)Math.Min(expected.Size - position, buffer.Length)), position, token);
+            if (count == 0) throw new IOException();
+            hash.AppendData(buffer, 0, count);
+            if (destination != null)
+                await RandomAccess.WriteAsync(destination, buffer.AsMemory(0, count), position, token);
+            position += count;
+            progress(position);
+        }
+        if (RandomAccess.GetLength(source) != expected.Size ||
+            "sha256:" + Convert.ToHexStringLower(hash.GetHashAndReset()) != expected.Hash)
+            throw new IOException();
+    }
+
+    internal async Task<SafeFileHandle> Stage(SafeFileHandle source, Node expected, Action<long> progress,
+        CancellationToken token)
+    {
+        var path = Path.Combine(Vault, $"{Guid.NewGuid():N}.part");
+        var staged = Open(path, Read | 0x40000000 | Delete, true);
+        try
+        {
+            await Copy(source, expected, staged, progress, token);
+            RandomAccess.FlushToDisk(staged);
+            await Verify(staged, expected, token);
+            return staged;
+        }
+        catch
+        {
+            // Only the temporary object on the originally created handle.
+            // A refused cleanup leaves a bounded, non-dispatched .part.
+            DropUnpublished(staged);
+            staged.Dispose();
+            throw;
+        }
+    }
+
+    internal static void DropUnpublished(SafeFileHandle file) =>
+        SetFileInformationByHandle(file, 4, [1, 0, 0, 0], 4);
+
+    internal void Retain(SafeFileHandle handle, string operation)
+    {
+        if (!Guid.TryParseExact(operation, "N", out var id) || id.ToString("N") != operation)
+            throw new IOException();
+        Rename(handle, Path.Combine(Vault, operation + ".saved"));
+    }
+
+    internal static void Rename(SafeFileHandle handle, string destination)
+    {
+        // FILE_RENAME_INFO with ReplaceIfExists = FALSE. Never move by a
+        // stale source name, follow links, or replace an unexpected arrival.
+        var name = Encoding.Unicode.GetBytes(destination);
+        var info = new byte[IntPtr.Size * 2 + 4 + name.Length + 8];
+        BinaryPrimitives.WriteInt32LittleEndian(info.AsSpan(IntPtr.Size * 2), name.Length);
+        name.CopyTo(info, IntPtr.Size * 2 + 4);
+        if (!SetFileInformationByHandle(handle, 3, info, (uint)info.Length)) throw new IOException();
+    }
+
+    internal static void NewFolder(string path)
+    {
+        if (!CreateDirectoryW(path, IntPtr.Zero)) throw new IOException();
+    }
+
+    internal static void RemoveEmpty(SafeFileHandle folder)
+    {
+        // A separate emptiness check followed by a rename to the vault
+        // could move an intervening child. Ask the file system to remove
+        // precisely this empty directory; a populated one must fail.
+        LocalInventory.Inspect(folder, true);
+        if (!SetFileInformationByHandle(folder, 4, [1, 0, 0, 0], 4)) throw new IOException();
+        folder.Dispose();
+    }
+
+    public void Dispose()
+    {
+        foreach (var handle in _handles) handle.Dispose();
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern bool CreateDirectoryW(string name, IntPtr security);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share,
+        IntPtr security, FileMode mode, uint flags, IntPtr template);
+    [DllImport("kernel32.dll")]
+    private static extern bool SetFileInformationByHandle(SafeFileHandle handle, int infoClass, byte[] data, uint size);
+}

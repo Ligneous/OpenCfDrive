@@ -1,0 +1,338 @@
+using OpenCfDrive.App;
+using OpenCfDrive.Core.Control;
+using OpenCfDrive.Core.Storage;
+using PreflightPreview;
+
+namespace OpenCfDrive.Tests;
+
+public sealed class ContinuousTests : IDisposable
+{
+    private readonly DirectoryInfo _lab = Directory.CreateTempSubdirectory("continuous-contract-");
+    private string History => Path.Combine(_lab.FullName, "history.db");
+    private string Local => Path.Combine(_lab.FullName, "LabLocal");
+    private string Remote => Path.Combine(_lab.FullName, "LabRemote");
+    private string Vault => Path.Combine(_lab.FullName, "LabVault");
+    private SqliteMetadataStore Open()
+    {
+        var store = SqliteMetadataStore.OpenPrimary(History, History + ".unused",
+            () => !_lab.EnumerateFileSystemInfos().Any());
+        using var sample = new NativeSample();
+        Assert.True(store.BindScope(sample.Binding));
+        return store;
+    }
+
+    private static async Task Sync(ContinuousSync sync)
+    {
+        await sync.Run(default);
+        Assert.False(sync.Progress.Blocked, sync.Progress.Status);
+        Assert.False(sync.Progress.Paused);
+    }
+
+    private static async Task Until(Func<bool> success)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        while (!success()) await Task.Delay(50, timeout.Token);
+    }
+
+    [Fact]
+    public async Task WorkerWatchesBothSidesOnlyAfterReviewAndHonorsDurablePause()
+    {
+        async Task Approve(NativeWorker worker)
+        {
+            Assert.StartsWith("Blocked", await worker.Command("local", default));
+            Assert.StartsWith("Matched 3", await worker.Command("scan", default));
+            Assert.StartsWith("Verified 3", await worker.Command("approve", default));
+            Assert.Equal("Open local", await worker.Command("local", default));
+            Assert.Equal("Open remote", await worker.Command("remote", default));
+        }
+        var local = Path.Combine(Local, "example.txt");
+        var peer = Path.Combine(Remote, "example.txt");
+        var store = new SqliteMetadataStore(History);
+        int Successes(ActivityKind kind) => store.Activities(kind: kind, state: ActivityState.Succeeded).Count;
+        await using (var worker = new NativeWorker(History))
+        {
+            Assert.StartsWith("Ready", await worker.Command("start", default));
+            Assert.False(Directory.Exists(Local));
+            await Approve(worker);
+            File.WriteAllText(local, "first");
+            await Until(() => Successes(ActivityKind.Upload) == 1);
+            Assert.Equal("first", File.ReadAllText(peer));
+            File.WriteAllText(peer, "second");
+            await Until(() => Successes(ActivityKind.Download) == 1);
+            Assert.Equal("second", File.ReadAllText(local));
+            Assert.StartsWith("Paused", await worker.Command("pause", default));
+            File.WriteAllText(local, "third");
+        }
+        await using var restarted = new NativeWorker(History);
+        Assert.StartsWith("Paused by you", await restarted.Command("start", default));
+        Assert.StartsWith("Ready", await restarted.Command("resume", default));
+        Assert.Equal("second", File.ReadAllText(peer));
+        await Approve(restarted);
+        await Until(() => Successes(ActivityKind.Upload) == 2);
+        Assert.Equal("third", File.ReadAllText(peer));
+        Assert.Equal(1, Successes(ActivityKind.Download));
+        Assert.Null(store.PendingHold());
+    }
+
+    [Fact]
+    public async Task NestedMoveRenameAndDeletesKeepPriorVersionsWithoutRetransfer()
+    {
+        var store = Open();
+        using var sync = new ContinuousSync(store, "test", () => { });
+        Directory.CreateDirectory(Path.Combine(Local, "sub"));
+        File.WriteAllText(Path.Combine(Local, "sub", "first"), "abc");
+        File.WriteAllBytes(Path.Combine(Remote, "zero"), []);
+        await Sync(sync);
+        Assert.Empty(File.ReadAllBytes(Path.Combine(Local, "zero")));
+        Directory.Move(Path.Combine(Local, "sub"), Path.Combine(Local, "renamed"));
+        await Sync(sync);
+        Assert.False(Directory.Exists(Path.Combine(Remote, "sub")));
+        Assert.Equal("abc", File.ReadAllText(Path.Combine(Remote, "renamed", "first")));
+        File.Move(Path.Combine(Remote, "renamed", "first"), Path.Combine(Remote, "renamed", "second"));
+        await Sync(sync);
+        Assert.Equal("abc", File.ReadAllText(Path.Combine(Local, "renamed", "second")));
+        File.Delete(Path.Combine(Local, "zero"));
+        File.Delete(Path.Combine(Remote, "renamed", "second"));
+        Directory.Delete(Path.Combine(Remote, "renamed"));
+        await Sync(sync);
+        await Sync(sync);
+        Assert.Empty(Directory.GetFileSystemEntries(Local));
+        Assert.Empty(Directory.GetFileSystemEntries(Remote));
+        Assert.Contains(Directory.GetFiles(Vault), path => File.ReadAllText(path) == "abc");
+        var successes = store.Activities(state: ActivityState.Succeeded);
+        Assert.Equal(3L, successes.Sum(x => x.Transferred ?? 0));
+        Assert.Single(successes, a => a.Kind == ActivityKind.Move);
+        Assert.Single(successes, a => a.Kind == ActivityKind.Rename);
+        Assert.Contains(successes, a => a.Kind == ActivityKind.RemoteDelete);
+        Assert.Contains(successes, a => a.Kind == ActivityKind.LocalDelete);
+    }
+
+    [Fact]
+    public async Task CancellationPersistsOnlyUnsentWorkAndReplansAReplacedSource()
+    {
+        var store = Open();
+        var first = Path.Combine(Local, "first");
+        var events = new List<DesktopProgress>();
+        using var stop = new CancellationTokenSource();
+        using (var interrupted = new ContinuousSync(store, "test", () => { })
+        {
+            Observe = item =>
+            {
+                events.Add(item);
+                if (item.Done > 0) stop.Cancel();
+            }
+        })
+        {
+            File.WriteAllBytes(first, new byte[256 * 1024]);
+            await interrupted.Run(stop.Token);
+            Assert.True(interrupted.Progress.Paused);
+        }
+        Assert.Empty(Directory.GetFiles(Remote));
+        Assert.Empty(Directory.GetFiles(Vault));
+        var pending = Assert.Single(store.Activities());
+        Assert.Equal(ActivityState.Queued, pending.State);
+        Assert.Contains(events, p => p.Active && p.OperationId == pending.OperationId &&
+            p.Done == 65536 && p.RemainingBytes == 3 * 65536);
+        var temp = Path.Combine(Local, "temp");
+        File.WriteAllText(temp, "edited");
+        File.Move(temp, first, true);
+        var reopened = Open();
+        using var restarted = new ContinuousSync(reopened, "test", () => { });
+        await Sync(restarted);
+        Assert.Equal("edited", File.ReadAllText(Path.Combine(Remote, "first")));
+        Assert.Equal(pending.OperationId, Assert.Single(reopened.Activities(state: ActivityState.Cancelled)).OperationId);
+        Assert.NotEqual(pending.OperationId, Assert.Single(reopened.Activities(state: ActivityState.Succeeded)).OperationId);
+    }
+
+    [Fact]
+    public async Task LostResultRequiresReviewEvenIfTheFilesNowMatch()
+    {
+        var store = Open();
+        using (var sync = new ContinuousSync(store, "test", () => { }) { LoseReceipt = true })
+        {
+            File.WriteAllText(Path.Combine(Local, "only"), "preserve");
+            await sync.Run(default);
+            Assert.True(sync.Progress.Blocked);
+        }
+        var reopened = Open();
+        using var restart = new ContinuousSync(reopened, "test", () => { });
+        Assert.Equal("preserve", File.ReadAllText(Path.Combine(Remote, "only")));
+        await restart.Run(default);
+        Assert.True(restart.Progress.Blocked);
+        Assert.Equal(GuardState.Uncertain, reopened.PendingHold()!.State);
+        Assert.Single(reopened.Activities(state: ActivityState.Unknown));
+        Assert.Empty(reopened.Activities(state: ActivityState.Succeeded));
+        Assert.Single(reopened.Continuous(reopened.GetConfig("desktop-roots"), false).Queue);
+    }
+
+    [Fact]
+    public async Task ConcurrentDestinationEditIsPreservedAndReportedOnlyOnce()
+    {
+        var store = Open();
+        var peer = Path.Combine(Remote, "draft");
+        using var sync = new ContinuousSync(store, "test", () => { })
+        {
+            Observe = p =>
+            {
+                if (p.Active && p.Done == 0) File.WriteAllText(peer, "theirs");
+            }
+        };
+        File.WriteAllText(Path.Combine(Local, "draft"), "mine");
+        await sync.Run(default);
+        Assert.True(sync.Progress.Blocked);
+        Assert.Null(store.PendingHold());
+        Assert.Empty(Directory.GetFiles(Vault));
+        await sync.Run(default);
+        await sync.Run(default);
+        Assert.True(sync.Progress.Blocked);
+        Assert.Single(store.Activities(kind: ActivityKind.Conflict));
+        Assert.Empty(store.Activities(state: ActivityState.Succeeded));
+        Assert.Equal("mine", File.ReadAllText(Path.Combine(Local, "draft")));
+        Assert.Equal("theirs", File.ReadAllText(peer));
+    }
+
+    [Fact]
+    public async Task ReplacementBurstAndSmallFileBatchProduceOneReceiptPerSurvivingVersion()
+    {
+        var store = Open();
+        using var sync = new ContinuousSync(store, "test", () => { });
+        var draft = Path.Combine(Local, "draft");
+        File.WriteAllText(draft, "before");
+        await Sync(sync);
+        const int count = 128;
+        for (var i = 0; i < count; ++i)
+        {
+            var temporary = Path.Combine(Local, "~draft.tmp");
+            File.WriteAllText(temporary, $"revision-{i}");
+            File.Move(temporary, draft, true);
+            File.WriteAllText(Path.Combine(i % 2 == 0 ? Local : Remote, $"file-{i}"), $"item-{i}");
+        }
+        await Sync(sync);
+        await Sync(sync);
+        Assert.Equal($"revision-{count - 1}", File.ReadAllText(Path.Combine(Remote, "draft")));
+        Assert.Equal("before", File.ReadAllText(Assert.Single(Directory.GetFiles(Vault))));
+        for (var i = 0; i < count; ++i)
+            Assert.Equal($"item-{i}", File.ReadAllText(Path.Combine(i % 2 == 0 ? Remote : Local, $"file-{i}")));
+        var state = store.Continuous(store.GetConfig("desktop-roots"), false);
+        Assert.Equal(count + 1, state.Files.Count);
+        Assert.Empty(state.Queue);
+        Assert.Equal(count + 2, store.Activities(state: ActivityState.Succeeded, limit: 200).Count);
+    }
+
+    [Fact]
+    public async Task SharingViolationAndAmbiguousNamesAreNeverTreatedAsOmissions()
+    {
+        var store = Open();
+        using var sync = new ContinuousSync(store, "test", () => { });
+        var draft = Path.Combine(Local, "draft");
+        File.WriteAllText(draft, "baseline");
+        await Sync(sync);
+        using (var busy = File.Open(draft, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            await sync.Run(default);
+            Assert.True(sync.Progress.Blocked);
+            Assert.Equal("baseline", File.ReadAllText(Path.Combine(Remote, "draft")));
+        }
+        File.Delete(draft);
+        File.WriteAllText(Path.Combine(Local, "\u00e9"), "one");
+        File.WriteAllText(Path.Combine(Remote, "e\u0301"), "two");
+        await sync.Run(default);
+        Assert.True(sync.Progress.Blocked);
+        Assert.Equal("baseline", File.ReadAllText(Path.Combine(Remote, "draft")));
+        Assert.Empty(store.Activities(kind: ActivityKind.RemoteDelete));
+    }
+
+    [Fact]
+    public async Task ReplacedParentAndRecreatedRootBlockQueuedWork()
+    {
+        var store = Open();
+        var sub = Path.Combine(Remote, "sub");
+        var inside = Path.Combine(Local, "sub", "a");
+        bool swap = false;
+        using (var sync = new ContinuousSync(store, "test", () => { })
+        {
+            Observe = p =>
+            {
+                if (!p.Active || !swap) return;
+                Directory.Move(sub, Path.Combine(Remote, "old"));
+                Directory.CreateDirectory(sub);
+            }
+        })
+        {
+            Directory.CreateDirectory(Path.Combine(Local, "sub"));
+            await Sync(sync);
+            File.WriteAllText(inside, "only copy");
+            swap = true;
+            await sync.Run(default);
+            Assert.True(sync.Progress.Blocked);
+            Assert.Empty(Directory.GetFiles(sub));
+            Assert.Single(store.Activities(kind: ActivityKind.Upload, state: ActivityState.Queued));
+        }
+        var retired = Path.Combine(_lab.FullName, "retired");
+        Directory.Move(Remote, retired);
+        try
+        {
+            Directory.CreateDirectory(Remote);
+            Assert.Throws<InvalidOperationException>(() => new ContinuousSync(store, "test", () => { }));
+            Assert.Equal("only copy", File.ReadAllText(inside));
+        }
+        finally
+        {
+            Directory.Delete(Remote);
+            Directory.Move(retired, Remote);
+        }
+    }
+
+    [Fact]
+    public async Task HardLinkToAnotherSyntheticFolderIsRejectedBeforeDispatch()
+    {
+        var store = Open();
+        using var sync = new ContinuousSync(store, "test", () => { });
+        var outside = Path.Combine(_lab.FullName, "outside");
+        File.WriteAllText(outside, "not in scope");
+        try
+        {
+            Assert.True(CreateHardLinkW(Path.Combine(Local, "alias"), outside, IntPtr.Zero));
+            await sync.Run(default);
+            Assert.True(sync.Progress.Blocked);
+            Assert.Empty(store.Activities());
+            Assert.Empty(Directory.GetFiles(Remote));
+            Assert.Equal("not in scope", File.ReadAllText(outside));
+        }
+        finally { File.Delete(outside); }
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll",
+        CharSet = System.Runtime.InteropServices.CharSet.Unicode, ExactSpelling = true)]
+    private static extern bool CreateHardLinkW(string link, string existing, IntPtr security);
+
+    [Fact]
+    public async Task LateChildPreventsEmptyFolderRemoval()
+    {
+        using var files = new ContinuousFiles(_lab.FullName, true);
+        var folder = Path.Combine(Local, "sub");
+        Directory.CreateDirectory(folder);
+        var entry = Assert.Single(await files.Snapshot(Local, default));
+        using var handle = ContinuousFiles.Lock(folder, entry.Value, true);
+        var path = Path.Combine(folder, "last");
+        File.WriteAllText(path, "only copy");
+        Assert.Throws<IOException>(() => ContinuousFiles.RemoveEmpty(handle));
+        Assert.Equal("only copy", File.ReadAllText(path));
+    }
+
+    public void Dispose()
+    {
+        static void RemoveGenerated(DirectoryInfo directory)
+        {
+            if (!directory.Exists) return;
+            if ((directory.Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException();
+            foreach (var child in directory.EnumerateDirectories()) RemoveGenerated(child);
+            foreach (var file in directory.EnumerateFiles()) file.Delete();
+            directory.Delete(false);
+        }
+        SqliteMetadataStore.Delete(History);
+        File.Delete(History + ".generation");
+        foreach (var path in new[] { Local, Remote, Vault }) RemoveGenerated(new DirectoryInfo(path));
+        _lab.Delete(false);
+    }
+}

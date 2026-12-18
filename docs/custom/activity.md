@@ -8,6 +8,12 @@ History and recent activity default to the latest event for each (backend, scope
 
 The desktop tray supports one-click inspection, dismissal outside the panel, and a separate shortcut menu. Resume applies only to a user pause. A safety hold still requires independent review. The compatibility flyout aggregates known active transfer rates and remaining progress. Unknown counters stay unavailable. Instantaneous synthetic checks do not invent rates. The synthetic display has no access to credentials or authenticated cloud requests.
 
+## Portable desktop
+
+After sample review the worker can run a continuous local experiment in its two generated folders. The tray projects the same worker snapshot as Settings. Remaining tasks and bytes come from the current reconciliation batch. Speed uses copied bytes and elapsed transfer time. A time estimate appears only during an active copy with a positive measured rate. It excludes future scans, verification and waiting. Short copies can complete between samples. A move or removal carries no transfer payload. The current operation replaces its matching queue row while active. The journal keeps its original events.
+
+Select a recent item to see the operation timeline. Use Show in folder for supported, confirmed operations whose location still exists. The desktop asks the worker to revalidate the generated root and rejects reparse points before opening a location. Pause retains queued work. Cancel interrupts the active copy where possible and pauses the worker. A committed change may already have taken effect. Review current evidence in history. Resuming a manual pause cannot clear a safety hold.
+
 ## Evidence and boundaries
 
 - ActivityEvent in the per-root SQLite database is append-only. Event IDs are local to one database. Each attempt has an operation ID. Backend, scope, operation ID and state deduplicate repeated notifications. A second, conflicting terminal disposition fails. A queued, running or uncertain record alone never implies completion. Related identifiers can link attempts. The guard journal and adoption tables remain authoritative for restart and review.
@@ -18,7 +24,7 @@ The desktop tray supports one-click inspection, dismissal outside the panel, and
 
 ## Scale and retention
 
-History is private local data containing logical paths. No upload or automatic export. Searches use an ordinal, case-insensitive literal substring of either path. A filter may require a full scan. Run it off the UI thread with cancellation. Time and category indexes support bounded keyset pages of 75 events. A partial index bounds the tray query even if most events are transfers. The scale test seeds 100,000 synthetic rows in one transaction and checks literal search, both time orders, cancellation and insertion between pages. It does not measure 100,000 independent network operations.
+History is private local data containing logical paths. No upload or automatic export. Searches use an ordinal, case-insensitive literal substring of either path. Path edits debounce for 350 ms. Run filters off the UI thread and cancel superseded reads. SQLite instr handles common CJK and uncased ASCII literal searches directly. Other input keeps ordinal case-insensitive comparison, including mixed-script names. Both may require a full scan. Token search would change substring semantics. A trigram index adds storage and write cost and cannot accelerate all one- and two-character terms. Time and category indexes support bounded keyset pages of 75 events. A partial index bounds the tray query even if most events are transfers. The scale test seeds 100,000 synthetic rows in one transaction and checks literal search, both time orders, cancellation and insertion between pages. It does not measure 100,000 independent network operations.
 
 There is no automatic pruning. Existing drive removal and state reset policies can remove the database. A future retention control should show disk use, offer a local size and age target, and remove complete terminal groups only after excluding active holds, unreviewed receipts and references needed for recovery. Keep the original journal regardless of history preferences. Never treat history as a remote snapshot.
 

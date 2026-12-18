@@ -9,6 +9,8 @@ public sealed class ActivityHistoryForm : Form
     private const int PageSize = 75;
     private readonly SqliteMetadataStore _store;
     private readonly string _root;
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    internal Func<Task<string?>>? ReviewedFolder { get; init; }
     private readonly TextBox _search = new() { PlaceholderText = "Search a name or path", AccessibleName = "Search paths", MaxLength = 4096, Dock = DockStyle.Fill, Margin = new(0, 7, 12, 4) };
     private readonly ComboBox _kind = Filter("All operations", Enum.GetNames<ActivityKind>());
     private readonly ComboBox _state = Filter("All states", Enum.GetNames<ActivityState>());
@@ -44,6 +46,7 @@ public sealed class ActivityHistoryForm : Form
     private ActivityEvent? _cursor;
     private ActivityEvent? _last;
     private CancellationTokenSource? _reading;
+    private readonly System.Windows.Forms.Timer _searchDelay = new() { Interval = 350 };
 
     public ActivityHistoryForm(string dbPath, string root)
     {
@@ -70,13 +73,16 @@ public sealed class ActivityHistoryForm : Form
         var searchBar = new TableLayoutPanel
         {
             AutoSize = true, Dock = DockStyle.Fill, Margin = Padding.Empty,
-            ColumnCount = 2, RowCount = 1, ColumnStyles =
+            ColumnCount = 3, RowCount = 1, ColumnStyles =
             {
-                new ColumnStyle(SizeType.Percent, 100), new ColumnStyle(SizeType.AutoSize)
+                new ColumnStyle(SizeType.AutoSize), new ColumnStyle(SizeType.Percent, 100), new ColumnStyle(SizeType.AutoSize)
             }
         };
-        searchBar.Controls.Add(_search, 0, 0);
-        searchBar.Controls.Add(_apply, 1, 0);
+        var label = Theme.Text("Search");
+        label.Margin = new Padding(0, 8, 10, 0);
+        searchBar.Controls.Add(label, 0, 0);
+        searchBar.Controls.Add(_search, 1, 0);
+        searchBar.Controls.Add(_apply, 2, 0);
         Add(searchBar);
         Add(Theme.ButtonRow(_kind, _state, _order, _events, _dates));
         var dates = Theme.ButtonRow(Theme.Text("From"), _from, Theme.Text("Through"), _to);
@@ -108,17 +114,12 @@ public sealed class ActivityHistoryForm : Form
         _grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = Theme.Page;
         _grid.ColumnHeadersDefaultCellStyle.SelectionForeColor = SystemColors.ControlText;
         _grid.SelectionChanged += (_, _) => DescribeSelection();
-        _locate.Click += (_, _) => ShowLocation();
+        _locate.Click += async (_, _) => await ShowLocationAsync();
         _timeline.Click += async (_, _) =>
         {
             if (_reading != null) return;
             if (_showingOperation) await RefreshResultsAsync();
-            else if (Selected is { } entry)
-            {
-                _showingOperation = true;
-                _operation = entry;
-                await ReadPageAsync(null);
-            }
+            else if (Selected is { } entry) await ShowOperationAsync(entry);
         };
         _grid.CellDoubleClick += (_, e) => { if (e.RowIndex >= 0 && !_showingOperation) _timeline.PerformClick(); };
         _events.CheckedChanged += FiltersChanged;
@@ -131,14 +132,24 @@ public sealed class ActivityHistoryForm : Form
         };
         _apply.Click += async (_, _) => await RefreshResultsAsync();
         foreach (var combo in new[] { _kind, _state, _order }) combo.SelectedIndexChanged += FiltersChanged;
-        _search.TextChanged += FiltersChanged;
+        _search.TextChanged += (_, _) =>
+        {
+            FiltersChanged(_search, EventArgs.Empty);
+            _searchDelay.Stop();
+            _searchDelay.Start();
+        };
+        _searchDelay.Tick += async (_, _) =>
+        {
+            _searchDelay.Stop();
+            await RefreshResultsAsync();
+        };
         _from.ValueChanged += FiltersChanged;
         _to.ValueChanged += FiltersChanged;
         AcceptButton = _apply;
         Shown += async (_, _) =>
         {
             FitRows();
-            await RefreshResultsAsync();
+            if (!_showingOperation) await RefreshResultsAsync();
         };
         FontChanged += (_, _) => FitRows();
         DpiChanged += (_, _) => FitRows();
@@ -183,6 +194,14 @@ public sealed class ActivityHistoryForm : Form
     private (string Search, int Kind, int State, int Order, DateTime? From, DateTime? To, bool All) _applied;
     internal bool Reading => _reading != null;
 
+    internal Task ShowOperationAsync(ActivityEvent entry)
+    {
+        _searchDelay.Stop();
+        _showingOperation = true;
+        _operation = entry;
+        return ReadPageAsync(null);
+    }
+
     private void FiltersChanged(object? sender, EventArgs e)
     {
         // A date picker can also notify on focus or handle recreation.
@@ -194,6 +213,7 @@ public sealed class ActivityHistoryForm : Form
 
     private Task RefreshResultsAsync()
     {
+        _searchDelay.Stop();
         _showingOperation = false;
         _operation = null;
         _previousPages.Clear();
@@ -275,38 +295,46 @@ public sealed class ActivityHistoryForm : Form
             $"Size {Bytes(entry.Size)}   ·   Transferred {Bytes(entry.Transferred)}   ·   Released {Bytes(entry.Released)}",
             $"Event {entry.EventId}   ·   Operation {entry.OperationId}   {entry.Reason}",
             entry.Related == null ? "" : $"Related {entry.Related}");
-        _locate.Enabled = entry != null && entry.Backend == "rclone" && entry.Kind is not (ActivityKind.LocalDelete or ActivityKind.RemoteDelete)
+        var supported = ReviewedFolder == null ? entry?.Backend == "rclone" : entry?.Backend == "NativeContinuous";
+        _locate.Enabled = entry != null && supported && entry.Kind is not (ActivityKind.LocalDelete or ActivityKind.RemoteDelete)
             && entry.State == ActivityState.Succeeded && !string.IsNullOrWhiteSpace(entry.Path);
     }
 
-    private void ShowLocation()
+    private async Task ShowLocationAsync()
     {
         if (Selected is not { } entry || !_locate.Enabled) return;
         try
         {
             var relative = (entry.Target ?? entry.Path).TrimEnd('/');
-            if (!Path.IsPathFullyQualified(_root) || _root.StartsWith(@"\\", StringComparison.Ordinal)) throw new IOException();
-            var local = _root;
+            var lab = ReviewedFolder;
+            var local = lab == null ? _root : await lab() ?? throw new IOException();
+            if (IsDisposed || Selected != entry) return;
+            if (!Path.IsPathFullyQualified(local) || local.StartsWith(@"\\", StringComparison.Ordinal)) throw new IOException();
+            if (lab != null && (File.GetAttributes(local) & FileAttributes.ReparsePoint) != 0) throw new IOException();
             foreach (var part in relative.Split('/'))
             {
                 if (part.Length == 0 || part is "." or ".." || part.EndsWith(' ') || part.EndsWith('.') ||
                     part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) throw new IOException();
                 local = Path.Combine(local, part);
                 if ((File.GetAttributes(local) & FileAttributes.ReparsePoint) != 0 &&
-                    new FileInfo(local).LinkTarget != null) throw new IOException();
+                    (lab != null || new FileInfo(local).LinkTarget != null)) throw new IOException();
             }
             System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"/select,\"{local}\"")
                 { UseShellExecute = false })?.Dispose();
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or System.ComponentModel.Win32Exception)
         {
-            _status.Text = "The item is missing or its location cannot be opened safely.";
+            if (!IsDisposed) _status.Text = "The item is missing or its location cannot be opened safely.";
         }
     }
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) _reading?.Cancel();
+        if (disposing)
+        {
+            _searchDelay.Dispose();
+            _reading?.Cancel();
+        }
         base.Dispose(disposing);
     }
 }
