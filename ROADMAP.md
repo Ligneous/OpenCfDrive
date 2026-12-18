@@ -26,7 +26,7 @@ The [isolated synthetic prototype](https://github.com/Ligneous/OpenCfDrive/pull/
 
 ## Current integration candidate
 
-P0.3 and P1.1 proceed together. The [portable synthetic worker](docs/custom/desktop.md) exercises queue persistence, review and restart. The [activity panel](docs/custom/activity.md) groups events by scoped operation and keeps the underlying timeline. Next connect durable, verified outcomes from a continuously running native service and exercise installation, recovery and retention of pending local edits on a disposable runner.
+P0.3 and P1.1 proceed together. The [portable synthetic worker](docs/custom/desktop.md) now watches two ordinary lab folders with a persistent queue. The [activity panel](docs/custom/activity.md) displays measured progress and groups receipts by scoped operation. The [bounded content probe](docs/custom/native-range.md) is separate. Next connect an admitted synthetic placeholder tree to the ongoing scheduler, independently verify receipts over a controlled transport and test installation, recovery and retention of queued local edits on a disposable runner. Keep production native activation disabled.
 
 The owner's diagnostic isolated an omitted path on the empty object. Use the [bounded metadata profile](docs/custom/object-read.md) to distinguish observed membership and request binding from a returned path. Neither authorizes hydration, writes, production conversion or ordinary startup. Keep live content tests and mutations separately gated.
 
