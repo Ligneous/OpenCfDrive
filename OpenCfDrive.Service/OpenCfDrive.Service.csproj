@@ -16,4 +16,16 @@
   <ItemGroup>
     <ProjectReference Include="..\OpenCfDrive.Core\OpenCfDrive.Core.csproj" />
   </ItemGroup>
+  <!-- The isolated desktop links the worker as a library. Exclude
+       Program.cs and statically select the native worker session. -->
+  <PropertyGroup Condition="'$(NativeDesktopLab)' == 'true' and '$(AdoptionLab)' == 'true'">
+    <DefineConstants>$(DefineConstants);NATIVE_DESKTOP</DefineConstants>
+    <OutputType>Library</OutputType>
+    <AssemblyName>OpenCfDriveNativeLab.Service</AssemblyName>
+    <RootNamespace>OpenCfDrive.Service</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(NativeDesktopLab)' == 'true' and '$(AdoptionLab)' == 'true'">
+    <Compile Remove="Program.cs" />
+    <Content Remove="appsettings*.json" />
+  </ItemGroup>
 </Project>

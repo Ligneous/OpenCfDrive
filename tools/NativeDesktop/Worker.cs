@@ -10,10 +10,14 @@ namespace OpenCfDrive.App;
 // Child process protocol on inherited streams only. No network listener,
 // credentials, endpoint, settings, root or command-line filenames.
 internal sealed class NativeWorker : IAsyncDisposable
+#if NATIVE_DESKTOP
+    , OpenCfDrive.Service.INativeDesktopSession
+#endif
 {
     private readonly SqliteMetadataStore _store;
     private readonly SyncScheduler _scheduler;
     private readonly NativeSample _inventory = new();
+    private readonly SyntheticPair _pair;
     private AdoptionSession? _session;
     private bool _reviewed;
     private bool _scanned;
@@ -23,14 +27,16 @@ internal sealed class NativeWorker : IAsyncDisposable
     private const string Label = "Koofr Native Lab";
 
     internal static string DirectoryPath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OpenCfDrive.Native.Synthetic.16");
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OpenCfDrive.Native.Synthetic.17");
+    internal static string SamplesPath => Path.Combine(DirectoryPath, "Samples");
     internal static string History => Path.Combine(DirectoryPath, "activity.db");
 
     internal NativeWorker(string history)
     {
         _store = SqliteMetadataStore.OpenPrimary(history, history + ".fallback",
-            () => !File.Exists(history + ".generation"));
+            () => !Directory.EnumerateFileSystemEntries(Path.GetDirectoryName(history)!).Any());
         if (!_store.BindScope(Scope)) throw new IOException();
+        _pair = new SyntheticPair(_store, _inventory.Backend);
         _scheduler = new SyncScheduler(Poll, SyncScheduler.DefaultInterval);
     }
 
@@ -41,6 +47,7 @@ internal sealed class NativeWorker : IAsyncDisposable
         {
             _healthy = false;
             if (!_store.StillCurrent(_store.ExpectedGeneration) || _store.PendingHold() != null) return;
+            if (_pair.Paused) return;
             var backend = _inventory.Backend;
             if (await backend.CheckAsync(token) != ConnectionState.Ready ||
                 !(await _inventory.ListAsync("", token)).Complete) throw new IOException();
@@ -55,16 +62,44 @@ internal sealed class NativeWorker : IAsyncDisposable
         finally { _gate.Release(); }
     }
 
-    internal async Task<string> Command(string command, CancellationToken token)
+    public async Task<string> Command(string command, CancellationToken token)
     {
+        if (command == "resume")
+        {
+            await _gate.WaitAsync(token);
+            try
+            {
+                if (!_store.StillCurrent(_store.ExpectedGeneration) || _store.PendingHold() != null || !_pair.Paused)
+                    return "Blocked • Cannot resume without independent review";
+                _pair.SetPaused(false);
+                _healthy = false;
+            }
+            finally { _gate.Release(); }
+            command = "start";
+        }
         if (command == "start") await _scheduler.SyncNowAsync();
         await _gate.WaitAsync(token);
         try
         {
-            if (!_healthy || !_store.StillCurrent(_store.ExpectedGeneration) || _store.PendingHold() != null) return "Paused • Independent review required";
+            if (!_store.StillCurrent(_store.ExpectedGeneration) || _store.PendingHold() != null)
+                return "Paused • Independent review required";
+            if (_pair.Paused) return "Paused by you • History and queued files retained";
+            if (!_healthy) return "Paused • Independent review required";
             switch (command)
             {
+                case "pause":
+                    _pair.SetPaused(true);
+                    _healthy = false;
+                    return "Paused by you • History and queued files retained";
+                case "folder" when _pair.CanOpen():
+                    return "Open samples";
+                case "queue" when _reviewed:
+                    return await _pair.QueueAsync(token);
+                case "sync" when _reviewed:
+                    return await _pair.SyncAsync(token);
                 case "start": case "status":
+                    if (_pair.Pending)
+                        return _reviewed ? "Protected • 1 pending • Sync pair to verify" : "Ready • 1 pending • Review samples first";
                     return _reviewed ? "Protected • Rehearsal checked • Sync blocked" : "Ready • Synthetic catalog only";
                 case "scan":
                     _scanned = _reviewed = false;
@@ -113,37 +148,22 @@ internal sealed class NativeWorker : IAsyncDisposable
         finally { _gate.Release(); }
     }
 
+#if NATIVE_DESKTOP
     internal static async Task<int> Run()
     {
-        if (!Console.IsInputRedirected || !Console.IsOutputRedirected) return 2;
-        using var owner = new EventWaitHandle(false, EventResetMode.ManualReset,
-            @"Local\OpenCfDrive-Native-Synthetic-Worker-16", out var first);
-        if (!first) return 3;
-        var directory = Directory.CreateDirectory(DirectoryPath);
-        if (directory.Attributes.HasFlag(FileAttributes.ReparsePoint) ||
-            directory.EnumerateFileSystemInfos().Any(f => f.Attributes.HasFlag(FileAttributes.ReparsePoint))) return 4;
-        await using var worker = new NativeWorker(History);
-        Console.OutputEncoding = new System.Text.UTF8Encoding(false);
-        while (await Console.In.ReadLineAsync() is { } command && command != "stop")
+        if (!Console.IsInputRedirected || !Console.IsOutputRedirected ||
+            !Path.IsPathFullyQualified(DirectoryPath)) return 2;
+        using var parent = new LocalInventory(Path.GetDirectoryName(DirectoryPath)!, null);
+        Directory.CreateDirectory(DirectoryPath);
+        using var root = new LocalInventory(DirectoryPath, null);
+        return await OpenCfDrive.Service.SyncWorker.RunDesktopAsync(() =>
         {
-            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(40));
-            try { Console.WriteLine(await worker.Command(command, deadline.Token)); }
-#if HOSTED_NATIVE
-            catch (Exception error)
-            {
-                // No response strings, local names, paths or stack traces in hosted logs.
-                var line = new System.Diagnostics.StackTrace(error, true).GetFrames()
-                    .FirstOrDefault(f => f.GetMethod()?.DeclaringType == typeof(HostedCycle))?.GetFileLineNumber();
-                Console.Error.WriteLine($"Native check stopped ({error.GetType().Name}, checkpoint {line})");
-                Console.WriteLine("Paused • Verification incomplete");
-            }
-#else
-            catch { Console.WriteLine("Paused • Verification incomplete"); }
-#endif
-        }
-        return 0;
+            if (root.Children("", default).Any(entry => entry.Snapshot == null))
+                throw new IOException();
+            return new NativeWorker(History);
+        });
     }
-
+#endif
     public async ValueTask DisposeAsync()
     {
         await _scheduler.DisposeAsync();

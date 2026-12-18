@@ -9,11 +9,17 @@ Read the [roadmap](ROADMAP.md), [baseline](docs/custom/baseline.md) and [design 
 - Store private notes only in the checkout's `.local/` after verifying the local exclusion with `git check-ignore -v .local/README.md`. Add `/.local/` to `.git/info/exclude` on each new checkout. Never force-add private files or upload them in artifacts. An ignored directory is not encrypted storage. Keep credentials out of it.
 - Before committing, review the full diff, staged diff, untracked files, generated files, author and committer details. Use a public alias, a GitHub no-reply address and UTC timestamps. Inspect the whole outgoing history and public text before pushing or posting. Check logs, screenshots, reports, dumps and assets separately. If sensitive content appears, stop publication and report privately.
 
+## Acceptance ownership
+
+- Automate routine engineering and acceptance. Build, verify hashes and manifests, exercise the isolated desktop, inspect owned leftovers, diagnose failures and repeat appropriate checks. Preserve the first failure. Report evidence and remaining limits. Do not ask the owner to copy commands or relay technical output.
+- The owner handles first sign-in, dedicated secret entry and renewal, subjective product evaluation, permission changes, consequential data decisions, system integration, final merges and releases. Never solicit credentials in chat or read them with automation.
+- Keep any standing authorization in private local policy outside version control. Check the current scope, executable digest, revocation state and remaining budget before each run. Never simulate interactive confirmations. Neither a public example nor a previous run grants permission.
+
 ## Data safety
 
-- Assume a live installation may exist. Never inspect or modify real sync roots, configuration, databases, logs or provider credentials. Never test against a real cloud account.
+- Assume a live installation may exist. Never inspect or modify production sync roots, configuration, databases, logs or provider credentials. Real access requires express authorization. Only a separately reviewed, scope-bound metadata collector may exercise a current local read grant. Keep the desktop, ordinary tests, rclone and CI synthetic. Content reads, writes and production adoption require separate decisions.
 - On a shared machine limit work to analysis, builds and reviewed isolated tests. Do not launch the app, service, mock service, installers, raw E2E scripts, `--stop`, `--unregister` or `-Backend remote` directly. Never terminate processes by name. Review cleanup, registration, process and network effects after upstream changes.
-- Require fresh non-overlapping test roots. Changing settings alone is insufficient. Run integration, install, upgrade and removal tests on disposable Windows runners. Ask before system installations, elevation or significant system changes.
+- Require fresh non-overlapping test roots. Changing settings alone is insufficient. Keep CFAPI registration, install, upgrade and removal on disposable Windows runners. Verify the full call chain before running local tests. UnreadableItemsCleanupTests also registers temporary roots. Ask before system installations, elevation or significant system changes.
 - Preserve both versions on uncertainty. Review deletion, overwrite, moves, conflict resolution, conversion and dehydration closely. An error or incomplete listing never authorizes removal. Keep the nonempty directory guard in place.
 
 ## Changes and validation
@@ -33,4 +39,4 @@ Read the [roadmap](ROADMAP.md), [baseline](docs/custom/baseline.md) and [design 
 ## Product and lab
 
 - Main is the single product line. Change product code on its feature branch, run the [baseline](docs/custom/baseline.md), review the diff and use a fork PR for the unmodified product CI matrix. Require new approval per merge.
-- Never merge the lab reference branch into the product. See [workflow](docs/custom/workflow.md) for the temporary overlay, integration checks and release gates. A successful lab build does not authorize launching the client.
+- Never merge the lab reference branch into the product. See [workflow](docs/custom/workflow.md) for the temporary overlay, integration checks and release gates. With explicit authorization, exercise the verified portable synthetic desktop and its owned worker locally without installation, registration or real inputs.

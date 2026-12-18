@@ -250,6 +250,7 @@ internal sealed class NativeTlsFixture : IAsyncDisposable
             Interlocked.Increment(ref ListRequests);
             var rows = _files.Keys.Select(name => Row(name, false)).ToList();
             if (Fault == "duplicate") rows.Add(rows[0]);
+            if (Fault == "omit-after" && ListRequests == 2) rows.RemoveAt(0);
             return JsonSerializer.Serialize(new { files = rows });
         }
         if (route == Mount + "/files/info" && _paths.TryGetValue(target[route.Length..], out var key))
@@ -271,6 +272,22 @@ internal sealed class NativeTlsFixture : IAsyncDisposable
             ["hash"] = Fault == "bad-md5" ? "invalid" : Convert.ToHexStringLower(MD5.HashData(file))
         };
         if (info) data["path"] = (Fault == "scope" ? "/other" : Root) + "/" + name;
+        if (Fault == "swapped") data["id"] = info ? "replacement" : "initial";
+        if (Fault == "new-version") data["version"] = ListRequests == 1 ? 1 : 2;
+        if (info)
+        {
+            switch (Fault)
+            {
+                case "pathless-empty" when name == "empty": data.Remove("path"); break;
+                case "null-path": data["path"] = null!; break;
+                case "wrong-type": data["path"] = false; break;
+                case "alias": data.Remove("path"); data["Path"] = name; break;
+                case "wrong-size": data["size"] = file.Length + 1; break;
+                case "wrong-time": data["modified"] = 1700000000124L; break;
+                case "wrong-hash": data["hash"] = new string('0', 32); break;
+                case "escaped": data["path"] = Root + "%252f" + name; break;
+            }
+        }
         if (Fault.StartsWith("missing-", StringComparison.Ordinal)) data.Remove(Fault[8..]);
         return data;
     }

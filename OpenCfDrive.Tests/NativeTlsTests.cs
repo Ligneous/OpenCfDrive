@@ -15,6 +15,74 @@ public sealed class NativeTlsTests(ITestOutputHelper output)
     private const string Sample = "a + café.dat";
     private static NativeTlsFixture Server() => new(new() { [Sample] = "abcdefghij"u8.ToArray(), ["empty"] = [] });
 
+    [Theory]
+    [InlineData("pathless-empty")]
+    [InlineData("missing-path")]
+    public async Task BoundObservationsDoNotAuthorizeContentOrImplyReturnedPaths(string fault)
+    {
+        await using var server = Server();
+        server.Fault = fault;
+        using var backend = server.Connect();
+        var result = await backend.ObserveObjectsAsync("", ["empty", Sample], default);
+        Assert.Equal(2, server.ListRequests);
+        Assert.Equal(2, server.InfoRequests);
+        Assert.False(result.Observed.Complete);
+        Assert.Equal(PathBasis.BoundRequestAndParent, result.PathEvidence["empty"]);
+        Assert.Null(result.Returned["empty"].Parent);
+        Assert.Equal(fault == "missing-path" ? PathBasis.BoundRequestAndParent : PathBasis.Returned,
+            result.PathEvidence[Sample]);
+        await Refused(() => backend.StatAsync("empty", default));
+        await Refused(() => backend.ProbeAsync("", ["empty"], default));
+        await Refused(() => backend.BindVersionAsync(result.Observed.Items.Single(i => i.Path == "empty"), default));
+        Assert.Equal(0, server.ContentRequests);
+    }
+
+    [Fact]
+    public async Task BoundObservationsRequireUniqueStableParentsAndExactTargets()
+    {
+        foreach (var fault in new[] { "scope", "null-path", "wrong-type", "alias", "escaped",
+            "wrong-size", "wrong-time", "wrong-hash", "duplicate", "duplicate-field", "redirect", "identity",
+            "mount", "revoked", "lost", "omit-after", "swapped", "new-version" })
+        {
+            await using var server = Server();
+            server.Fault = fault;
+            using var backend = server.Connect();
+            await Refused(() => backend.ObserveObjectsAsync("", ["empty"], default));
+            Assert.Equal(0, server.ContentRequests + server.Rejected);
+        }
+        foreach (var other in new[] { "CAFÉ", "cafe\u0301" })
+        {
+            await using var server = new NativeTlsFixture(new() { ["café"] = [], [other] = [] });
+            server.Fault = "missing-path";
+            using var backend = server.Connect();
+            await Refused(() => backend.ObserveObjectsAsync("", ["café"], default));
+            Assert.Equal(0, server.InfoRequests);
+        }
+    }
+
+    private sealed class WrongFolder(bool sameContent) : INativeMetadata
+    {
+        private static readonly KoofrScope Scope = NativeKoofrBackend.LabScope;
+        private readonly KoofrIdentity _identity = new(Scope, Scope.Account, "device", "hosted", true, false, true, true);
+        private readonly NativeMember _row = new(Scope.Root + "/left", "same", false, 0,
+            "d41d8cd98f00b204e9800998ecf8427e", 1700000000123);
+        public Task<NativeListing> NativeAsync(string directory, CancellationToken token) =>
+            Task.FromResult(new NativeListing(_identity, _row.Parent!, [_row], true));
+        public Task<KoofrObject> InfoAsync(InfoQuery query, CancellationToken token) =>
+            Task.FromResult(new KoofrObject(_identity, ObjectSource.IndependentInfo,
+                _row with { Parent = null, Size = sameContent ? 0 : 1 },
+                query with { RequestTarget = query.RequestTarget.Replace("left", "right") }));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task NeverUseAnotherParentsReply(bool sameContent)
+    {
+        var inventory = new KoofrInventory(NativeKoofrBackend.LabScope, new WrongFolder(sameContent));
+        await Refused(() => inventory.ProbeAsync("left", ["left/same"], default, allowBoundObservation: true));
+    }
+
     private static async Task Refused(Func<Task> action)
     {
         var error = await Record.ExceptionAsync(action);
@@ -49,6 +117,25 @@ public sealed class NativeTlsTests(ITestOutputHelper output)
         Assert.Equal("defg"u8.ToArray(), bytes.ToArray());
         Assert.Equal(1, server.ContentRequests);
         Assert.Equal(4, server.BytesServed);
+        Assert.Equal(0, server.Rejected);
+    }
+
+    [Fact]
+    public async Task KnownOriginalSliceUsesOnlyTwoSyntheticBytes()
+    {
+        await using var server = new NativeTlsFixture(new() { ["original"] = "fixture-a"u8.ToArray() });
+        using var backend = server.Connect();
+        await Refused(() => backend.OpenRangeAsync("original", 1, 2));
+        Assert.Equal(0, server.ContentRequests);
+        var version = await backend.StatAsync("original", default);
+        Assert.Equal(9, version.Size);
+        Assert.Equal("md5:" + Convert.ToHexStringLower(MD5.HashData("fixture-a"u8)), version.Hash);
+        await using var stream = await backend.OpenRangeAsync("original", 1, 2);
+        using var bytes = new MemoryStream();
+        await stream.CopyToAsync(bytes);
+        Assert.Equal("ix"u8.ToArray(), bytes.ToArray());
+        Assert.Equal(1, server.ContentRequests);
+        Assert.Equal(2, server.BytesServed);
         Assert.Equal(0, server.Rejected);
     }
 

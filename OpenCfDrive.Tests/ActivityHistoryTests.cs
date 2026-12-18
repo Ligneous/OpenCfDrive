@@ -117,6 +117,29 @@ public sealed class ActivityHistoryTests : IDisposable
     }
 
     [Fact]
+    public void LatestStateIsSelectedWithinTheBackendAndScopeBeforeApplyingFilters()
+    {
+        void Record(string backend, string scope, ActivityState state) =>
+            _store.RecordActivity("same", backend, scope, ActivityKind.Upload, state, "same-file");
+
+        Record("a", "root", ActivityState.Queued);
+        Record("b", "root", ActivityState.Queued);
+        Record("a", "other", ActivityState.Queued);
+        Record("a", "root", ActivityState.Running);
+        Record("a", "root", ActivityState.Unknown);
+        Assert.Equal(5, _store.Activities().Count);
+        Assert.Equal(3, _store.Activities(latestOnly: true).Count);
+        Assert.Equal(2, _store.Activities(state: ActivityState.Queued, latestOnly: true).Count);
+        var uncertain = Assert.Single(_store.Activities(state: ActivityState.Unknown, latestOnly: true));
+        Assert.Equal([ActivityState.Queued, ActivityState.Running, ActivityState.Unknown],
+            _store.Activities(operation: uncertain, oldest: true).Select(e => e.State));
+        Record("a", "root", ActivityState.Succeeded);
+        Assert.Empty(_store.Activities(state: ActivityState.Unknown, latestOnly: true));
+        Assert.Single(_store.Activities(state: ActivityState.Unknown));
+        Assert.Equal(4, _store.Activities(operation: uncertain).Count);
+    }
+
+    [Fact]
     public void LargeHistoryPagesRemainBoundedAndStableUnderInsertion()
     {
         using (var db = new SqliteConnection($"Data Source={_path}"))

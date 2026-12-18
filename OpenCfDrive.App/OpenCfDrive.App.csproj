@@ -39,9 +39,12 @@
   <PropertyGroup Condition="'$(NativeDesktopLab)' == 'true' and '$(AdoptionLab)' == 'true'">
     <AssemblyName>OpenCfDriveNativeLab</AssemblyName>
     <StartupObject>OpenCfDrive.App.NativeDesktop</StartupObject>
+    <DefineConstants>$(DefineConstants);NATIVE_DESKTOP</DefineConstants>
   </PropertyGroup>
   <ItemGroup Condition="'$(NativeDesktopLab)' == 'true' and '$(AdoptionLab)' == 'true'">
     <Compile Include="../tools/NativeDesktop/Desktop.cs;../tools/NativeDesktop/Worker.cs;../tools/NativeDesktop/SyntheticWriter.cs" />
+    <Compile Include="../tools/NativeDesktop/SyntheticPair.cs" />
+    <ProjectReference Include="../OpenCfDrive.Service/OpenCfDrive.Service.csproj" />
   </ItemGroup>
   <PropertyGroup Condition="'$(HostedNative)' == 'true'">
     <DefineConstants>$(DefineConstants);HOSTED_NATIVE</DefineConstants>

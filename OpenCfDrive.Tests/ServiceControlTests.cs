@@ -142,6 +142,31 @@ public sealed class ServiceControlTests
     }
 
     [Fact]
+    public async Task StatusBurstBeforeListenerStartsKeepsEachCallAndCancellationIndependent()
+    {
+        var root = UniqueRoot();
+        int calls = 0;
+        await using var server = new ServiceControlServer(ServiceControl.PipeName(root),
+            () => SampleStatus(root) with { Revision = Interlocked.Increment(ref calls) }, () => { });
+        var first = ServiceControl.GetStatusAsync(root, Timeout);
+        using var stop = new CancellationTokenSource();
+        var cancelled = ServiceControl.GetStatusAsync(root, Timeout, stop.Token);
+        var burst = Enumerable.Range(0, 19).Select(_ => ServiceControl.GetStatusAsync(root, Timeout)).ToArray();
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled);
+
+        var other = UniqueRoot();
+        await using var peer = new ServiceControlServer(ServiceControl.PipeName(other), () => SampleStatus(other), () => { });
+        peer.Start();
+        Assert.Equal(other, (await ServiceControl.GetStatusAsync(other, Timeout))?.SyncRoot);
+        server.Start();
+        var replies = await Task.WhenAll(burst.Prepend(first));
+        Assert.All(replies, reply => Assert.Equal(root, reply?.SyncRoot));
+        Assert.Equal(20, replies.Select(reply => reply!.Revision).Distinct().Count());
+        Assert.Equal(20, calls);
+    }
+
+    [Fact]
     public async Task WithoutAService_ThereIsNoStatus()
     {
         var root = UniqueRoot();

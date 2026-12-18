@@ -130,7 +130,10 @@ internal sealed class TrayFlyout : Form
     /// <summary>The files; null when the service does not say.</summary>
     public void ShowTransfers(TransferList? transfers)
     {
+        var before = HeaderHeight;
         _transfers = transfers;
+        if (HeaderHeight != before) PerformLayout();
+        Invalidate();
         ShowList();
     }
 
@@ -225,7 +228,30 @@ internal sealed class TrayFlyout : Form
 
     private int IconSize => Font.Height * 2;
 
-    private int HeaderHeight => IconSize + (Gap * 2);
+    private int HeaderHeight => IconSize + (Gap * 2) + (Summary.Length > 0 ? Font.Height + 4 : 0);
+
+    private string Summary => Aggregate(_transfers);
+
+    internal static string Aggregate(TransferList? transfers)
+    {
+        if (transfers is not { Active.Count: > 0 }) return "";
+        var active = transfers.Active;
+        var parts = new List<string> { $"{active.Count} active" };
+        // A partial total or a download offset is not a measured transfer rate.
+        if (active.All(t => t.Bytes.HasValue && t.Bytes >= 0 && t.Size >= t.Bytes))
+        {
+            var remaining = active.Sum(t => (decimal)t.Size - t.Bytes!.Value);
+            if (remaining <= long.MaxValue) parts.Add($"{MainForm.FormatBytes((long)remaining)} left");
+        }
+        foreach (var (kind, symbol) in new[] { (TransferKind.Upload, "↑"), (TransferKind.Download, "↓") })
+        {
+            var moving = active.Where(t => t.Kind == kind).ToList();
+            if (moving.Count == 0 || moving.Any(t => t.Speed is not >= 0)) continue;
+            var rate = moving.Sum(t => t.Speed!.Value);
+            if (rate < long.MaxValue) parts.Add($"{symbol} {MainForm.FormatBytes((long)rate)}/s");
+        }
+        return string.Join("   ·   ", parts);
+    }
 
     private int FooterHeight => Font.Height * 3;
 
@@ -263,10 +289,14 @@ internal sealed class TrayFlyout : Form
         const TextFormatFlags Flags = TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.VerticalCenter;
         var heading = _heading ??= Theme.Heading(Font);
         var tall = TextRenderer.MeasureText("X", heading).Height;
-        var top = (HeaderHeight - (tall + line)) / 2;
+        var summary = Summary;
+        var top = (HeaderHeight - (tall + line) - (summary.Length == 0 ? 0 : line + 3)) / 2;
         TextRenderer.DrawText(g, _headline, heading, new Rectangle(left, top, width, tall), _color, Flags | TextFormatFlags.NoPadding);
         TextRenderer.DrawText(g, _detail, Font, new Rectangle(left, top + tall, width, line), Theme.Subtle, Flags | TextFormatFlags.NoPadding);
 
+        if (summary.Length > 0)
+            TextRenderer.DrawText(g, summary, Font, new Rectangle(left, top + tall + line + 2, width, line),
+                SystemColors.ControlText, Flags | TextFormatFlags.NoPadding);
         using var pen = new Pen(Theme.CardBorder);
         g.DrawLine(pen, 0, HeaderHeight, ClientSize.Width, HeaderHeight);
         g.DrawLine(pen, 0, ClientSize.Height - FooterHeight - 1, ClientSize.Width, ClientSize.Height - FooterHeight - 1);
@@ -447,7 +477,10 @@ internal sealed class TransferListBox : ListBox
             var listed = failing.Select(item => item.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var recent = transfers.Recent.Where(t => !(t is { Kind: TransferKind.Upload, State: TransferState.Failed } && listed.Contains(t.Path)));
             rows.AddRange(transfers.Active.Select((t, i) => new Row(t, i == 0 ? "In progress" : null)));
-            var history = (transfers.History ?? []).Select(e => new Transfer(
+            var history = (transfers.History ?? [])
+                .GroupBy(e => (e.Backend, e.Scope, e.OperationId))
+                .Select(g => g.MaxBy(e => e.EventId)!)
+                .Select(e => new Transfer(
                 long.MinValue + e.EventId, TransferKind.Activity,
                 string.IsNullOrEmpty(e.Target ?? e.Path) ? "Sync root" : (e.Target ?? e.Path).TrimEnd('/'),
                 e.Size ?? 0, e.State switch
@@ -524,6 +557,10 @@ internal sealed class TransferListBox : ListBox
                 ActivityState.Succeeded => e.Kind switch
                 {
                     ActivityKind.LocalDelete => "Removed locally",
+                    ActivityKind.Upload => "Uploaded",
+                    ActivityKind.Download => "Downloaded",
+                    ActivityKind.RemoteAdd => "Created in the cloud",
+                    ActivityKind.LocalAdd => "Created locally",
                     ActivityKind.RemoteDelete => "Remote removal verified",
                     ActivityKind.Release when e.Released > 0 => $"Freed {MainForm.FormatBytes(e.Released.Value)}",
                     ActivityKind.Pin => "Pinned on this device",
@@ -534,8 +571,10 @@ internal sealed class TransferListBox : ListBox
                     ActivityKind.Conflict => "Conflict copy kept",
                     _ => e.Kind.ToString()
                 },
+                ActivityState.Acknowledged when e.Kind == ActivityKind.RemoteDelete => "Removal request acknowledged",
                 ActivityState.Acknowledged => $"{e.Kind} request acknowledged",
-                _ => $"{e.Kind} · {e.State}  {e.Reason}"
+                ActivityState.Unknown => $"{e.Kind} · Unknown result. Review activity",
+                _ => $"{e.Kind} · {e.State}  {e.Reason}".TrimEnd()
             };
             return $"{detail}, {When(e.Time, now)}";
         }
@@ -733,14 +772,24 @@ internal sealed class TransferListBox : ListBox
             {
                 ActivityKind.RemoteDelete or ActivityKind.LocalDelete => "×",
                 ActivityKind.Move or ActivityKind.Rename => "→",
-                ActivityKind.Release => "↓",
+                ActivityKind.Release => "⇣",
+                ActivityKind.Upload => "↑",
+                ActivityKind.Download => "↓",
+                ActivityKind.RemoteAdd or ActivityKind.LocalAdd => "+",
+                ActivityKind.Review => "◇",
                 ActivityKind.Pin => "+",
                 ActivityKind.Unpin => "−",
                 ActivityKind.Adopt => "✓",
                 _ => "!"
             };
-            TextRenderer.DrawText(g, symbol, Font, imageArea, transfer.State == TransferState.Failed ? Theme.Problem : Theme.Subtle,
-                TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter);
+            var tint = SystemInformation.HighContrast ? SystemColors.WindowText :
+                transfer.State == TransferState.Failed ? Theme.Problem :
+                item.State == ActivityState.Succeeded ? Theme.Good : Theme.Busy;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using var circle = new SolidBrush(Color.FromArgb(28, tint));
+            g.FillEllipse(circle, imageArea);
+            g.SmoothingMode = SmoothingMode.Default;
+            TextRenderer.DrawText(g, symbol, Font, imageArea, tint, Flags | TextFormatFlags.HorizontalCenter);
         }
         else g.DrawImage(icon, imageArea);
 

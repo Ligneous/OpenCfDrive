@@ -228,6 +228,44 @@ public static class ServiceControl
         return any;
     }
 
+    // A Windows pipe connect can occupy a worker until the server accepts.
+    // Queue a burst of status probes asynchronously so a starting service
+    // and cancellation callbacks can run. Release before sending the request.
+    private sealed class StatusConnector
+    {
+        private static readonly Dictionary<string, StatusConnector> Pending = new(StringComparer.OrdinalIgnoreCase);
+        private readonly SemaphoreSlim _gate = new(1, 1);
+        private int _users;
+
+        internal static async Task ConnectAsync(string name, NamedPipeClientStream pipe, CancellationToken token)
+        {
+            StatusConnector entry;
+            lock (Pending)
+            {
+                if (!Pending.TryGetValue(name, out entry!))
+                    Pending.Add(name, entry = new());
+                entry._users++;
+            }
+            try
+            {
+                await entry._gate.WaitAsync(token).ConfigureAwait(false);
+                try { await pipe.ConnectAsync(token).ConfigureAwait(false); }
+                finally { entry._gate.Release(); }
+            }
+            finally
+            {
+                lock (Pending)
+                {
+                    if (--entry._users == 0)
+                    {
+                        Pending.Remove(name);
+                        entry._gate.Dispose();
+                    }
+                }
+            }
+        }
+    }
+
     /// <param name="timeout">For all of it: connecting, asking and the answer.</param>
     /// <param name="connectTimeout">
     /// For connecting alone, when the answer may take long: without a
@@ -245,7 +283,10 @@ public static class ServiceControl
             using (var connecting = CancellationTokenSource.CreateLinkedTokenSource(timer.Token))
             {
                 connecting.CancelAfter(connectTimeout ?? timeout);
-                await pipe.ConnectAsync(connecting.Token).ConfigureAwait(false);
+                if (request == StatusRequest)
+                    await StatusConnector.ConnectAsync(pipeName, pipe, connecting.Token).ConfigureAwait(false);
+                else
+                    await pipe.ConnectAsync(connecting.Token).ConfigureAwait(false);
             }
 
             await using var writer = new StreamWriter(pipe, leaveOpen: true) { AutoFlush = true };

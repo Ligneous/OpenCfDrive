@@ -20,6 +20,7 @@ public sealed partial class SqliteMetadataStore
             CREATE UNIQUE INDEX IF NOT EXISTS activity_terminal
                 ON ActivityEvent(Backend, Scope, OperationId)
                 WHERE State IN ('Succeeded','Failed','Cancelled');
+            CREATE INDEX IF NOT EXISTS activity_operation ON ActivityEvent(Backend,Scope,OperationId,EventId);
             CREATE INDEX IF NOT EXISTS activity_time ON ActivityEvent(Stamp, EventId);
             CREATE INDEX IF NOT EXISTS activity_kind ON ActivityEvent(Kind,Stamp,EventId);
             CREATE INDEX IF NOT EXISTS activity_state ON ActivityEvent(State,Stamp,EventId);
@@ -115,7 +116,7 @@ public sealed partial class SqliteMetadataStore
     public IReadOnlyList<ActivityEvent> Activities(int limit = 50, string search = "", ActivityKind? kind = null,
         ActivityState? state = null, DateTimeOffset? from = null, DateTimeOffset? until = null,
         ActivityEvent? after = null, bool oldest = false, bool excludeTransfers = false,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, bool latestOnly = false, ActivityEvent? operation = null)
     {
         if (limit is < 1 or > 250 || search.Length > 4096) throw new ArgumentOutOfRangeException();
         using var db = new SqliteConnection(new SqliteConnectionStringBuilder
@@ -127,6 +128,21 @@ public sealed partial class SqliteMetadataStore
         var clauses = new List<string> { "Stamp >= $from", "Stamp < $until" };
         cmd.Parameters.AddWithValue("$from", from?.UtcTicks ?? 0);
         cmd.Parameters.AddWithValue("$until", until?.UtcTicks ?? long.MaxValue);
+        // Resolve the current state before filtering or paging. Filtering for queued
+        // must not resurrect an operation that has already reached a conclusion.
+        if (latestOnly)
+            clauses.Add("""
+                NOT EXISTS (SELECT 1 FROM ActivityEvent later
+                    WHERE later.Backend = a.Backend AND later.Scope = a.Scope
+                      AND later.OperationId = a.OperationId AND later.EventId > a.EventId)
+                """);
+        if (operation != null)
+        {
+            clauses.Add("Backend=$backend AND Scope=$scope AND OperationId=$operation");
+            cmd.Parameters.AddWithValue("$backend", operation.Backend);
+            cmd.Parameters.AddWithValue("$scope", operation.Scope);
+            cmd.Parameters.AddWithValue("$operation", operation.OperationId);
+        }
         if (kind != null)
         {
             clauses.Add("Kind=$kind");
@@ -152,7 +168,7 @@ public sealed partial class SqliteMetadataStore
         var direction = oldest ? "ASC" : "DESC";
         cmd.CommandText = $"""
             SELECT EventId,OperationId,Backend,Scope,Kind,State,Path,Target,Stamp,Size,Transferred,Released,
-                Source,Reason,Related FROM ActivityEvent WHERE {string.Join(" AND ", clauses)}
+                Source,Reason,Related FROM ActivityEvent a WHERE {string.Join(" AND ", clauses)}
             ORDER BY Stamp {direction},EventId {direction} LIMIT $limit;
             """;
         cmd.Parameters.AddWithValue("$limit", limit);

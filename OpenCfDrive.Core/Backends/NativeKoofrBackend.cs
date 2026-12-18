@@ -104,6 +104,9 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
         deadline.CancelAfter(TimeSpan.FromSeconds(20));
         using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token)
             .ConfigureAwait(false);
+        if (request.RequestUri?.PathAndQuery != route || request.RequestUri.GetLeftPart(UriPartial.Authority) !=
+            _http.BaseAddress!.GetLeftPart(UriPartial.Authority) || request.Method != HttpMethod.Get ||
+            response.RequestMessage is { } message && !ReferenceEquals(message, request)) throw Invalid();
         if (response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.Unauthorized)
         {
             State = ConnectionState.AccessDenied;
@@ -113,7 +116,7 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
         var headers = response.Content.Headers;
         if (response.StatusCode != HttpStatusCode.OK || headers.ContentType?.MediaType != "application/json" ||
             headers.Contains("Content-Range") || headers.Contains("Content-Encoding") || headers.ContentLength > limit ||
-            response.Headers.Contains("Link")) throw Invalid();
+            response.Headers.Contains("Link") || response.Headers.Contains("Location")) throw Invalid();
         await response.Content.LoadIntoBufferAsync(limit, deadline.Token).ConfigureAwait(false);
         return await response.Content.ReadAsByteArrayAsync(deadline.Token).ConfigureAwait(false);
     }
@@ -177,7 +180,7 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
 
     // Neither identity nor authority escapes a single bounded read-only
     // probe. KoofrInventory still compares both lists and every object.
-    private sealed class Batch(NativeKoofrBackend owner) : INativeMetadata
+    private sealed class Batch(NativeKoofrBackend owner, bool observations) : INativeMetadata
     {
         private KoofrIdentity? _identity;
         private int _requests;
@@ -198,11 +201,20 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
         }
 
         public Task<KoofrObject> InfoAsync(InfoQuery query, CancellationToken token) =>
-            owner.ReadInfo(query, _identity ?? throw Invalid(), this, token);
+            owner.ReadInfo(query, _identity ?? throw Invalid(), this, token, observations);
     }
 
-    internal async Task<ObjectProbe> ProbeAsync(string directory, IReadOnlyList<string> selection, CancellationToken token)
+    internal Task<ObjectProbe> ProbeAsync(string directory, IReadOnlyList<string> selection, CancellationToken token) =>
+        ProbeCore(directory, selection, token, false);
+
+    // Only the bounded, bracketed observation route accepts an omitted wire path.
+    // It cannot pin a version for content access or grant adoption approval.
+    internal Task<ObjectProbe> ObserveObjectsAsync(string directory, IReadOnlyList<string> selection, CancellationToken token) =>
+        ProbeCore(directory, selection, token, true);
+
+    private async Task<ObjectProbe> ProbeCore(string directory, IReadOnlyList<string> selection, CancellationToken token, bool observations)
     {
+        if (!_shareProbeIdentity && observations) throw Invalid();
         if (!_shareProbeIdentity)
             return await _inventory.ProbeAsync(directory, selection, token).ConfigureAwait(false);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token, _stop.Token);
@@ -210,9 +222,9 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
         await _probes.WaitAsync(deadline.Token).ConfigureAwait(false);
         try
         {
-            var session = new Batch(this);
+            var session = new Batch(this, observations);
             var result = await new KoofrInventory(LabScope, session)
-                .ProbeAsync(directory, selection, deadline.Token).ConfigureAwait(false);
+                .ProbeAsync(directory, selection, deadline.Token, observations).ConfigureAwait(false);
             await session.VerifyAsync(deadline.Token).ConfigureAwait(false);
             deadline.Token.ThrowIfCancellationRequested();
             return result;
@@ -241,12 +253,13 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
         foreach (var row in files.EnumerateArray())
         {
             token.ThrowIfCancellationRequested();
-            if (row.ValueKind != JsonValueKind.Object) throw Invalid();
+            if (row.ValueKind != JsonValueKind.Object || row.EnumerateObject().Any(KoofrInventory.Aliased)) throw Invalid();
             var name = Text(row, "name");
             var dir = Text(row, "type") switch { "file" => false, "dir" => true, _ => throw Invalid() };
             if (row.TryGetProperty("path", out _) && Text(row, "path") != parent + "/" + name) throw Invalid();
             rows.Add(new(parent, name, dir, dir ? null : Number(row, "size"),
-                dir ? null : Text(row, "hash"), Number(row, "modified")));
+                dir ? null : Text(row, "hash"), Number(row, "modified"),
+                KoofrInventory.Hint(row, "id"), KoofrInventory.Hint(row, "version")));
         }
         return new(identity, parent, rows, true);
     }
@@ -254,15 +267,17 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
     public Task<KoofrObject> InfoAsync(InfoQuery query, CancellationToken token) =>
         ReadInfo(query, null, null, token);
 
-    private async Task<KoofrObject> ReadInfo(InfoQuery query, KoofrIdentity? identity, Batch? batch, CancellationToken token)
+    private async Task<KoofrObject> ReadInfo(InfoQuery query, KoofrIdentity? identity, Batch? batch, CancellationToken token,
+        bool observations = false)
     {
         var relative = query.RelativePath;
         var target = Mount + "/files/info" + Query(relative);
         if (relative.Length == 0 || target != query.RequestTarget) throw Invalid();
         identity ??= await Authenticate(token).ConfigureAwait(false);
-        var item = KoofrInventory.ParseInfo(await Metadata(target, token, batch: batch).ConfigureAwait(false));
-        if (item.Parent + "/" + item.Name != LabScope.Root + "/" + relative) throw Invalid();
-        return new(identity, ObjectSource.IndependentInfo, item);
+        var item = KoofrInventory.ParseInfo(await Metadata(target, token, batch: batch).ConfigureAwait(false), observations);
+        if (item.Name != relative[(relative.LastIndexOf('/') + 1)..] ||
+            item.Parent != null && item.Parent + "/" + item.Name != LabScope.Root + "/" + relative) throw Invalid();
+        return new(identity, ObjectSource.IndependentInfo, item, query);
     }
 
     public async Task<CloudItem> StatAsync(string path, CancellationToken token)
@@ -293,9 +308,7 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
         if (item.IsDirectory || expected.IsDirectory || expected.Size != item.Size ||
             expected.Name != item.Name || expected.Hash != item.Hash || expected.ModifiedTime != item.ModifiedTime)
             throw Invalid();
-        var parent = LabScope.Root + (folder.Length == 0 ? "" : "/" + folder);
-        return new BoundReader(this, path, new(parent, item.Name, false, item.Size, item.Hash![4..],
-            item.ModifiedTime!.Value.ToUnixTimeMilliseconds()));
+        return new BoundReader(this, path, probe.Returned[path]);
     }
 
     private sealed class BoundReader(NativeKoofrBackend owner, string bound, NativeMember pin) : IRangeSource
