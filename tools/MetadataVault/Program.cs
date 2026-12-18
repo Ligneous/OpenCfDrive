@@ -53,7 +53,7 @@ internal sealed record Ledger(Scope Scope, string Image, string Digest, string S
 }
 
 // Standalone local holder. No reference from the product, its service or lab worker.
-internal static class Vault
+internal static partial class Vault
 {
     private static readonly string Home = Path.Combine(Environment.GetFolderPath(
         Environment.SpecialFolder.LocalApplicationData), "OpenCfDrive.Koofr.NativeLab");
@@ -94,9 +94,9 @@ internal static class Vault
     private static FileStream Lock() => new(Path.Combine(Home, "exclusive"), FileMode.OpenOrCreate,
         FileAccess.ReadWrite, FileShare.None);
 
-    private static FileStream OpenImage(string expected)
+    private static FileStream OpenImage(string expected, string? path = null)
     {
-        var file = new FileStream(Collector, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var file = new FileStream(path ?? Collector, FileMode.Open, FileAccess.Read, FileShare.Read);
         if (Convert.ToHexStringLower(SHA256.HashData(file)) == expected) return file;
         file.Dispose();
         throw new InvalidDataException();
@@ -199,7 +199,15 @@ internal static class Vault
         var bound = policy.Scope;
         var queued = policy.Reserve(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         Save(queued);
-        var start = new ProcessStartInfo(Collector, "--authorized-metadata")
+        var (line, exit) = await Exchange(Collector, "--authorized-metadata", bound, policy.Digest);
+        Save(queued.Settle(line, exit));
+        Console.WriteLine(line);
+        return exit;
+    }
+
+    private static async Task<(string Output, int Exit)> Exchange(string file, string mode, Scope bound, string digest)
+    {
+        var start = new ProcessStartInfo(file, mode)
         {
             WorkingDirectory = AppContext.BaseDirectory,
             UseShellExecute = false, CreateNoWindow = true,
@@ -225,7 +233,7 @@ internal static class Vault
                 json.WriteString("mount", bound.mount);
                 json.WriteString("email", bound.email);
                 json.WriteString("root", bound.root);
-                json.WriteString("scope", policy.Digest);
+                json.WriteString("scope", digest);
                 json.WriteString("password"u8, password.AsSpan());
                 json.WriteEndObject();
                 json.Flush();
@@ -247,10 +255,7 @@ internal static class Vault
             }
             await errors;
             var line = (await output).TrimEnd('\n', '\r');
-            var done = queued.Settle(line, child.ExitCode);
-            Save(done);
-            Console.WriteLine(line);
-            return child.ExitCode;
+            return (line, child.ExitCode);
         }
         finally
         {
@@ -291,6 +296,7 @@ internal static class Vault
         Refuse(() => pending.Settle(ok.Replace("ok","auth"),1).Reserve(11));
         var next = pending.Settle(ok,0).Reserve(11);
         if (next.Audit.Length != 1 || next.Reservations.Length != 2) throw new Exception();
+        CheckRange(start, Refuse);
         Console.WriteLine("Offline protection, state transitions, audit and budgets passed.");
     }
 
@@ -310,6 +316,8 @@ internal static class Vault
             if (args is ["--stop"]) { Stop(false); return 0; }
             if (args is ["--forget"]) { Stop(true); return 0; }
             if (pin == null || !Regex.IsMatch(pin, "^[a-f0-9]{64}$")) throw new InvalidOperationException();
+            if (args is ["--prepare-range" or "--probe" or "--series"])
+                return RangeCommand(pin, args[0]).GetAwaiter().GetResult();
             if (args is ["--prepare"]) { Prepare(pin); return 0; }
             if (args is ["--manage"] && Load().Image == pin) { Enroll(); return 0; }
             if (args is ["--status"])

@@ -118,6 +118,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -mod=readonly -count=1 -tags metaread ./cmd/objectread
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -mod=readonly -count=1 -tags rangeread ./cmd/objectread
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet run --project ../MetadataVault -- --check
 
       - name: Sum up the coverage
