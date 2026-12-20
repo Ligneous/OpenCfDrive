@@ -39,9 +39,12 @@ internal static class HostedCycle
                         var receipt = await link.Send(op);
                         if (!receipt.StartsWith(prefix, StringComparison.Ordinal))
                         {
-                            if (op == "cfapi" && receipt.StartsWith("Blocked ") &&
-                                int.TryParse(receipt.Split(' ')[1].Split('-')[0], out var line) && line > 0)
-                                return 10000 + line;
+                            if (op == "cfapi" && receipt.StartsWith("Blocked "))
+                            {
+                                var lines = receipt.Split(' ')[1].Split('-').Take(3).Select(x =>
+                                    int.TryParse(x, out var n) && n is > 0 and < 1000 ? n : 999);
+                                return 1_000_000_000 + lines.Aggregate(0, (value, n) => value * 1000 + n);
+                            }
                             return stage;
                         }
                         stage++;

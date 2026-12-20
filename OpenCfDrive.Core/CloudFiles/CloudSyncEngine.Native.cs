@@ -35,7 +35,7 @@ internal sealed class NativeAdmission
     private readonly ICloudBackend _backend;
     private readonly BackendIdentity _identity;
     private readonly Dictionary<string, FileRecord> _rows;
-    private readonly string _root, _approval;
+    private readonly string _root, _rootId, _approval;
     private readonly FileStream _lease;
     private readonly EventWaitHandle _ownership;
     private string? _binding;
@@ -49,6 +49,7 @@ internal sealed class NativeAdmission
         _identity = backend.Identity;
         _root = Path.Combine(Path.GetDirectoryName(store.DbPath)!, "LabLocal");
         _approval = approval;
+        _rootId = CloudPlaceholderService.RootIdentity(_root) ?? throw new IOException();
         _lease = lease;
         _ownership = ownership;
         Initial = initial;
@@ -100,6 +101,15 @@ internal sealed class NativeAdmission
     }
 
     internal bool Contains(string key) => _rows.ContainsKey(key);
+    internal LocalInventory.Stamp InspectRoot(string path, SafeFileHandle handle)
+    {
+        if (path != _root) throw new IOException();
+        Verify(default);
+        var stamp = LocalInventory.InspectCloudRoot(handle);
+        var id = $"{stamp.Volume:X8}{stamp.Id:X16}{stamp.Created:X16}";
+        if (_rootId != id || CloudPlaceholderService.RootIdentity(path) != id) throw new IOException();
+        return stamp;
+    }
     internal void RequireAll(Dictionary<string, Node> side)
     {
         if (_rows.Keys.Any(key => !side.ContainsKey(key))) throw new IOException();

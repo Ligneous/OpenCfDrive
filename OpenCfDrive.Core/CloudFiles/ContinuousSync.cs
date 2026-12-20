@@ -51,8 +51,8 @@ internal sealed class ContinuousSync : IDisposable
         _scope = Digest(scope + "/" + _files.Binding);
         try
         {
-            _files.Check();
             admitted?.Bind(_files.Binding);
+            _files.Check();
             store.Continuous(_files.Binding, initialize);
             foreach (var root in new[] { _files.Local, _files.Remote })
             {
@@ -284,10 +284,10 @@ internal sealed class ContinuousSync : IDisposable
         var from = c.Upload ? _files.Local : _files.Remote;
         var into = c.Upload ? _files.Remote : _files.Local;
         var current = c.To ?? c.Path;
-        using var a = ContinuousFiles.Parent(from, current, source, out var missing, c.From == null);
-        using var b = ContinuousFiles.Parent(into, current, target, out _);
-        using var oldSource = c.To == null ? null : ContinuousFiles.Parent(from, c.Path, source, out missing, true);
-        using var oldTarget = c.To == null ? null : ContinuousFiles.Parent(into, c.Path, target, out _);
+        using var a = _files.Parent(from, current, source, out var missing, c.From == null);
+        using var b = _files.Parent(into, current, target, out _);
+        using var oldSource = c.To == null ? null : _files.Parent(from, c.Path, source, out missing, true);
+        using var oldTarget = c.To == null ? null : _files.Parent(into, c.Path, target, out _);
         var input = ContinuousFiles.Full(from, current);
         var prior = ContinuousFiles.Full(into, c.Path);
         var output = ContinuousFiles.Full(into, current);

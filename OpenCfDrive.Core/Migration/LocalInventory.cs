@@ -18,8 +18,12 @@ internal sealed class LocalInventory : IDisposable
     internal readonly record struct Stamp(uint Volume, ulong Id, long Size, long WriteTime, long Created);
     internal sealed record Item(string Path, bool Directory, long? Size, Stamp? Snapshot);
 
-    public LocalInventory(string path, Stamp? expected)
+    public LocalInventory(string path, Stamp? expected) : this(path, expected, null) { }
+
+    private readonly Func<SafeFileHandle, Stamp>? _boundRoot;
+    private LocalInventory(string path, Stamp? expected, Func<SafeFileHandle, Stamp>? boundRoot)
     {
+        _boundRoot = boundRoot;
         _path = path;
         try
         {
@@ -30,7 +34,7 @@ internal sealed class LocalInventory : IDisposable
             {
                 var handle = OpenForScan(parent, directory: true);
                 _parents.Add(handle);
-                _start = Inspect(handle, directory: true);
+                _start = boundRoot != null && parent == path ? boundRoot(handle) : Inspect(handle, directory: true);
             }
             if (expected.HasValue && _start != expected.Value)
                 throw new IOException("Directory changed.");
@@ -46,9 +50,8 @@ internal sealed class LocalInventory : IDisposable
 
     public bool Unchanged()
     {
-        foreach (var ancestor in _parents)
-            Inspect(ancestor, directory: true);
-        return Inspect(_parents[^1], directory: true) == _start;
+        for (var i = 0; i < _parents.Count - 1; i++) Inspect(_parents[i], directory: true);
+        return (_boundRoot?.Invoke(_parents[^1]) ?? Inspect(_parents[^1], directory: true)) == _start;
     }
 
     public IEnumerable<Item> Children(string relative, CancellationToken token)
@@ -157,6 +160,11 @@ internal sealed class LocalInventory : IDisposable
         => InspectHandle(handle, directory, false);
 
 #if ADOPTION_FIXTURE
+    internal static LocalInventory BoundRoot(string path, CloudFiles.NativeAdmission proof) =>
+        new(path, null, handle => proof.InspectRoot(path, handle));
+
+    internal static Stamp InspectCloudRoot(SafeFileHandle handle) => InspectHandle(handle, true, true);
+
     // Only for already admitted identities. Never used by inventory discovery.
     internal static Stamp InspectResident(SafeFileHandle handle, long expectedId)
     {
