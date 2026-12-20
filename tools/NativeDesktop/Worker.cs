@@ -75,6 +75,7 @@ internal sealed class NativeWorker : IAsyncDisposable
             _paused = _pair.Paused;
             if (_paused) return;
 #if PORTABLE_CFAPI
+            if (_store.GetConfig(NativeRevision.Pending) != "") return;
             if (_reviewed) _lab.Verify();
 #endif
             var backend = _inventory.Backend;
@@ -97,6 +98,12 @@ internal sealed class NativeWorker : IAsyncDisposable
     {
 #if PORTABLE_CFAPI
         if (command == "workspace") return Path.GetFileName(DirectoryPath)["ocfd-native20-".Length..];
+        if (_store.GetConfig(NativeRevision.Pending) != "")
+        {
+            const string hold = "Paused • Interrupted version update. Preserve both copies for review.";
+            return command == "progress"
+                ? System.Text.Json.JsonSerializer.Serialize(new DesktopProgress(hold, Blocked: true)) : hold;
+        }
         if (_resume != null && !_reviewed)
         {
             if (command != "reconnect") throw new IOException();

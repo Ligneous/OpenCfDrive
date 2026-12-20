@@ -39,7 +39,15 @@ foreach ($version in '0.0.1','0.0.2') {
     dotnet publish OpenCfDrive.App/OpenCfDrive.App.csproj -c Release --artifacts-path "$out/build" -o "$out/app" -p:AdoptionLab=true -p:NativeDesktopLab=true -p:CfLab=true "-p:Version=$version"
     dotnet build "$PSScriptRoot/NativeLab.wixproj" -c Release "-p:Version=$version" "-p:LabSource=$out\app" -o "$out/$version"
 }
-$testTemp = New-Item -ItemType Directory -Path "$out\session"
+# A fresh hosted volume may not yet have a cloud filter instance.
+# Exercise the existing registration and hydration contract on the same
+# volume first. The installed app must still prove NOT_UNDER_SYNC_ROOT.
+$env:ADOPTION_RUNNER = $env:LAB_RUNNER
+dotnet test OpenCfDrive.Tests/OpenCfDrive.Tests.csproj -p:AdoptionLab=true --filter 'FullyQualifiedName~NativeWithoutRcloneResumesThenFetchesFromTls' --logger trx --results-directory "$out/check"
+[xml]$check = Get-Content -LiteralPath (Get-ChildItem "$out/check" -Filter *.trx).FullName -Raw
+if ($check.TestRun.ResultSummary.Counters.passed -ne 1) { throw 'Missing CFAPI preflight' }
+Remove-Item Env:ADOPTION_RUNNER
+$testTemp = [IO.Directory]::CreateTempSubdirectory('installed-native-')
 Invoke-LabInstaller /i '0.0.1'
 $worker = Start-LabWorker ''
 try {
@@ -71,7 +79,9 @@ try {
         if ([IO.File]::ReadAllText("$work/LabLocal/original") -cne $expected) { throw 'Stale generation' }
     }
     Assert-LabMessage pause Paused
-    $only = "$work/LabLocal/unique.txt"
+    $notes = New-Item -ItemType Directory -Path "$work/LabLocal/notes"
+    $only = Join-Path $notes.FullName 'unique.txt'
+    $mirror = "$work/LabRemote/notes/unique.txt"
     $handle = [IO.File]::Open($only,'CreateNew','Write')
     try { $handle.WriteByte(65) } finally { $handle.Dispose() }
     $ticket = Invoke-LabMessage ticket
@@ -81,15 +91,15 @@ try {
     $worker = Start-LabWorker $ticket
     Assert-LabMessage reconnect Reconnected
     Assert-LabMessage status Paused
-    if (Test-Path "$work/LabRemote/unique.txt") { throw 'Pause bypass' }
+    if (Test-Path $mirror) { throw 'Pause bypass' }
     Assert-LabMessage resume Watching
-    if ([IO.File]::ReadAllText("$work/LabRemote/unique.txt") -cne 'A') { throw 'Lost edit' }
+    if ([IO.File]::ReadAllText($mirror) -cne 'A') { throw 'Lost edit' }
     Assert-LabMessage pause Paused
     [IO.File]::AppendAllText($only, 'B')
     Stop-LabWorker
     Invoke-LabInstaller /x '0.0.2'
     if ((Test-Path $exe) -or [IO.File]::ReadAllText($only) -cne 'AB' -or
-        [IO.File]::ReadAllText("$work/LabRemote/unique.txt") -cne 'A' -or
+        [IO.File]::ReadAllText($mirror) -cne 'A' -or
         [IO.File]::ReadAllText("$work/LabLocal/original") -cne $expected) { throw 'Retention failure' }
     'Native test MSI installed, upgraded, recovered, removed and retained the unsent edit.'
 } finally {

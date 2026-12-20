@@ -59,7 +59,8 @@ internal static class NativeRevision
         {
             if (!next.Connect(root)) throw new IOException();
             verifyOwner();
-            store.SetConfig(Pending, "");
+            // The caller must retain the hold through the first verified
+            // resident read. Connection success alone proves no content.
             return next;
         }
         catch { epoch.Retire(); next.Dispose(); throw; }

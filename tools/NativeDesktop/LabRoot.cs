@@ -250,6 +250,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
                 candidate.BytesReceived == next.Length && LocalInventory.Inspect(guard, false) == snap);
             store.RecordActivity(op, "native-desktop", catalog.Binding, ActivityKind.Download,
                 ActivityState.Succeeded, Original, size: next.Length, transferred: candidate.BytesReceived);
+            store.SetConfig(NativeRevision.Pending, "");
             return $"Updated • Verified {next.Length:N0} bytes";
         }
         catch
@@ -333,11 +334,37 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
             var original = Path.Combine(_root, Original);
             if (_cloud.QueryState(original).Partial)
                 throw new IOException("Restore the checked original before disconnecting.");
-            Require(store.PendingHold() == null && store.GetPendingChanges().Count == 0);
+            Require(store.PendingHold() == null && store.GetConfig(NativeRevision.Pending) == "" &&
+                store.GetPendingChanges().Count == 0);
             var rows = store.GetAll().ToDictionary(x => x.RemotePath, StringComparer.Ordinal);
             var checkedFiles = new Dictionary<string, byte[]>();
+            int inspected = 0;
+            void CheckOrdinaryFolder(string directory, int depth)
+            {
+                Require(depth <= 24);
+                using var parent = LocalInventory.Open(directory, true);
+                var stamp = LocalInventory.Inspect(parent, true);
+                foreach (var entry in Directory.EnumerateFileSystemEntries(directory))
+                {
+                    Require(++inspected <= ContinuousFiles.MaxEntries);
+                    if ((File.GetAttributes(entry) & FileAttributes.Directory) != 0)
+                        CheckOrdinaryFolder(entry, depth + 1);
+                    else
+                    {
+                        using var regular = LocalInventory.Open(entry, false);
+                        _ = LocalInventory.Inspect(regular, false);
+                    }
+                }
+                Require(LocalInventory.Inspect(parent, true) == stamp);
+            }
             foreach (var path in Directory.EnumerateFileSystemEntries(_root))
             {
+                Require(++inspected <= ContinuousFiles.MaxEntries);
+                if ((File.GetAttributes(path) & FileAttributes.Directory) != 0)
+                {
+                    CheckOrdinaryFolder(path, 1);
+                    continue;
+                }
                 var key = Path.GetFileName(path);
                 using var held = LocalInventory.Open(path, false);
                 var state = _cloud.QueryState(path);

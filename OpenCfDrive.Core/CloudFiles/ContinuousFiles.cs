@@ -83,8 +83,9 @@ internal sealed class ContinuousFiles : IDisposable
         async Task Scan(string path, LocalInventory.Stamp? expected, int depth)
         {
             if (depth > 24) throw new IOException();
-            using var folder = _admitted != null && root == Local && path == ""
-                ? LocalInventory.BoundRoot(root, _admitted) : new LocalInventory(Path.Combine(root, path), expected);
+            using var folder = _admitted != null && root == Local
+                ? LocalInventory.BoundRoot(root, _admitted, Path.Combine(root, path), expected)
+                : new LocalInventory(Path.Combine(root, path), expected);
             foreach (var entry in folder.Children(path, token))
             {
                 if (_admitted != null && root == Local && _admitted.Contains(entry.Path))
@@ -148,8 +149,8 @@ internal sealed class ContinuousFiles : IDisposable
         // Hold the whole verified chain continuously from the identity
         // checks until the dispatch has been settled. Never probe descendants
         // of a missing directory that might now contain a junction.
-        var chain = _admitted != null && at == Local
-            ? LocalInventory.BoundRoot(at, _admitted) : new LocalInventory(at, null);
+        var chain = _admitted != null && root == Local
+            ? LocalInventory.BoundRoot(root, _admitted, at) : new LocalInventory(at, null);
         try
         {
             foreach (var parent in parents)
