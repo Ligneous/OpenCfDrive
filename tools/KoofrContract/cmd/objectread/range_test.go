@@ -27,7 +27,7 @@ var sampleGrant = grant{sampleScope, "fixture.invalid", "sample"}
 func TestRangeGrant(t *testing.T) {
 	g := grant{sampleScope, "owner@example.invalid", "sample"}
 	image := strings.Repeat("b", 64)
-	for _, plan := range []string{"probe", "series"} {
+	for _, plan := range []string{"probe", "series", "provide"} {
 		bind := func(g grant) string { return g.rangeSeal(image, plan) }
 		for _, marker := range []string{bind(g), g.sealFor(image), g.rangeSeal(strings.Repeat("a", 64), plan), g.rangeSeal(image, "probe"), g.rangeSeal(image, "series")} {
 			frame, _ := json.Marshal(map[string]string{"email": g.email, "user": g.user, "mount": g.mount, "root": g.folder, "password": g.password, "scope": marker})
@@ -111,6 +111,12 @@ func TestRangeTLS(t *testing.T) {
 		n, content, received int
 	}{
 		{"ok", "probe", "ok", 7, 1, 2}, {"series", "series", "ok", 14, 6, 17},
+		{"single", "provide", "ok", 7, 1, 9},
+		{"changed", "provide", "changed", 7, 1, 9},
+		{"id-changed", "provide", "changed", 6, 1, 9},
+		{"redirect", "provide", "status", 5, 1, 0},
+		{"wrong-bytes", "provide", "body", 5, 1, 9},
+		{"foreign-member", "provide", "listing", 3, 0, 0},
 		{"user", "probe", "scope", 1, 0, 0}, {"mount", "probe", "scope", 2, 0, 0},
 		{"foreign-member", "probe", "listing", 3, 0, 0}, {"missing-hash", "probe", "object", 4, 0, 0},
 		{"wrong-path", "probe", "object", 4, 0, 0}, {"redirect", "probe", "status", 5, 1, 0},
@@ -138,6 +144,9 @@ func TestRangeTLS(t *testing.T) {
 				if strings.HasPrefix(r.URL.Path, "/content/") {
 					n := int(content.Add(1))
 					want := []string{"bytes=1-2"}
+					if tc.plan == "provide" {
+						want = []string{""}
+					}
 					if tc.plan == "series" {
 						want = []string{"bytes=0-1", "bytes=3-4", "bytes=7-8", "bytes=3-4", "", ""}
 					}
@@ -220,6 +229,15 @@ func TestRangeTLS(t *testing.T) {
 			o := runRanges(context.Background(), sampleGrant, tc.plan, bridge)
 			var buf bytes.Buffer
 			o.print(&buf)
+			var wire bytes.Buffer
+			o.emit(&wire)
+			want := buf.String()
+			if tc.plan == "provide" && tc.result == "ok" {
+				want += "fixture-a"
+			}
+			if wire.String() != want {
+				t.Fatal("wrong private frame")
+			}
 			if o.result != tc.result || o.calls+o.content != tc.n || o.content != tc.content || o.received != tc.received ||
 				int(hits.Load()) != tc.n || int(content.Load()) != tc.content {
 				t.Fatalf("unexpected sequence hits=%d content=%d %s", hits.Load(), content.Load(), buf.String())

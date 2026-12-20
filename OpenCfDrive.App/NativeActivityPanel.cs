@@ -10,6 +10,7 @@ internal sealed class NativeActivityPanel : Form
     private readonly Button _pause;
     private readonly Button _folder;
     private readonly Button _cancel;
+    private readonly Button _history;
     private readonly ProgressBar _overall = new() { Dock = DockStyle.Top, Height = 5, Maximum = 1000,
         AccessibleName = "Batch transfer progress", Margin = new Padding(14, 0, 14, 6) };
     private readonly Label _empty;
@@ -78,12 +79,12 @@ internal sealed class NativeActivityPanel : Form
         _folder.Click += (_, _) => Dispatch("local");
         _pause = Quick("Pause");
         _pause.Click += (_, _) => Dispatch((string)_pause.Tag!);
-        var history = Quick("All activity");
-        history.Click += (_, _) => Dispatch("history");
+        _history = Quick("All activity");
+        _history.Click += (_, _) => Dispatch((string)_history.Tag!);
         _cancel = Quick("Cancel");
         _cancel.Click += (_, _) => Dispatch("cancel");
         _tips.SetToolTip(_cancel, "Cancel the active copy and pause. Pending work is kept.");
-        var bottom = Theme.ButtonRow(_folder, _pause, _cancel, history);
+        var bottom = Theme.ButtonRow(_folder, _pause, _cancel, _history);
         bottom.Padding = new(10, 4, 0, 6);
         bottom.BackColor = Theme.Page;
         body.Controls.Add(bottom, 0, 4);
@@ -108,12 +109,17 @@ internal sealed class NativeActivityPanel : Form
         return $"{text}  ·  ~{eta}";
     }
 
+    internal static bool NeedsAttention(string message, DesktopProgress? snapshot) =>
+        snapshot?.Blocked == true || message.StartsWith("Blocked", StringComparison.Ordinal) ||
+        message.StartsWith("Needs attention", StringComparison.Ordinal) ||
+        message.StartsWith("Paused", StringComparison.Ordinal) && !message.StartsWith("Paused by you", StringComparison.Ordinal);
+
     internal void Display(string message, IReadOnlyList<ActivityEvent> rows, bool connected, bool busy,
         DesktopProgress? progress = null, bool reviewed = false)
     {
-        var paused = progress?.Paused == true || message.StartsWith("Paused by you", StringComparison.Ordinal);
-        var attention = progress?.Blocked == true || message.StartsWith("Paused", StringComparison.Ordinal) ||
-            message.StartsWith("Blocked", StringComparison.Ordinal) || message.StartsWith("Needs attention", StringComparison.Ordinal);
+        var attention = NeedsAttention(message, progress);
+        var paused = connected && !attention && (progress?.Paused == true || message.StartsWith("Paused by you", StringComparison.Ordinal));
+        if (!connected || paused || attention) progress = null;
         var active = connected && !attention && !paused && progress is { Active: true };
         var summary = BatchSummary(progress);
         _status.Text = summary.Length == 0 ? message : message + Environment.NewLine + summary;
@@ -122,12 +128,14 @@ internal sealed class NativeActivityPanel : Form
             _overall.Value = (int)Math.Clamp((progress.TotalBytes - progress.RemainingBytes) / (double)progress.TotalBytes * _overall.Maximum, 0, _overall.Maximum);
         _status.ForeColor = SystemInformation.HighContrast ? SystemColors.WindowText :
             paused ? Theme.Busy : attention ? Theme.Problem : !connected || busy ? Theme.Subtle : SystemColors.ControlText;
-        _title.Text = "Native Lab   ·   " + (paused ? "Paused" : attention ? "Needs attention" : active ? "Syncing" : busy ? "Working" :
-            connected ? "Synthetic catalog" : "Stopped");
+        _title.Text = "Native Lab   ·   " + (paused ? "Paused" : attention ? "Review" : active ? "Syncing" : busy ? "Working" :
+            connected ? reviewed ? "Monitoring" : "Synthetic catalog" : "Stopped");
         AccessibleName = $"{_title.Text}. {message}";
         _pause.Enabled = !busy;
         _pause.Text = !connected ? "Start" : paused ? "Resume" : "Pause";
         _pause.Tag = !connected ? "start" : paused ? "resume" : "pause";
+        _history.Text = attention ? "Review issues" : "All activity";
+        _history.Tag = attention ? "review" : "history";
         _folder.Enabled = reviewed && connected && !busy && !paused;
         _cancel.Visible = active;
         _cancel.Enabled = active && !busy;
@@ -150,12 +158,20 @@ internal sealed class NativeActivityPanel : Form
         if (Environment.TickCount64 - _lastHide < 300) return;
         var area = Screen.FromPoint(cursor).WorkingArea;
         Location = new(area.Left + area.Width / 4, area.Top + area.Height / 4);
-        var size = new Size(Math.Min(Font.Height * 25, area.Width * 9 / 10),
-            Math.Min(Font.Height * 31, area.Height * 9 / 10));
-        Bounds = new(TrayFlyout.PlaceFor(area, size, cursor, LogicalToDeviceUnits(12)), size);
+        // Create the window on the selected monitor before measuring it.
+        _ = Handle;
+        Bounds = PanelBounds(area, cursor, Font.Height, LogicalToDeviceUnits(12));
         Show();
         Activate();
         _activity.Remeasure();
+    }
+
+    internal static Rectangle PanelBounds(Rectangle area, Point cursor, int line, int gap)
+    {
+        gap = Math.Min(gap, Math.Min(area.Width, area.Height) / 20);
+        var size = new Size(Math.Min(line * 25, area.Width - gap * 2),
+            Math.Min(line * 31, area.Height - gap * 2));
+        return new(TrayFlyout.PlaceFor(area, size, cursor, gap), size);
     }
 
     private void Dispatch(string op)

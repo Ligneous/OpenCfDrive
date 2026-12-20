@@ -127,17 +127,19 @@ internal static class HostedCycle
     {
         Check(HostedVerifier.Hosted);
         var work = Directory.CreateTempSubdirectory("native-hosted-");
-        var root = work.CreateSubdirectory("drive").FullName;
+        var root = work.CreateSubdirectory("LabLocal").FullName;
+        var peer = work.CreateSubdirectory("LabRemote").FullName;
         var db = Path.Combine(work.FullName, "adoption.db");
         var cloud = new CloudPlaceholderService();
         using var catalog = new NativeSample();
         var backend = catalog.Backend;
-        var store = new SqliteMetadataStore(db);
-        store.Initialize();
+        var store = SqliteMetadataStore.OpenPrimary(db, db + ".unused", () => !File.Exists(db));
         foreach (var (name, text) in NativeSample.Payloads())
         {
             using var file = new FileStream(Path.Combine(root, name), FileMode.CreateNew, FileAccess.Write);
             file.Write(Encoding.UTF8.GetBytes(text));
+            using var mirror = new FileStream(Path.Combine(peer, name), FileMode.CreateNew, FileAccess.Write);
+            mirror.Write(Encoding.UTF8.GetBytes(text));
         }
         var selection = new Core.Backends.ProtectedSample(backend);
         Core.Migration.IRemoteInventory inventory = protectedOnly ? selection : catalog;
@@ -188,7 +190,7 @@ internal static class HostedCycle
                 if (p.Verified == 1) interrupt.Cancel();
             }, interrupt.Token);
             Check(first.Cancelled && first.Verified == 1);
-            var reopened = new SqliteMetadataStore(db);
+            var reopened = SqliteMetadataStore.ReopenAdoptedLab(db, store.ExpectedGeneration!);
             var final = await reopened.AdoptAsync(root, plan.Approval, target, null, token);
             Check(final.Verified == 3 && final.Failed == 0 && conversions == 3);
             using var ownership = SqliteMetadataStore.OwnRoot(root);
@@ -216,42 +218,89 @@ internal static class HostedCycle
             Check(scans == 2 && conversions == 3 && reopened.Count() == 3 &&
                 reopened.PendingHold() == null && events.SequenceEqual(reopened.Activities()));
             Check(backend.BytesReceived == 0 && reopened.GetPendingChanges().Count == 0);
-            foreach (var row in reopened.Activities(kind: ActivityKind.Adopt))
-                history.RecordActivity(Guid.NewGuid().ToString("N"), "native-hosted", plan.RootId, row.Kind,
-                    row.State, row.Path, size: row.Size, transferred: row.Transferred);
-            const string key = "original";
-            var path = Path.Combine(root, key);
-            var pinned = await backend.StatAsync(key, token);
-            var original = Encoding.UTF8.GetBytes(NativeSample.Payloads().Single(f => f.Name == key).Text);
-            Check(File.ReadAllBytes(path).SequenceEqual(original) && backend.BytesReceived == 0);
-            // The same attribute transitions Explorer uses. Confirm both
-            // independently of the later explicit release and recall.
-            foreach (var pin in new[] { true, false })
+            var admission = await NativeAdmission.ReviewAsync(reopened, backend, plan.Approval,
+                target, lease, ownership, true, token);
+            IReadOnlyList<ActivityEvent> settled;
+            var incoming = Path.Combine(peer, "incoming.txt");
+            var received = Path.Combine(root, "incoming.txt");
+            using (var sync = CloudSyncEngine.OpenNativeLab(reopened, backend, () => { }, admission))
             {
-                var command = new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "attrib.exe"))
+                await using var runs = new SyncScheduler((_, ct) => sync.Run(ct), Timeout.InfiniteTimeSpan);
+                await runs.SyncNowAsync();
+                await runs.SyncNowAsync();
+                Check(!admission.Initial && !sync.Progress.Blocked && backend.BytesReceived == 0 &&
+                    events.SequenceEqual(reopened.Activities()));
+                foreach (var row in reopened.Activities(kind: ActivityKind.Adopt))
+                    history.RecordActivity(Guid.NewGuid().ToString("N"), "native-hosted", plan.RootId, row.Kind,
+                        row.State, row.Path, size: row.Size, transferred: row.Transferred);
+                const string key = "original";
+                var path = Path.Combine(root, key);
+                var pinned = await backend.StatAsync(key, token);
+                var original = Encoding.UTF8.GetBytes(NativeSample.Payloads().Single(f => f.Name == key).Text);
+                Check(File.ReadAllBytes(path).SequenceEqual(original) && backend.BytesReceived == 0);
+                // The same attribute transitions Explorer uses. Confirm both
+                // independently of the later explicit release and recall.
+                foreach (var pin in new[] { true, false })
                 {
-                    UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    ArgumentList = { pin ? "-U" : "-P", pin ? "+P" : "+U", path }
-                };
-                using var change = System.Diagnostics.Process.Start(command) ?? throw new IOException();
-                await change.WaitForExitAsync(token);
-                var attributes = (uint)File.GetAttributes(path);
-                Check(change.ExitCode == 0 && (attributes & 0x00180000) == (pin ? 0x00080000u : 0x00100000u));
-                Check(!cloud.QueryState(path).Partial && backend.BytesReceived == 0);
-                history.RecordActivity(Guid.NewGuid().ToString("N"), "native-hosted", plan.RootId,
-                    pin ? ActivityKind.Pin : ActivityKind.Unpin, ActivityState.Succeeded, key);
+                    var command = new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "attrib.exe"))
+                    {
+                        UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        ArgumentList = { pin ? "-U" : "-P", pin ? "+P" : "+U", path }
+                    };
+                    using var change = System.Diagnostics.Process.Start(command) ?? throw new IOException();
+                    await change.WaitForExitAsync(token);
+                    var attributes = (uint)File.GetAttributes(path);
+                    Check(change.ExitCode == 0 && (attributes & 0x00180000) == (pin ? 0x00080000u : 0x00100000u));
+                    Check(!cloud.QueryState(path).Partial && backend.BytesReceived == 0);
+                    history.RecordActivity(Guid.NewGuid().ToString("N"), "native-hosted", plan.RootId,
+                        pin ? ActivityKind.Pin : ActivityKind.Unpin, ActivityState.Succeeded, key);
+                }
+                var before = CloudPlaceholderService.GetOnDiskSize(path);
+                Check(pinned.Size == original.Length && cloud.Dehydrate(path, pinned.Size) && cloud.QueryState(path).Partial);
+                var after = CloudPlaceholderService.GetOnDiskSize(path);
+                Check(after >= 0 && before > after);
+                history.RecordActivity(Guid.NewGuid().ToString("N"), "native-hosted", plan.RootId, ActivityKind.Release,
+                    ActivityState.Succeeded, key, released: before - after);
+                var bytes = await Task.Run(() => File.ReadAllBytes(path), token).WaitAsync(token);
+                Check(bytes.SequenceEqual(original) && backend.BytesReceived == original.Length && !cloud.QueryState(path).Partial);
+                history.RecordActivity(Guid.NewGuid().ToString("N"), "native-hosted", plan.RootId, ActivityKind.Download,
+                    ActivityState.Succeeded, key, size: original.Length, transferred: backend.BytesReceived);
+                // Retire the immutable sample reader before mutating the resident branch.
+                connection.Dispose();
+                var edited = original.ToArray();
+                edited[0] ^= 1;
+                sync.Cancel();
+                using (var writer = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.Read))
+                    writer.Write(edited);
+                var counterpart = Path.Combine(peer, key);
+                await runs.SyncNowAsync();
+                Check(File.ReadAllBytes(counterpart).SequenceEqual(original));
+                sync.Resume();
+                await runs.SyncNowAsync();
+                Check(!sync.Progress.Blocked && File.ReadAllBytes(counterpart).SequenceEqual(edited));
+                using (var writer = new FileStream(incoming, FileMode.CreateNew, FileAccess.Write))
+                    writer.Write(edited);
+                await runs.SyncNowAsync();
+                Check(File.ReadAllBytes(received).SequenceEqual(edited));
+                File.Move(incoming, incoming + ".moved");
+                await runs.SyncNowAsync();
+                Check(!File.Exists(received) && File.ReadAllBytes(received + ".moved").SequenceEqual(edited));
+                File.Delete(incoming + ".moved");
+                await runs.SyncNowAsync();
+                Check(!File.Exists(received + ".moved") && !sync.Progress.Blocked);
+                settled = reopened.Activities();
             }
-            var before = CloudPlaceholderService.GetOnDiskSize(path);
-            Check(pinned.Size == original.Length && cloud.Dehydrate(path, pinned.Size) && cloud.QueryState(path).Partial);
-            var after = CloudPlaceholderService.GetOnDiskSize(path);
-            Check(after >= 0 && before > after);
-            history.RecordActivity(Guid.NewGuid().ToString("N"), "native-hosted", plan.RootId, ActivityKind.Release,
-                ActivityState.Succeeded, key, released: before - after);
-            var bytes = await Task.Run(() => File.ReadAllBytes(path), token).WaitAsync(token);
-            Check(bytes.SequenceEqual(original) && backend.BytesReceived == original.Length && !cloud.QueryState(path).Partial);
-            history.RecordActivity(Guid.NewGuid().ToString("N"), "native-hosted", plan.RootId, ActivityKind.Download,
-                ActivityState.Succeeded, key, size: original.Length, transferred: backend.BytesReceived);
+            var resumed = SqliteMetadataStore.ReopenAdoptedLab(db, store.ExpectedGeneration!);
+            var continuation = await NativeAdmission.ReviewAsync(resumed, backend, plan.Approval,
+                target, lease, ownership, false, token);
+            using var next = CloudSyncEngine.OpenNativeLab(resumed, backend, () => { }, continuation);
+            await next.Run(token);
+            Check(!next.Progress.Blocked && settled.SequenceEqual(resumed.Activities()));
+            File.WriteAllText(received, "local");
+            File.WriteAllText(incoming, "peer");
+            await next.Run(token);
+            Check(next.Progress.Blocked && File.ReadAllText(received) == "local" && File.ReadAllText(incoming) == "peer");
         }
         finally
         {

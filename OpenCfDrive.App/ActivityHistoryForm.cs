@@ -13,7 +13,8 @@ public sealed class ActivityHistoryForm : Form
     internal Func<Task<string?>>? ReviewedFolder { get; init; }
     private readonly TextBox _search = new() { PlaceholderText = "Search a name or path", AccessibleName = "Search paths", MaxLength = 4096, Dock = DockStyle.Fill, Margin = new(0, 7, 12, 4) };
     private readonly ComboBox _kind = Filter("All operations", Enum.GetNames<ActivityKind>());
-    private readonly ComboBox _state = Filter("All states", Enum.GetNames<ActivityState>());
+    private const string Review = "Needs review";
+    private readonly ComboBox _state = Filter("All states", [.. Enum.GetNames<ActivityState>(), Review]);
     private readonly ComboBox _order = Filter("Newest first", ["Oldest first"]);
     private readonly DateTimePicker _from = DateFilter("From");
     private readonly DateTimePicker _to = DateFilter("Through");
@@ -27,6 +28,8 @@ public sealed class ActivityHistoryForm : Form
     private readonly Button _timeline = Theme.Button("Timeline");
     private bool _showingOperation;
     private ActivityEvent? _operation;
+    private ActivityEvent? _resultsCursor;
+    private long? _selectedId;
     private readonly DataGridView _grid = new()
     {
         AccessibleName = "Activity events", AutoGenerateColumns = false, AllowUserToAddRows = false,
@@ -118,7 +121,7 @@ public sealed class ActivityHistoryForm : Form
         _timeline.Click += async (_, _) =>
         {
             if (_reading != null) return;
-            if (_showingOperation) await RefreshResultsAsync();
+            if (_showingOperation) await BackAsync();
             else if (Selected is { } entry) await ShowOperationAsync(entry);
         };
         _grid.CellDoubleClick += (_, e) => { if (e.RowIndex >= 0 && !_showingOperation) _timeline.PerformClick(); };
@@ -149,7 +152,7 @@ public sealed class ActivityHistoryForm : Form
         Shown += async (_, _) =>
         {
             FitRows();
-            if (!_showingOperation) await RefreshResultsAsync();
+            if (!_showingOperation && !Reading && _grid.RowCount == 0) await RefreshResultsAsync();
         };
         FontChanged += (_, _) => FitRows();
         DpiChanged += (_, _) => FitRows();
@@ -197,9 +200,56 @@ public sealed class ActivityHistoryForm : Form
     internal Task ShowOperationAsync(ActivityEvent entry)
     {
         _searchDelay.Stop();
+        if (!_showingOperation)
+        {
+            _resultsCursor = _cursor;
+            _selectedId = Selected?.EventId;
+        }
         _showingOperation = true;
         _operation = entry;
         return ReadPageAsync(null);
+    }
+
+    private Task BackAsync()
+    {
+        if (Filters() != _applied) return RefreshResultsAsync();
+        _showingOperation = false;
+        _operation = null;
+        return ReadPageAsync(_resultsCursor, _selectedId);
+    }
+
+    internal Task ShowAllAsync() => ResetAsync(false);
+    internal Task ShowReviewAsync() => ResetAsync(true);
+
+    private Task ResetAsync(bool review)
+    {
+        _search.Clear();
+        _kind.SelectedIndex = _order.SelectedIndex = 0;
+        _state.SelectedIndex = review ? _state.Items.IndexOf(Review) : 0;
+        _dates.Checked = _events.Checked = false;
+        return RefreshResultsAsync();
+    }
+
+    internal void NotifyChanges()
+    {
+        if (IsDisposed || !Visible || Reading || _searchDelay.Enabled || Filters() != _applied) return;
+        // Refresh an unfiltered first page only. Keep readers in place on a
+        // timeline, on older pages and while inspecting a selected operation.
+        if (_showingOperation || _cursor != null ||
+            _applied is not ("", 0, 0, 0, null, null, false) ||
+            _grid.CurrentRow?.Index > 0 || _grid.FirstDisplayedScrollingRowIndex > 0)
+        {
+            _status.Text = "Activity changed. Refresh to see the latest results.";
+            return;
+        }
+        _ = ReadPageAsync(null);
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData == Keys.Escape && _showingOperation && !Reading) { _ = BackAsync(); return true; }
+        if (keyData == Keys.F5) { _ = RefreshResultsAsync(); return true; }
+        return base.ProcessCmdKey(ref msg, keyData);
     }
 
     private void FiltersChanged(object? sender, EventArgs e)
@@ -220,7 +270,7 @@ public sealed class ActivityHistoryForm : Form
         return ReadPageAsync(null);
     }
 
-    private async Task ReadPageAsync(ActivityEvent? after)
+    private async Task ReadPageAsync(ActivityEvent? after, long? selectId = null)
     {
         _reading?.Cancel();
         using var reading = new CancellationTokenSource();
@@ -232,7 +282,8 @@ public sealed class ActivityHistoryForm : Form
         _cursor = after;
         _applied = Filters();
         var kind = _kind.SelectedIndex == 0 ? (ActivityKind?)null : Enum.Parse<ActivityKind>(_kind.Text);
-        var state = _state.SelectedIndex == 0 ? (ActivityState?)null : Enum.Parse<ActivityState>(_state.Text);
+        var review = _state.Text == Review;
+        var state = _state.SelectedIndex == 0 || review ? (ActivityState?)null : Enum.Parse<ActivityState>(_state.Text);
         var search = _search.Text;
         var oldest = _order.SelectedIndex > 0;
         DateTimeOffset? start = _applied.From;
@@ -243,7 +294,7 @@ public sealed class ActivityHistoryForm : Form
             var operation = _operation;
             var items = await Task.Run(() => operation == null
                 ? _store.Activities(PageSize + 1, search, kind, state, start, end,
-                    after, oldest, cancellationToken: reading.Token, latestOnly: !all)
+                    after, oldest, cancellationToken: reading.Token, latestOnly: !all, reviewOnly: review)
                 : _store.Activities(PageSize, oldest: true, operation: operation, cancellationToken: reading.Token),
                 reading.Token);
             if (reading.IsCancellationRequested || IsDisposed) return;
@@ -252,6 +303,8 @@ public sealed class ActivityHistoryForm : Form
                 var row = _grid.Rows[_grid.Rows.Add(entry.Time.LocalDateTime.ToString("g"), entry.Kind.ToString(),
                     entry.State.ToString(), entry.Target is null ? entry.Path : $"{entry.Path} → {entry.Target}")];
                 row.Tag = entry;
+                row.Cells[3].ToolTipText = (string)row.Cells[3].Value!;
+                if (selectId == entry.EventId) _grid.CurrentCell = row.Cells[0];
                 if (!SystemInformation.HighContrast)
                 {
                     var color = entry.State switch
@@ -269,6 +322,7 @@ public sealed class ActivityHistoryForm : Form
             _timeline.Enabled = _showingOperation || items.Count != 0;
             _status.Text = items.Count == 0 ? "No matching local events." :
                 _showingOperation ? "Operation timeline   ·   All recorded states in local time" :
+                review ? $"Page {_previousPages.Count + 1}   ·   Review recorded issues. Use the worker for current status." :
                 $"Page {_previousPages.Count + 1}   ·   {_grid.Rows.Count} {(all ? "events" : "operations")}   ·   Local time";
             DescribeSelection();
         }
@@ -285,19 +339,51 @@ public sealed class ActivityHistoryForm : Form
     }
 
     private ActivityEvent? Selected => _grid.CurrentRow?.Tag as ActivityEvent;
+    internal static string Guidance(ActivityEvent entry) => entry.State switch
+    {
+        ActivityState.Unknown => "Result unknown. Verify both sides before trying again.",
+        ActivityState.Acknowledged => "Receipt only. Final state has not been confirmed.",
+        ActivityState.Blocked when entry.Kind == ActivityKind.Conflict => "Keep both versions and compare their contents.",
+        ActivityState.Blocked => "Operation blocked. Inspect the evidence before continuing.",
+        ActivityState.Failed => "Attempt failed. Check the timeline for the last confirmed state.",
+        ActivityState.Waiting => "Waiting for review or a required condition.",
+        _ => ""
+    };
+
     private void DescribeSelection()
     {
         static string Bytes(long? n) => n.HasValue ? $"{n:N0} B" : "—";
         var entry = Selected;
-        _detail.Text = entry == null ? "" : string.Join(Environment.NewLine,
+        _detail.Text = entry == null ? "" : string.Join(Environment.NewLine, new[]
+        {
             $"{entry.Time.LocalDateTime:G}   ·   {entry.Source}   ·   {entry.Backend}   ·   {entry.Kind} / {entry.State}",
             entry.Target == null ? entry.Path : $"{entry.Path} → {entry.Target}",
+            Guidance(entry),
+            entry.Reason ?? "",
             $"Size {Bytes(entry.Size)}   ·   Transferred {Bytes(entry.Transferred)}   ·   Released {Bytes(entry.Released)}",
-            $"Event {entry.EventId}   ·   Operation {entry.OperationId}   {entry.Reason}",
-            entry.Related == null ? "" : $"Related {entry.Related}");
-        var supported = ReviewedFolder == null ? entry?.Backend == "rclone" : entry?.Backend == "NativeContinuous";
-        _locate.Enabled = entry != null && supported && entry.Kind is not (ActivityKind.LocalDelete or ActivityKind.RemoteDelete)
-            && entry.State == ActivityState.Succeeded && !string.IsNullOrWhiteSpace(entry.Path);
+            $"Event {entry.EventId}   ·   Operation {entry.OperationId}",
+            entry.Related == null ? "" : $"Related {entry.Related}"
+        }.Where(line => line.Length > 0));
+        _locate.Enabled = LocationTarget(entry, ReviewedFolder != null) != null;
+    }
+
+    internal static string? LocationTarget(ActivityEvent? entry, bool lab)
+    {
+        if (entry is not { State: ActivityState.Succeeded } ||
+            entry.Backend != (lab ? "NativeContinuous" : "rclone")) return null;
+        var relative = entry.Kind switch
+        {
+            ActivityKind.Move or ActivityKind.Rename or ActivityKind.Conflict => entry.Target,
+            ActivityKind.LocalAdd or ActivityKind.Download or ActivityKind.Upload or ActivityKind.Adopt or
+                ActivityKind.Pin or ActivityKind.Unpin or ActivityKind.Release or ActivityKind.RemoteAdd => entry.Path,
+            _ => null
+        };
+        if (string.IsNullOrWhiteSpace(relative)) return null;
+        if (relative.EndsWith('/')) relative = relative[..^1];
+        foreach (var part in relative.Split('/'))
+            if (part.Length is 0 or > 255 || part.EndsWith(' ') || part.EndsWith('.') ||
+                part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return null;
+        return relative;
     }
 
     private async Task ShowLocationAsync()
@@ -305,16 +391,15 @@ public sealed class ActivityHistoryForm : Form
         if (Selected is not { } entry || !_locate.Enabled) return;
         try
         {
-            var relative = (entry.Target ?? entry.Path).TrimEnd('/');
             var lab = ReviewedFolder;
+            if (LocationTarget(entry, lab != null) is not { } relative) return;
             var local = lab == null ? _root : await lab() ?? throw new IOException();
             if (IsDisposed || Selected != entry) return;
+            if (local != _root) throw new IOException();
             if (!Path.IsPathFullyQualified(local) || local.StartsWith(@"\\", StringComparison.Ordinal)) throw new IOException();
             if (lab != null && (File.GetAttributes(local) & FileAttributes.ReparsePoint) != 0) throw new IOException();
             foreach (var part in relative.Split('/'))
             {
-                if (part.Length == 0 || part is "." or ".." || part.EndsWith(' ') || part.EndsWith('.') ||
-                    part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) throw new IOException();
                 local = Path.Combine(local, part);
                 if ((File.GetAttributes(local) & FileAttributes.ReparsePoint) != 0 &&
                     (lab != null || new FileInfo(local).LinkTarget != null)) throw new IOException();

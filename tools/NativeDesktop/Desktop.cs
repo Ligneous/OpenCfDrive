@@ -11,6 +11,9 @@ internal static class NativeDesktop
     [STAThread]
     private static int Main(string[] args)
     {
+#if SCOPED_RECALL
+        return RecallEntry.Run(args);
+#else
         try
         {
             if (args is ["--worker"]) return NativeWorker.Run().GetAwaiter().GetResult();
@@ -29,6 +32,7 @@ internal static class NativeDesktop
             return 0;
         }
         catch { return 1; }
+#endif
     }
 }
 
@@ -116,7 +120,7 @@ internal sealed class NativeSettings : Form
             grid.Controls.Add(c, 0, row);
         }
         Add(Theme.Heading("Koofr Native   /   Synthetic Lab", _title));
-        Add(Theme.Hint("Two folders on this PC. Use generated files only. No cloud account or rclone."));
+        Add(Theme.Hint("LabLocal ↔ LabRemote on this PC. Synthetic files only. No cloud writes or drive registration."));
         Add(Theme.ButtonRow(_scan, _review, _local, _remote));
         var card = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, BackColor = Theme.Card,
             Margin = new Padding(0, 8, 0, 0), Padding = new Padding(14, 9, 14, 9), ColumnCount = 1,
@@ -157,6 +161,7 @@ internal sealed class NativeSettings : Form
         {
             if (op == "settings") Restore();
             else if (op == "history") History();
+            else if (op == "review") History(review: true);
             else Run(op);
         }, entry => History(entry));
         _tray = new NotifyIcon { Text = "OpenCfDrive Native Lab", Icon = _icons.For(DriveIndicator.Paused),
@@ -170,6 +175,7 @@ internal sealed class NativeSettings : Form
         var menu = _tray.ContextMenuStrip.Items;
         menu.Add("Open folder", null, (_, _) => Run("local"));
         menu.Add("All activity", null, (_, _) => History());
+        menu.Add("Review issues", null, (_, _) => History(review: true));
         var pauseItem = menu.Add("Pause", null, (_, _) => Run(IsPaused ? "resume" : "pause"));
         _tray.ContextMenuStrip.Opening += (_, _) =>
         {
@@ -225,18 +231,22 @@ internal sealed class NativeSettings : Form
         first[3].Width = Math.Max(LogicalToDeviceUnits(160), _recent.ClientSize.Width - first[0].Width - first[1].Width - first[2].Width - 8);
     }
 
-    private bool IsPaused => _snapshot?.Paused == true || _status.Text.StartsWith("Paused by you", StringComparison.Ordinal);
+    private bool IsPaused => _link != null && !NativeActivityPanel.NeedsAttention(_status.Text, _snapshot) &&
+        (_snapshot?.Paused == true || _status.Text.StartsWith("Paused by you", StringComparison.Ordinal));
 
     private void Restore() { Show(); WindowState = FormWindowState.Normal; Activate(); }
 
-    private void History(ActivityEvent? entry = null)
+    private void History(ActivityEvent? entry = null, bool review = false)
     {
         if (!File.Exists(NativeWorker.History)) { _status.Text = "Start the worker to initialize history"; return; }
         if (_history == null || _history.IsDisposed)
             _history = new ActivityHistoryForm(NativeWorker.History, NativeWorker.LocalPath) { ReviewedFolder = LocateAsync };
         _history.Show();
+        if (_history.WindowState == FormWindowState.Minimized) _history.WindowState = FormWindowState.Normal;
         _history.Activate();
         if (entry != null) _ = _history.ShowOperationAsync(entry);
+        else if (review) _ = _history.ShowReviewAsync();
+        else _ = _history.ShowAllAsync();
     }
 
     private async Task<string?> LocateAsync()
@@ -256,9 +266,9 @@ internal sealed class NativeSettings : Form
         if (_exiting) return;
         var message = _status.Text;
         var p = _snapshot;
-        var blocked = p?.Blocked == true || message.StartsWith("Blocked") || message.StartsWith("Paused") && !IsPaused;
-        var moving = p is { Active: true } && !blocked && !IsPaused;
         var on = _link != null;
+        var blocked = NativeActivityPanel.NeedsAttention(message, p);
+        var moving = on && p is { Active: true } && !blocked && !IsPaused;
         _tray.Icon = _icons.For(!on ? DriveIndicator.Paused : blocked ? DriveIndicator.Problem :
             IsPaused ? DriveIndicator.Paused : moving || _busy ? DriveIndicator.Syncing :
             !_reviewed ? DriveIndicator.NotSetUp : p?.Remaining > 0 ? DriveIndicator.Warning : DriveIndicator.UpToDate);
@@ -281,11 +291,11 @@ internal sealed class NativeSettings : Form
             _tips.SetToolTip(_current, p.Path);
             _progress.Value = p.Size > 0 ? (int)Math.Clamp((double)p.Done / p.Size * _progress.Maximum, 0, _progress.Maximum) : 0;
         }
-        var summary = NativeActivityPanel.BatchSummary(p);
+        var summary = on && !blocked && !IsPaused ? NativeActivityPanel.BatchSummary(p) : "";
         _batch.Text = moving && p != null ? $"{MainForm.FormatBytes(p.Done)} of {MainForm.FormatBytes(p.Size)}" +
             (p.Speed > 0 ? $"  ·  {MainForm.FormatBytes(p.Speed)}/s" : "") + Environment.NewLine + summary :
             summary.Length > 0 ? summary :
-            blocked ? "Keep both copies and check All activity before continuing." :
+            blocked ? "Keep both copies. Use Review issues in the tray menu before continuing." :
             !on ? "Start the worker to review the sample catalog." :
             IsPaused ? "Pending items are retained. Resume to continue." :
             _reviewed ? "Changes in the two lab folders are monitored automatically." :
@@ -350,6 +360,7 @@ internal sealed class NativeSettings : Form
             }
         }
         finally { _recent.EndUpdate(); }
+        _history?.NotifyChanges();
         RefreshPanel();
     }
 
@@ -494,7 +505,7 @@ internal sealed class NativePlan : Form
         body.Controls.Add(files);
         body.Controls.Add(Theme.Heading("Start the isolated lab", _heading));
         body.Controls.Add(Theme.Text("Recheck these samples without uploading or downloading them. This rehearsal does not convert files or register a drive."));
-        body.Controls.Add(Theme.Text("Then watch LabLocal and LabRemote on this PC. Changes in either folder can affect the other. Use only synthetic files. Approval ends when the worker stops."));
+        body.Controls.Add(Theme.Text("Changes in LabLocal and LabRemote on this PC can affect both folders. Only use synthetic files. Approval ends when the worker stops."));
         var cancel = Theme.Button("Cancel");
         cancel.DialogResult = DialogResult.Cancel;
         var confirm = Theme.Button("Verify and start lab");

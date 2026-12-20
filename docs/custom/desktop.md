@@ -41,3 +41,18 @@ The hosted verifier and conversion command are absent from the desktop package. 
 The joint baseline initially failed SFTP setup in S04. The unchanged job passed on a single rerun. On `c2201c0`, the concurrent status test returned 14 nulls among 20 requests. In an isolated four-worker process, starting the listener just after a burst left no workers available for the listener or timeout callbacks. Serializing only status connection attempts per pipe let all 20 complete under the same injection. This identifies a reproducible starvation mechanism, but the original runner had no scheduling trace. Keep the original timeout and assertions, and check cancellation and a second independent pipe.
 
 The first hosted run on 30e037d caught a transfer state compatibility regression when the server refused verification after receiving an upload. Preserve the original completion assertion for transport and check the independent pending verification in history and in the tray after reopen. Cloud SFTP S18 also failed. The initial unseen folder request timed out offline. The service reported connectivity restored, but the recorder saw no second listing for that folder before the existing deadline. This does not identify the cause or establish that a later pass resolves it. Keep the original request and time budgets.
+# Resident continuation
+
+The portable synthetic desktop uses a fresh .19 workspace. The shared core owns
+the two-folder reconciler. Only the hosted build requests a resident continuation
+after a complete synthetic handoff. The local side remains the adopted CFAPI
+root. The synthetic peer starts with the same bytes as the immutable catalog.
+The experiment retires the read connection before editing that generation.
+Rebinding callbacks to subsequent mutable versions remains open. The ordinary
+desktop cannot register a root or use the separate scoped recall build.
+
+Keep the original activation seal, root handles and queue receipts. Preserve
+unresolved activity and version evidence independently of any future display
+retention setting. Recovery needs before and after identity, path lineage,
+content references and explicit coverage gaps, including external changes.
+History alone does not prove recoverability.

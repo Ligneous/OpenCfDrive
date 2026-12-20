@@ -10,6 +10,15 @@ internal sealed record ContinuousState(Dictionary<string, string> Files, Diction
 
 public sealed partial class SqliteMetadataStore
 {
+    // Reopening an existing journal for a reviewed lab plan is distinct
+    // from initializing a new drive. Never create or repair missing state.
+    internal static SqliteMetadataStore ReopenAdoptedLab(string path, string generation)
+    {
+        if (!Guid.TryParseExact(generation, "N", out _) || VerifyGeneration(path) != generation ||
+            !HasAdoption(path)) throw ChangedPlan();
+        return new SqliteMetadataStore(path) { ExpectedGeneration = generation };
+    }
+
     internal const string ContinuousBackend = "NativeContinuous";
 
     // The disposable desktop has a separate schema. Losing either table is

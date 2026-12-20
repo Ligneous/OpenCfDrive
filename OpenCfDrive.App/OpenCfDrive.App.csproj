@@ -44,12 +44,19 @@
   <ItemGroup Condition="'$(NativeDesktopLab)' == 'true' and '$(AdoptionLab)' == 'true'">
     <Compile Include="../tools/NativeDesktop/Desktop.cs;../tools/NativeDesktop/Worker.cs;../tools/NativeDesktop/SyntheticWriter.cs" />
     <Compile Include="../tools/NativeDesktop/SyntheticPair.cs" />
-    <Compile Include="../tools/NativeDesktop/ContinuousSync.cs;../tools/NativeDesktop/ContinuousFiles.cs" />
     <ProjectReference Include="../OpenCfDrive.Service/OpenCfDrive.Service.csproj" />
   </ItemGroup>
   <PropertyGroup Condition="'$(HostedNative)' == 'true'">
     <DefineConstants>$(DefineConstants);HOSTED_NATIVE</DefineConstants>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(ScopedRecall)' == 'true' and '$(NativeDesktopLab)' == 'true' and '$(HostedNative)' != 'true'">
+    <DefineConstants>$(DefineConstants);SCOPED_RECALL</DefineConstants>
+    <OutputType>Exe</OutputType>
+    <DisableWinExeOutputInference>true</DisableWinExeOutputInference>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(ScopedRecall)' == 'true' and '$(NativeDesktopLab)' == 'true' and '$(HostedNative)' != 'true'">
+    <Compile Include="../tools/NativeDesktop/RecallEntry.cs;../tools/NativeDesktop/ScopedRecall.cs" />
+  </ItemGroup>
   <ItemGroup Condition="'$(NativeDesktopLab)' == 'true' and '$(HostedNative)' == 'true'">
     <Compile Include="../tools/NativeDesktop/Hosted*.cs" />
   </ItemGroup>

@@ -19,6 +19,38 @@ public sealed class ActivityHistoryTests : IDisposable
     public void Dispose() => SqliteMetadataStore.Delete(_path);
 
     [Fact]
+    public void ReviewTracksLatestEvidenceByScopeAndRetainsTheFullTimeline()
+    {
+        foreach (var state in new[] { ActivityState.Unknown, ActivityState.Succeeded })
+            _store.RecordActivity("shared", "synthetic", "first", ActivityKind.Upload, state, "photo.jpg");
+        _store.RecordActivity("shared", "synthetic", "second", ActivityKind.Upload, ActivityState.Unknown, "photo.jpg");
+        _store.RecordActivity("shared", "other", "second", ActivityKind.Conflict, ActivityState.Blocked, "photo.jpg");
+        var page = Assert.Single(_store.Activities(1, reviewOnly: true, latestOnly: true));
+        Assert.Equal(ActivityState.Blocked, page.State);
+        var next = Assert.Single(_store.Activities(after: page, reviewOnly: true, latestOnly: true));
+        Assert.Equal("second", next.Scope);
+        Assert.Equal(ActivityState.Unknown, next.State);
+        Assert.Equal(3, _store.Activities(reviewOnly: true).Count);
+        Assert.Equal(4, _store.Activities().Count);
+    }
+
+    [Fact]
+    public void LocationUsesTheConfirmedMoveTargetAndRejectsUnsafeOrUnresolvedEvents()
+    {
+        _store.RecordActivity("move", "NativeContinuous", "sample", ActivityKind.Move, ActivityState.Succeeded,
+            "before.txt", "new/after.txt");
+        var entry = Assert.Single(_store.Activities());
+        Assert.Equal("new/after.txt", ActivityHistoryForm.LocationTarget(entry, lab: true));
+        Assert.Null(ActivityHistoryForm.LocationTarget(entry, lab: false));
+        foreach (var path in new[] { null, "../sibling", "/absolute", "folder//a", "folder./a", "file:stream", @"..\a" })
+            Assert.Null(ActivityHistoryForm.LocationTarget(entry with { Target = path }, lab: true));
+        foreach (var state in Enum.GetValues<ActivityState>().Except([ActivityState.Succeeded]))
+            Assert.Null(ActivityHistoryForm.LocationTarget(entry with { State = state }, lab: true));
+        foreach (var kind in new[] { ActivityKind.RemoteDelete, ActivityKind.LocalDelete, ActivityKind.Review })
+            Assert.Null(ActivityHistoryForm.LocationTarget(entry with { Kind = kind }, lab: true));
+    }
+
+    [Fact]
     public void SearchFindsLiteralPathsAndMoveTargetsWithoutRevivingQueuedVersions()
     {
         const string source = "\u6848\u4f8b/5%_01.txt";

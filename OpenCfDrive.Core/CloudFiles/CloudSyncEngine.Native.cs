@@ -1,0 +1,161 @@
+#if ADOPTION_FIXTURE
+using Microsoft.Win32.SafeHandles;
+using OpenCfDrive.Core.Backends;
+using OpenCfDrive.Core.Migration;
+using OpenCfDrive.Core.Storage;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using Node = OpenCfDrive.Core.CloudFiles.ContinuousFiles.Node;
+
+namespace OpenCfDrive.Core.CloudFiles;
+
+public sealed partial class CloudSyncEngine
+{
+    // There is no provider autodetection. Legacy drives continue to use
+    // their existing constructor. The experiment never creates an RC client.
+    internal static ContinuousSync OpenNativeLab(SqliteMetadataStore store, ICloudBackend backend,
+        Action request, NativeAdmission? admission = null)
+    {
+        if (backend is not NativeKoofrBackend || backend.Identity is not
+            { Provider: Provider.KoofrNative, VerifiedAccount: true } id ||
+            backend.Features.Ranges != RangeSupport.ExactPartialResponse ||
+            !store.BindScope(id.ScopeDigest) || !store.StillCurrent(store.ExpectedGeneration) ||
+            (admission == null && SqliteMetadataStore.HasAdoption(store.DbPath)) ||
+            admission != null && !admission.Matches(store, backend))
+            throw new IOException("Native scope unavailable.");
+        return new ContinuousSync(store, id.ScopeDigest, request, admission);
+    }
+}
+
+// A bounded resident-only continuation of a complete synthetic handoff.
+// Incoming replacements of adopted items still require independent review.
+internal sealed class NativeAdmission
+{
+    private readonly SqliteMetadataStore _store;
+    private readonly ICloudBackend _backend;
+    private readonly BackendIdentity _identity;
+    private readonly Dictionary<string, FileRecord> _rows;
+    private readonly string _root, _approval;
+    private readonly FileStream _lease;
+    private readonly EventWaitHandle _ownership;
+    private string? _binding;
+    internal bool Initial { get; private set; }
+
+    private NativeAdmission(SqliteMetadataStore store, ICloudBackend backend, string approval,
+        FileStream lease, EventWaitHandle ownership, bool initial)
+    {
+        _store = store;
+        _backend = backend;
+        _identity = backend.Identity;
+        _root = Path.Combine(Path.GetDirectoryName(store.DbPath)!, "LabLocal");
+        _approval = approval;
+        _lease = lease;
+        _ownership = ownership;
+        Initial = initial;
+        _rows = store.GetAll().ToDictionary(r => r.RemotePath, StringComparer.Ordinal);
+        if (store.ExpectedGeneration == null || _rows.Count is 0 or > 128 || _rows.Values.Any(row =>
+            row.IsDirectory || !row.IsPlaceholder || !row.InSync || row.FileIdentity != row.RemotePath ||
+            !MigrationPreflight.ValidName(row.RemotePath) || row.LocalPath != Path.Combine(_root, row.RemotePath)))
+            throw new IOException();
+    }
+
+    internal static async Task<NativeAdmission> ReviewAsync(SqliteMetadataStore store, ICloudBackend backend,
+        string approval, IAdoptionTarget target, FileStream lease, EventWaitHandle ownership,
+        bool initial, CancellationToken token)
+    {
+        if (backend is not NativeKoofrBackend || await backend.CheckAsync(token) != ConnectionState.Ready ||
+            backend.Identity.ScopeDigest != target.Scope || store.PendingHold() != null ||
+            !store.StillCurrent(store.ExpectedGeneration)) throw new IOException();
+        var bound = new NativeAdmission(store, backend, approval, lease, ownership, initial);
+        if (initial) await store.CheckHandoffAsync(bound._root, approval, target, lease, token);
+        return bound;
+    }
+
+    internal bool Matches(SqliteMetadataStore store, ICloudBackend backend) =>
+        store == _store && backend == _backend && backend.Identity == _identity;
+
+    internal void Bind(string roots)
+    {
+        _binding = SqliteMetadataStore.Evidence(new { _identity, roots, _store.ExpectedGeneration,
+            Files = _rows.Values.OrderBy(x => x.RemotePath, StringComparer.Ordinal)
+                .Select(x => new { x.FileId, x.FileIdentity, x.RemotePath }).ToArray() });
+        Verify(default);
+    }
+
+    internal void Verify(CancellationToken token)
+    {
+        if (_binding == null || _lease.SafeFileHandle.IsClosed || _ownership.SafeWaitHandle.IsClosed ||
+            !_store.StillCurrent(_store.ExpectedGeneration) || _identity != _backend.Identity ||
+            !SyncRootRegistrar.IsSyncRoot(_root) || _store.PendingHold() != null)
+            throw new IOException();
+        if (!Initial) _store.CheckActivation(_root, _approval, _identity.ScopeDigest, _binding, false, token);
+    }
+
+    internal void Activate(CancellationToken token)
+    {
+        if (!Initial) return;
+        Verify(token);
+        _store.CheckActivation(_root, _approval, _identity.ScopeDigest, _binding!, true, token);
+        Initial = false;
+    }
+
+    internal bool Contains(string key) => _rows.ContainsKey(key);
+    internal void RequireAll(Dictionary<string, Node> side)
+    {
+        if (_rows.Keys.Any(key => !side.ContainsKey(key))) throw new IOException();
+    }
+
+    internal void ValidateInitial(Dictionary<string, Node> local, Dictionary<string, Node> remote)
+    {
+        if (!Initial) return;
+        if (local.Count != _rows.Count || remote.Count != local.Count ||
+            local.Any(p => !remote.TryGetValue(p.Key, out var other) || !p.Value.SameBytes(other)))
+            throw new IOException();
+    }
+
+    [DllImport("cldapi.dll", ExactSpelling = true)]
+    private static extern int CfGetPlaceholderInfo(SafeFileHandle file, int infoClass,
+        [Out] byte[] buffer, uint length, out uint returned);
+
+    internal SafeFileHandle LockResident(string key, LocalInventory.Stamp? expected = null)
+    {
+        var row = _rows[key];
+        using var held = LocalInventory.Open(row.LocalPath, false);
+        var stamp = LocalInventory.InspectResident(held, row.FileId);
+        if (stamp.Size > 128L << 20 || expected != null && stamp != expected ||
+            new CloudPlaceholderService().QueryState(row.LocalPath) is not
+                { Exists: true, IsPlaceholder: true, Partial: false } state || state.FileId != row.FileId ||
+            (Initial && !state.InSync)) throw new IOException();
+        var identity = CloudPlaceholderService.BuildFileIdentity(key);
+        var info = new byte[8192];
+        if (CfGetPlaceholderInfo(held, 0, info, (uint)info.Length, out var count) < 0 ||
+            count < 28 + identity.Length || BitConverter.ToInt64(info, 8) != row.FileId ||
+            BitConverter.ToInt32(info, 24) != identity.Length ||
+            !info.AsSpan(28, identity.Length).SequenceEqual(identity)) throw new IOException();
+        var file = File.OpenHandle(row.LocalPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        try
+        {
+            if (LocalInventory.InspectResident(file, row.FileId) != stamp) throw new IOException();
+            return file;
+        }
+        catch { file.Dispose(); throw; }
+    }
+
+    internal async Task<Node> ReadResident(string key, CancellationToken token)
+    {
+        using var handle = LockResident(key);
+        var row = _rows[key];
+        var stamp = LocalInventory.InspectResident(handle, row.FileId);
+        using var file = new FileStream(handle, FileAccess.Read);
+        var hash = "sha256:" + Convert.ToHexStringLower(await SHA256.HashDataAsync(file, token));
+        if (Initial)
+        {
+            file.Position = 0;
+            var digest = "md5:" + Convert.ToHexStringLower(await MD5.HashDataAsync(file, token));
+            if (row.Size != stamp.Size || row.Hash != digest ||
+                row.LocalWriteUtc?.ToFileTimeUtc() != stamp.WriteTime) throw new IOException();
+        }
+        return LocalInventory.InspectResident(handle, row.FileId) == stamp ? new(stamp, hash) : throw new IOException();
+    }
+}
+#endif

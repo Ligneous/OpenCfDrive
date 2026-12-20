@@ -205,14 +205,17 @@ internal static partial class Vault
         return exit;
     }
 
-    private static async Task<(string Output, int Exit)> Exchange(string file, string mode, Scope bound, string digest)
+    private static async Task<(string Output, int Exit)> Exchange(string file, string mode, Scope? bound, string digest,
+        Process? parent = null, string? credentialPin = null)
     {
+        if (bound == null && (mode != "--offline-provider" || parent == null)) throw new InvalidOperationException();
         var start = new ProcessStartInfo(file, mode)
         {
             WorkingDirectory = AppContext.BaseDirectory,
             UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardInput = true, RedirectStandardError = true, RedirectStandardOutput = true,
-            StandardInputEncoding = new UTF8Encoding(false, true)
+            StandardInputEncoding = new UTF8Encoding(false, true),
+            StandardOutputEncoding = new UTF8Encoding(false, true)
         };
         start.Environment.Clear();
         start.Environment["SystemRoot"] = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
@@ -222,40 +225,45 @@ internal static partial class Vault
         using var child = Process.Start(start) ?? throw new InvalidOperationException();
         try
         {
-            var password = Open(PasswordPath, Entropy(bound));
-            var data = new byte[4096];
-            try
+            if (bound == null) child.StandardInput.Close();
+            else
             {
-                using var wire = new MemoryStream(data, writable: true);
-                using var json = new Utf8JsonWriter(wire);
-                json.WriteStartObject();
-                json.WriteString("user", bound.user);
-                json.WriteString("mount", bound.mount);
-                json.WriteString("email", bound.email);
-                json.WriteString("root", bound.root);
-                json.WriteString("scope", digest);
-                json.WriteString("password"u8, password.AsSpan());
-                json.WriteEndObject();
-                json.Flush();
-                if (Stopped()) throw new InvalidOperationException();
-                await child.StandardInput.BaseStream.WriteAsync(data.AsMemory(0, checked((int)wire.Position)), token);
-                child.StandardInput.Close();
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(password);
-                CryptographicOperations.ZeroMemory(data);
+                using var held = credentialPin == null ? null : OpenImage(credentialPin, PasswordPath);
+                var password = Open(PasswordPath, Entropy(bound));
+                var data = new byte[4096];
+                try
+                {
+                    using var wire = new MemoryStream(data, writable: true);
+                    using var json = new Utf8JsonWriter(wire);
+                    json.WriteStartObject();
+                    json.WriteString("user", bound.user);
+                    json.WriteString("mount", bound.mount);
+                    json.WriteString("email", bound.email);
+                    json.WriteString("root", bound.root);
+                    json.WriteString("scope", digest);
+                    json.WriteString("password"u8, password.AsSpan());
+                    json.WriteEndObject();
+                    json.Flush();
+                    if (Stopped() || parent?.HasExited == true) throw new InvalidOperationException();
+                    await child.StandardInput.BaseStream.WriteAsync(data.AsMemory(0, checked((int)wire.Position)), token);
+                    child.StandardInput.Close();
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(password);
+                    CryptographicOperations.ZeroMemory(data);
+                }
             }
             var errors = child.StandardError.BaseStream.CopyToAsync(Stream.Null, token);
             var output = child.StandardOutput.ReadToEndAsync(token);
             while (!child.HasExited)
             {
-                if (Stopped()) throw new InvalidOperationException();
+                if (parent?.HasExited == true || bound != null && Stopped()) throw new InvalidOperationException();
                 await Task.Delay(150, token);
             }
             await errors;
-            var line = (await output).TrimEnd('\n', '\r');
-            return (line, child.ExitCode);
+            var line = await output;
+            return (parent == null ? line.TrimEnd('\n', '\r') : line, child.ExitCode);
         }
         finally
         {
@@ -297,6 +305,7 @@ internal static partial class Vault
         var next = pending.Settle(ok,0).Reserve(11);
         if (next.Audit.Length != 1 || next.Reservations.Length != 2) throw new Exception();
         CheckRange(start, Refuse);
+        CheckProvider(start, Refuse);
         Console.WriteLine("Offline protection, state transitions, audit and budgets passed.");
     }
 
@@ -306,6 +315,7 @@ internal static partial class Vault
         try
         {
             if (args is ["--check"]) { Check(); return 0; }
+            if (args is ["--provide-fixture"]) return Provide(null).GetAwaiter().GetResult();
             if (args.Length == 0) { Console.WriteLine("Offline. No collector started."); return 0; }
             if (Directory.CreateDirectory(Home).Attributes.HasFlag(FileAttributes.ReparsePoint) ||
                 Directory.EnumerateFileSystemEntries(Home).Any(f => File.GetAttributes(f).HasFlag(FileAttributes.ReparsePoint)))
@@ -316,6 +326,8 @@ internal static partial class Vault
             if (args is ["--stop"]) { Stop(false); return 0; }
             if (args is ["--forget"]) { Stop(true); return 0; }
             if (pin == null || !Regex.IsMatch(pin, "^[a-f0-9]{64}$")) throw new InvalidOperationException();
+            if (args is ["--prepare-provider"]) { PrepareProvider(pin); return 0; }
+            if (args is ["--provide"]) return Provide(pin).GetAwaiter().GetResult();
             if (args is ["--prepare-range" or "--probe" or "--series"])
                 return RangeCommand(pin, args[0]).GetAwaiter().GetResult();
             if (args is ["--prepare"]) { Prepare(pin); return 0; }
@@ -332,7 +344,9 @@ internal static partial class Vault
         }
         catch
         {
-            Console.WriteLine("Local protection stopped. No automatic retry.");
+            if (args is ["--provide" or "--provide-fixture"])
+                Console.Error.WriteLine("Local protection stopped. No automatic retry.");
+            else Console.WriteLine("Local protection stopped. No automatic retry.");
             return 3;
         }
     }

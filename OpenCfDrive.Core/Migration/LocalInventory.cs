@@ -154,8 +154,23 @@ internal sealed class LocalInventory : IDisposable
     }
 
     internal static Stamp Inspect(SafeFileHandle handle, bool directory)
+        => InspectHandle(handle, directory, false);
+
+#if ADOPTION_FIXTURE
+    // Only for already admitted identities. Never used by inventory discovery.
+    internal static Stamp InspectResident(SafeFileHandle handle, long expectedId)
     {
-        if (!GetFileInformationByHandle(handle, out var info) || !Safe(info.Attributes) ||
+        var stamp = InspectHandle(handle, false, true);
+        if (expectedId == 0 || unchecked((long)stamp.Id) != expectedId) throw new IOException();
+        return stamp;
+    }
+#endif
+
+    private static Stamp InspectHandle(SafeFileHandle handle, bool directory, bool resident)
+    {
+        if (!GetFileInformationByHandle(handle, out var info) ||
+            (resident && !info.Attributes.HasFlag(FileAttributes.ReparsePoint)) ||
+            !Safe(resident ? info.Attributes & ~FileAttributes.ReparsePoint : info.Attributes) ||
             info.Attributes.HasFlag(FileAttributes.Directory) != directory || (!directory && info.Links != 1))
             throw new IOException("Unsafe or inaccessible item.");
         static long Time(FILETIME t) => ((long)t.dwHighDateTime << 32) | (uint)t.dwLowDateTime;

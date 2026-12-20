@@ -31,6 +31,7 @@ func (g grant) rangeSeal(image, plan string) string {
 type rangeReport struct {
 	outcome
 	content, received, status int
+	payload                   []byte
 }
 
 func (r rangeReport) print(w io.Writer) {
@@ -46,6 +47,8 @@ type sampleRead struct {
 
 func rangePlan(plan string) ([]int, []sampleRead) {
 	switch plan {
+	case "provide":
+		return []int{0, 1, 2, 4, 4, 5}, []sampleRead{{"original", 0, 9, true}}
 	case "probe":
 		return []int{0, 1, 2, 4, 4, 5}, []sampleRead{{"original", 1, 2, false}}
 	case "series":
@@ -141,6 +144,9 @@ func (part sampleRead) consume(res *http.Response, o *rangeReport) string {
 		if fmt.Sprintf("%x", md5.Sum(data)) != entry.Hash {
 			return "body"
 		}
+		if part.name == "original" {
+			o.payload = bytes.Clone(data)
+		}
 	}
 	return ""
 }
@@ -184,7 +190,28 @@ func runRanges(ctx context.Context, g grant, plan string, tr http.RoundTripper) 
 	if r.result == "ok" && r.content != len(parts) {
 		r.result = "protocol"
 	}
+	// Never release bytes before both trailing metadata checks have passed.
+	if plan != "provide" || r.result != "ok" {
+		clear(r.payload)
+		r.payload = nil
+	}
 	return r
+}
+
+func pipeOutput() bool {
+	st, err := os.Stdout.Stat()
+	return err == nil && st.Mode()&os.ModeNamedPipe != 0
+}
+
+// The first line is the only audit record. A private second frame carries
+// the validated original to the controller. Never log the second frame.
+func (r rangeReport) emit(w io.Writer) {
+	r.print(w)
+	if r.result == "ok" && r.calls == 6 && r.content == 1 && r.status == 200 &&
+		r.received == 9 && bytes.Equal(r.payload, []byte("fixture-a")) {
+		_, _ = w.Write(r.payload)
+	}
+	clear(r.payload)
 }
 
 func rangeEntry(args []string) rangeReport {
@@ -200,7 +227,21 @@ func rangeEntry(args []string) rangeReport {
 		return runRanges(ctx, g, "series", &rangeFixture{})
 	}
 	refused := rangeReport{outcome: blank()}
-	if len(args) != 1 || (args[0] != "--authorized-probe" && args[0] != "--authorized-series") {
+	if len(args) != 1 {
+		return refused
+	}
+	switch args[0] {
+	case "--offline-provider":
+		if !pipeOutput() {
+			return refused
+		}
+		return runRanges(ctx, grant{scope{"sample", "native", "/ocfd-lab-" + strings.Repeat("a", 32)}, "fixture.invalid", "sample"}, "provide", &rangeFixture{})
+	case "--authorized-provide":
+		if !pipeOutput() {
+			return refused
+		}
+	case "--authorized-probe", "--authorized-series":
+	default:
 		return refused
 	}
 	plan := strings.TrimPrefix(args[0], "--authorized-")
@@ -223,7 +264,7 @@ func main() {
 		if recover() != nil {
 			r = rangeReport{outcome: blank()}
 		}
-		r.print(os.Stdout)
+		r.emit(os.Stdout)
 		if r.result != "ok" {
 			os.Exit(1)
 		}

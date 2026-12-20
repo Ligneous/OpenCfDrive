@@ -79,8 +79,10 @@ internal sealed class TrayFlyout : Form
         if (_all == null || _all.IsDisposed)
             _all = new ActivityHistoryForm(SyncStatePaths.DatabasePath(_root), _root);
         _all.Show();
+        if (_all.WindowState == FormWindowState.Minimized) _all.WindowState = FormWindowState.Normal;
         _all.Activate();
         if (selected != null) _ = _all.ShowOperationAsync(selected);
+        else _ = _all.ShowAllAsync();
     }
 
     public void ShowSnapshot(DriveSnapshot snapshot)
@@ -435,6 +437,7 @@ internal sealed class GlyphButton : Button
 internal sealed class TransferListBox : ListBox
 {
     private readonly FileIcons _icons = new();
+    private readonly ToolTip _paths = new() { AutoPopDelay = 15000, ShowAlways = true };
     private int _hot = -1;
     private int _measuredWidth = -1;
 
@@ -459,7 +462,7 @@ internal sealed class TransferListBox : ListBox
     {
         // What a screen reader says.
         public override string ToString() =>
-            $"{Transfer.Name}, {Describe(Transfer, DateTimeOffset.Now)}{(NoteOf(this, DateTimeOffset.Now) is { } note ? $" {note}." : "")}";
+            $"{Transfer.Path}, {Describe(Transfer, DateTimeOffset.Now)}{(NoteOf(this, DateTimeOffset.Now) is { } note ? $" {note}." : "")}";
     }
 
     internal IEnumerable<Row> Rows => Items.Cast<Row>();
@@ -506,6 +509,7 @@ internal sealed class TransferListBox : ListBox
                 var before = (Row)Items[i]!;
                 if (before != rows[i])
                 {
+                    if (_hot == i && before.Transfer.Path != rows[i].Transfer.Path) SetHot(-1);
                     SetQuietly(i, rows[i]);
                 }
 
@@ -515,6 +519,7 @@ internal sealed class TransferListBox : ListBox
             return;
         }
 
+        SetHot(-1);
         var top = TopIndex;
         BeginUpdate();
         _measuredWidth = Width;
@@ -562,6 +567,7 @@ internal sealed class TransferListBox : ListBox
                     ActivityKind.LocalDelete => "Removed locally",
                     ActivityKind.Upload => "Uploaded",
                     ActivityKind.Download => "Downloaded",
+                    ActivityKind.RemoteAdd when e.Backend == "NativeContinuous" => "Created in LabRemote",
                     ActivityKind.RemoteAdd => "Created in the cloud",
                     ActivityKind.LocalAdd => "Created locally",
                     ActivityKind.RemoteDelete => "Remote removal verified",
@@ -576,6 +582,7 @@ internal sealed class TransferListBox : ListBox
                 },
                 ActivityState.Acknowledged when e.Kind == ActivityKind.RemoteDelete => "Removal request acknowledged",
                 ActivityState.Acknowledged => $"{e.Kind} request acknowledged",
+                ActivityState.Blocked when e.Kind == ActivityKind.Conflict => "Conflict · Compare both copies",
                 ActivityState.Unknown => $"{e.Kind} · Unknown result. Review activity",
                 _ => $"{e.Kind} · {e.State}  {e.Reason}".TrimEnd()
             };
@@ -876,6 +883,10 @@ internal sealed class TransferListBox : ListBox
         }
 
         _hot = index;
+        var path = index >= 0 && index < Items.Count && Items[index] is Row row
+            ? row.Transfer.Activity is { Target: { } target } e ? $"{e.Path} → {target}" : row.Transfer.Path
+            : "";
+        _paths.SetToolTip(this, path);
         Cursor = index >= 0 ? Cursors.Hand : Cursors.Default;
     }
 
@@ -918,6 +929,7 @@ internal sealed class TransferListBox : ListBox
         if (disposing)
         {
             _icons.Dispose();
+            _paths.Dispose();
         }
 
         base.Dispose(disposing);

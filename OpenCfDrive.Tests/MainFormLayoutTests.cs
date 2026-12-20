@@ -55,7 +55,32 @@ public sealed class MainFormLayoutTests
         panel.Display("Paused by you", [queued], true, false, new("Paused by you", Paused: true), true);
         Assert.True(Find("Resume").Enabled);
         Assert.False(Find("Folder").Enabled);
+        foreach (var (message, connected) in new[] { ("Worker stopped", false), ("Blocked • Check history", true) })
+        {
+            panel.Display(message, [queued], connected, false, active, true);
+            Assert.False(Descendants(panel).OfType<ProgressBar>().Single().Visible);
+            Assert.False(Find("Cancel").Visible);
+            Assert.DoesNotContain(Descendants(panel).OfType<Label>(), l => l.Text.Contains("~4 s"));
+            Assert.True(Find(connected ? "Review issues" : "Start").Enabled);
+            Assert.Contains("Queued", list.Items[0]!.ToString());
+        }
     });
+
+    [Theory]
+    [InlineData(-1920, 0, 1920, 1080, 17)]
+    [InlineData(0, -720, 1024, 720, 32)]
+    [InlineData(1536, 0, 640, 480, 43)]
+    public void NativePanelBoundsFitTheSelectedDisplay(int left, int top, int width, int height, int line)
+    {
+        var area = new Rectangle(left, top, width, height);
+        foreach (var x in new[] { left - 1, left + width / 2, area.Right + 1 })
+        foreach (var y in new[] { top - 1, area.Bottom + 1 })
+        {
+            var panel = NativeActivityPanel.PanelBounds(area, new(x, y), line, 12);
+            Assert.True(area.Contains(panel));
+            Assert.Equal(y < top ? top + 12 : area.Bottom - panel.Height - 12, panel.Top);
+        }
+    }
 
     /// <summary>Each state, light and dark.</summary>
     public static TheoryData<string, bool> StatesLightAndDark
@@ -158,6 +183,19 @@ public sealed class MainFormLayoutTests
             controls.OfType<CheckBox>().Single(c => c.Text == "Show every event").Checked = true;
             Find("Refresh").PerformClick();
             WaitFor(8);
+            _ = form.ShowReviewAsync();
+            WaitFor(2);
+            Assert.Equal("Unknown", grid.Rows[0].Cells[2].Value);
+            Assert.Equal("Acknowledged", grid.Rows[1].Cells[2].Value);
+            Assert.Contains("Result unknown", controls.OfType<TextBox>().Single(b => b.AccessibleName == "Selected event").Text);
+            Assert.False(Find("Show in folder").Enabled);
+            SaveEvent("5", ActivityKind.RemoteDelete, ActivityState.Succeeded, "Draft.txt");
+            Find("Refresh").PerformClick();
+            WaitFor(1);
+            _ = form.ShowAllAsync();
+            WaitFor(6);
+            Assert.Equal("Succeeded", grid.Rows[0].Cells[2].Value);
+            Assert.False(Find("Show in folder").Enabled);
         }
         finally
         {
@@ -204,6 +242,13 @@ public sealed class MainFormLayoutTests
             WaitForPage(2);
             Assert.False(ButtonNamed("Next").Enabled);
             Assert.True(ButtonNamed("Previous").Enabled, string.Join(" ", Descendants(history).OfType<Label>().Select(label => label.Text)));
+            grid.CurrentCell = grid.Rows[1].Cells[0];
+            ButtonNamed("Timeline").PerformClick();
+            WaitForPage(1);
+            ButtonNamed("Back to results").PerformClick();
+            WaitForPage(2);
+            Assert.Equal(1, grid.CurrentRow!.Index);
+            Assert.True(ButtonNamed("Previous").Enabled);
             var search = Descendants(history).OfType<TextBox>().Single(b => b.AccessibleName == "Search paths");
             search.Text = "RÉSUMÉ";
             Assert.False(ButtonNamed("Previous").Enabled);

@@ -46,7 +46,7 @@ internal static partial class Vault
             return ledger.Reserve(now);
         }
 
-        internal Ledger Settle(Ledger pending, RangeGrant grant, string output, int exit)
+        internal Ledger Settle(Ledger pending, RangeGrant grant, string output, int exit, string profile = "range1")
         {
             var m = Regex.Match(output, @"\Aresult=(ok|input|network|timeout|auth|scope|protocol|listing|object|changed|status|interval|length|body|headers) metadata=([0-8]) bytes=([0-9]{1,7}) content=([0-6]) received=([0-9]{1,2}) status=([0-9]{1,3})\z");
             if (!m.Success || pending.State != "pending" || pending.Digest != grant.Policy)
@@ -60,7 +60,7 @@ internal static partial class Vault
             return pending with
             {
                 State = exit == 0 ? "ready" : result,
-                Audit = [.. pending.Audit, $"range1 {grant.Image} {Name} {result} {pending.Reservations[^1]} {output}"]
+                Audit = [.. pending.Audit, $"{profile} {grant.Image} {Name} {result} {pending.Reservations[^1]} {output}"]
             };
         }
     }
