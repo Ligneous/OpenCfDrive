@@ -221,26 +221,32 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
 
     public void Dispose() => _backend.Dispose();
 
-    private sealed class Offline : NativeKoofrBackend.OfflineHandler
+    internal static NativeKoofrBackend Revision(string data, DateTimeOffset version) =>
+        new(new Offline(data, version), new Uri("https://127.0.0.1/"),
+            NativeKoofrBackend.LabScope, () => new("Basic", "bGFiOmxhYg=="));
+
+    private sealed class Offline(string? replacement = null, DateTimeOffset? version = null) : NativeKoofrBackend.OfflineHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
             const string mount = "/api/v2/mounts/native";
             const string root = "/sample/catalog";
-            var files = Payloads().Select(p => new
+            var payloads = Payloads();
+            if (replacement != null) payloads[1] = ("original", replacement);
+            var files = payloads.Select(p => new
             {
                 name = p.Name, path = root + "/" + p.Name, type = "file",
-                modified = KoofrSample.Time.ToUnixTimeMilliseconds(),
+                modified = (p.Name == "original" ? version ?? KoofrSample.Time : KoofrSample.Time).ToUnixTimeMilliseconds(),
                 size = Encoding.UTF8.GetByteCount(p.Text),
                 hash = Convert.ToHexStringLower(MD5.HashData(Encoding.UTF8.GetBytes(p.Text)))
             }).ToArray();
             if (request.Method != HttpMethod.Get) throw new IOException();
             if (request.RequestUri!.PathAndQuery == "/content" + mount + "/files/get?path=%2Fsample%2Fcatalog%2Foriginal" &&
                 request.Headers.Range is { Unit: "bytes", Ranges.Count: 1 } range &&
-                range.Ranges.Single() is { From: long from, To: long to } && from >= 0 && from <= to && to < 65536)
+                range.Ranges.Single() is { From: long from, To: long to } && from >= 0 && from <= to && to < files[1].size)
             {
-                var file = Encoding.UTF8.GetBytes(Payloads().Single(p => p.Name == "original").Text);
+                var file = Encoding.UTF8.GetBytes(payloads.Single(p => p.Name == "original").Text);
                 var block = new ByteArrayContent(file, (int)from, (int)(to - from + 1));
                 block.Headers.ContentRange = new(from, to, file.Length);
                 return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.PartialContent) { Content = block });

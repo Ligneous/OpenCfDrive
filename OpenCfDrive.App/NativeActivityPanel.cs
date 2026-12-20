@@ -121,7 +121,7 @@ internal sealed class NativeActivityPanel : Form
         var paused = connected && !attention && (progress?.Paused == true || message.StartsWith("Paused by you", StringComparison.Ordinal));
         if (!connected || paused || attention) progress = null;
         var active = connected && !attention && !paused && progress is { Active: true };
-        var summary = BatchSummary(progress);
+        var summary = attention ? ReviewHint(message) : BatchSummary(progress);
         _status.Text = summary.Length == 0 ? message : message + Environment.NewLine + summary;
         _overall.Visible = progress is { Remaining: > 0, TotalBytes: > 0 } && progress.RemainingBytes <= progress.TotalBytes;
         if (progress is { TotalBytes: > 0 })
@@ -130,7 +130,7 @@ internal sealed class NativeActivityPanel : Form
             paused ? Theme.Busy : attention ? Theme.Problem : !connected || busy ? Theme.Subtle : SystemColors.ControlText;
         _title.Text = "Native Lab   ·   " + (paused ? "Paused" : attention ? "Review" : active ? "Syncing" : busy ? "Working" :
             connected ? reviewed ? "Monitoring" : "Synthetic catalog" : "Stopped");
-        AccessibleName = $"{_title.Text}. {message}";
+        AccessibleName = $"{_title.Text}. {_status.Text}";
         _pause.Enabled = !busy;
         _pause.Text = !connected ? "Start" : paused ? "Resume" : "Pause";
         _pause.Tag = !connected ? "start" : paused ? "resume" : "pause";
@@ -151,6 +151,11 @@ internal sealed class NativeActivityPanel : Form
         _activity.Visible = active || rows.Count > 0;
         _empty.Visible = !active && rows.Count == 0;
     }
+
+    internal static string ReviewHint(string message) =>
+        message.Contains("conflict", StringComparison.OrdinalIgnoreCase) ? "Keep both copies. Review the conflict in history." :
+        message.Contains("Busy, changed or unsafe", StringComparison.Ordinal) ? "Close open editors. Leave unsafe items untouched." :
+        "Review the last confirmed state before retrying.";
 
     internal void Toggle(Point cursor)
     {

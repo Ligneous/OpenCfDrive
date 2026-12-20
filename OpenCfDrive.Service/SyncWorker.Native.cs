@@ -25,7 +25,11 @@ public sealed partial class SyncWorker
     {
         if (!Console.IsInputRedirected || !Console.IsOutputRedirected) return 2;
         using var owner = new EventWaitHandle(false, EventResetMode.ManualReset,
+#if PORTABLE_CFAPI
+            @"Local\OpenCfDrive-Native-CfLab-Worker-20", out var first);
+#else
             @"Local\OpenCfDrive-Native-Synthetic-Worker-18", out var first);
+#endif
         if (!first) return 3;
         Console.OutputEncoding = new System.Text.UTF8Encoding(false);
         using var log = new ActivityLog();

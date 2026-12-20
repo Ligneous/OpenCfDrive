@@ -10,7 +10,7 @@ using OpenCfDrive.Core.Storage;
 
 namespace OpenCfDrive.Lab;
 
-// Linked only into disposable runner targets. Desktop builds have no converter.
+// Only disposable runners and the separately gated, temporary desktop root.
 internal class HostedVerifier(string folderRoot, string database, CloudPlaceholderService cloud,
     IRemoteInventory catalog, AdoptionPlan plan, Action converted, string? interruptionName = null) : IAdoptionTarget
 {
@@ -58,10 +58,17 @@ internal class HostedVerifier(string folderRoot, string database, CloudPlacehold
     public Action<string>? AfterHash;
     public long BytesRead;
     public TimeSpan HashTime, ConvertTime;
+#if PORTABLE_CFAPI
+    internal required Action VerifyTemporaryOwner { get; init; }
+#endif
 
     public async Task<IDisposable> VerifyAsync(AdoptionEntry entry, AdoptionPhase phase, Func<Task> arm, CancellationToken token)
     {
+#if PORTABLE_CFAPI
+        VerifyTemporaryOwner();
+#else
         if (!Hosted) throw new InvalidOperationException();
+#endif
         var held = new Handles();
         try
         {

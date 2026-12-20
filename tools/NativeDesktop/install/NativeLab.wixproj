@@ -1,0 +1,10 @@
+<Project Sdk="WixToolset.Sdk/5.0.2">
+  <PropertyGroup>
+    <InstallerPlatform>x64</InstallerPlatform>
+    <OutputName>NativeLab</OutputName>
+    <DefineConstants>Version=$(Version);Source=$(LabSource)</DefineConstants>
+  </PropertyGroup>
+  <Target Name="OnlyHosted" BeforeTargets="Build;Compile">
+    <Error Condition="'$(GITHUB_ACTIONS)' != 'true' Or '$(LAB_RUNNER)' != 'github-hosted'" Text="Hosted test package only." />
+  </Target>
+</Project>

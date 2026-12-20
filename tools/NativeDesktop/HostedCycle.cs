@@ -15,18 +15,6 @@ internal static class HostedCycle
 {
     private static void Check(bool value) { if (!value) throw new IOException(); }
 
-    private sealed class CatalogEpoch(Core.Backends.IRangeSource source) : Core.Backends.IRangeSource
-    {
-        private readonly object _gate = new();
-        private bool _closed;
-        public void Retire() { lock (_gate) _closed = true; }
-        public Task<Stream> OpenRangeAsync(string path, long offset, long length, CancellationToken token = default)
-        {
-            lock (_gate)
-                return _closed ? Task.FromException<Stream>(new IOException()) :
-                    source.OpenRangeAsync(path, offset, length, token);
-        }
-    }
     internal static async Task<int> Verify()
     {
         if (!HostedVerifier.Hosted || Directory.Exists(NativeWorker.DirectoryPath)) return 10;
@@ -189,7 +177,7 @@ internal static class HostedCycle
             CF_REGISTER_FLAGS.CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT)));
         try
         {
-            var epoch = new CatalogEpoch(backend);
+            using var epoch = new NativeEpoch(backend);
             using var connection = new SyncRootConnection(store, epoch);
             Check(connection.Connect(root));
             if (protectedOnly)
@@ -291,7 +279,7 @@ internal static class HostedCycle
                 history.RecordActivity(Guid.NewGuid().ToString("N"), "native-hosted", plan.RootId, ActivityKind.Download,
                     ActivityState.Succeeded, key, size: original.Length, transferred: backend.BytesReceived);
                 // Retire the immutable sample reader before mutating the resident branch.
-                epoch.Retire();
+                await epoch.DrainAsync(token);
                 Check(connection.ActiveDownloads == 0);
                 var edited = original.ToArray();
                 edited[0] ^= 1;

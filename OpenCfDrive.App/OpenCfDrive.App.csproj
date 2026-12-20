@@ -49,6 +49,16 @@
   <PropertyGroup Condition="'$(HostedNative)' == 'true'">
     <DefineConstants>$(DefineConstants);HOSTED_NATIVE</DefineConstants>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(CfLab)' == 'true' and '$(NativeDesktopLab)' == 'true'">
+    <DefineConstants>$(DefineConstants);PORTABLE_CFAPI</DefineConstants>
+    <AssemblyName>OpenCfDriveCfLab</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(CfLab)' == 'true' and '$(NativeDesktopLab)' == 'true'">
+    <Compile Include="../tools/NativeDesktop/LabRoot.cs;../tools/NativeDesktop/HostedVerifier.cs" />
+  </ItemGroup>
+  <Target Name="CheckCfLab" BeforeTargets="PrepareForBuild" Condition="'$(CfLab)' == 'true'">
+    <Error Condition="'$(NativeDesktopLab)' != 'true' or '$(HostedNative)' == 'true' or '$(ScopedRecall)' == 'true'" Text="Incompatible lab targets." />
+  </Target>
   <PropertyGroup Condition="'$(ScopedRecall)' == 'true' and '$(NativeDesktopLab)' == 'true' and '$(HostedNative)' != 'true'">
     <DefineConstants>$(DefineConstants);SCOPED_RECALL</DefineConstants>
     <OutputType>Exe</OutputType>

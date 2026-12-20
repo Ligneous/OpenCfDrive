@@ -1,0 +1,13 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="OpenCfDrive Native Test" Manufacturer="OpenCfDrive contributors"
+      Version="$(var.Version)" UpgradeCode="442E07CB-DADC-40EF-968B-B9A352C54E80" Scope="perMachine" Compressed="yes">
+    <MajorUpgrade DowngradeErrorMessage="A newer test version is installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="NativeTest" Name="OpenCfDriveNativeTest20" />
+    </StandardDirectory>
+    <Feature Id="Client">
+      <Files Directory="NativeTest" Include="$(var.Source)\**" />
+    </Feature>
+  </Package>
+</Wix>

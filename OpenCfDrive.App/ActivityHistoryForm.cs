@@ -133,7 +133,7 @@ public sealed class ActivityHistoryForm : Form
             _previousPages.Push(_cursor);
             await ReadPageAsync(_last);
         };
-        _apply.Click += async (_, _) => await RefreshResultsAsync();
+        _apply.Click += async (_, _) => await RefreshViewAsync();
         foreach (var combo in new[] { _kind, _state, _order }) combo.SelectedIndexChanged += FiltersChanged;
         _search.TextChanged += (_, _) =>
         {
@@ -248,7 +248,7 @@ public sealed class ActivityHistoryForm : Form
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
         if (keyData == Keys.Escape && _showingOperation && !Reading) { _ = BackAsync(); return true; }
-        if (keyData == Keys.F5) { _ = RefreshResultsAsync(); return true; }
+        if (keyData == Keys.F5) { _ = RefreshViewAsync(); return true; }
         return base.ProcessCmdKey(ref msg, keyData);
     }
 
@@ -260,6 +260,13 @@ public sealed class ActivityHistoryForm : Form
         _next.Enabled = _previous.Enabled = false;
         _status.Text = "Press Enter or Refresh to apply filters.";
     }
+
+    // Refresh the operation in place while waiting for a receipt. A filter
+    // change still returns to the results and applies the new criteria.
+    private Task RefreshViewAsync() =>
+        _showingOperation && Filters() == _applied
+            ? ReadPageAsync(null, Selected?.EventId)
+            : RefreshResultsAsync();
 
     private Task RefreshResultsAsync()
     {
@@ -321,7 +328,7 @@ public sealed class ActivityHistoryForm : Form
             _previous.Enabled = !_showingOperation && _previousPages.Count > 0;
             _timeline.Enabled = _showingOperation || items.Count != 0;
             _status.Text = items.Count == 0 ? "No matching local events." :
-                _showingOperation ? "Operation timeline   ·   All recorded states in local time" :
+                _showingOperation ? $"Operation timeline   ·   Latest recorded state: {items[^1].State}   ·   Local time" :
                 review ? $"Page {_previousPages.Count + 1}   ·   Review recorded issues. Use the worker for current status." :
                 $"Page {_previousPages.Count + 1}   ·   {_grid.Rows.Count} {(all ? "events" : "operations")}   ·   Local time";
             DescribeSelection();
@@ -341,12 +348,25 @@ public sealed class ActivityHistoryForm : Form
     private ActivityEvent? Selected => _grid.CurrentRow?.Tag as ActivityEvent;
     internal static string Guidance(ActivityEvent entry) => entry.State switch
     {
-        ActivityState.Unknown => "Result unknown. Verify both sides before trying again.",
+        ActivityState.Unknown => "Result unknown. Keep both copies. Do not repeat the operation until its result is verified.",
+        ActivityState.Acknowledged when entry.Kind is ActivityKind.RemoteDelete or ActivityKind.LocalDelete =>
+            "Receipt only. Deletion is unconfirmed. Check the timeline before taking action.",
         ActivityState.Acknowledged => "Receipt only. Final state has not been confirmed.",
-        ActivityState.Blocked when entry.Kind == ActivityKind.Conflict => "Keep both versions and compare their contents.",
+        ActivityState.Blocked when entry.Kind == ActivityKind.Conflict =>
+            "Keep both versions. Save copies outside the synced folders and compare them before resolving the conflict.",
         ActivityState.Blocked => "Operation blocked. Inspect the evidence before continuing.",
         ActivityState.Failed => "Attempt failed. Check the timeline for the last confirmed state.",
         ActivityState.Waiting => "Waiting for review or a required condition.",
+        ActivityState.Queued or ActivityState.Running when entry.Kind is ActivityKind.LocalDelete or ActivityKind.RemoteDelete =>
+            "Deletion requested. This event does not confirm removal.",
+        ActivityState.Succeeded when entry.Kind == ActivityKind.Pin =>
+            "Pin setting applied. Check download activity for actual transfers.",
+        ActivityState.Succeeded when entry.Kind == ActivityKind.Unpin =>
+            "Pin removed. This does not confirm that space was released.",
+        ActivityState.Succeeded when entry.Kind == ActivityKind.Release && entry.Released == null =>
+            "Space released was not measured. File size is not a measurement of reclaimed space.",
+        ActivityState.Succeeded when entry.Kind == ActivityKind.Adopt =>
+            "Existing file adopted. Adoption alone does not authorize syncing the entire folder.",
         _ => ""
     };
 
@@ -354,6 +374,7 @@ public sealed class ActivityHistoryForm : Form
     {
         static string Bytes(long? n) => n.HasValue ? $"{n:N0} B" : "—";
         var entry = Selected;
+        _detail.AccessibleDescription = entry == null ? "" : Guidance(entry);
         _detail.Text = entry == null ? "" : string.Join(Environment.NewLine, new[]
         {
             $"{entry.Time.LocalDateTime:G}   ·   {entry.Source}   ·   {entry.Backend}   ·   {entry.Kind} / {entry.State}",

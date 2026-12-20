@@ -20,6 +20,7 @@ public sealed partial class CloudSyncEngine
             { Provider: Provider.KoofrNative, VerifiedAccount: true } id ||
             backend.Features.Ranges != RangeSupport.ExactPartialResponse ||
             !store.BindScope(id.ScopeDigest) || !store.StillCurrent(store.ExpectedGeneration) ||
+            store.GetConfig(NativeRevision.Pending) != "" ||
             (admission == null && SqliteMetadataStore.HasAdoption(store.DbPath)) ||
             admission != null && !admission.Matches(store, backend))
             throw new IOException("Native scope unavailable.");
@@ -54,7 +55,7 @@ internal sealed class NativeAdmission
         _ownership = ownership;
         Initial = initial;
         _rows = store.GetAll().ToDictionary(r => r.RemotePath, StringComparer.Ordinal);
-        if (store.ExpectedGeneration == null || _rows.Count is 0 or > 128 || _rows.Values.Any(row =>
+        if (store.ExpectedGeneration == null || _rows.Count is 0 or > ContinuousFiles.MaxEntries || _rows.Values.Any(row =>
             row.IsDirectory || !row.IsPlaceholder || !row.InSync || row.FileIdentity != row.RemotePath ||
             !MigrationPreflight.ValidName(row.RemotePath) || row.LocalPath != Path.Combine(_root, row.RemotePath)))
             throw new IOException();
@@ -87,6 +88,7 @@ internal sealed class NativeAdmission
     {
         if (_binding == null || _lease.SafeFileHandle.IsClosed || _ownership.SafeWaitHandle.IsClosed ||
             !_store.StillCurrent(_store.ExpectedGeneration) || _identity != _backend.Identity ||
+            _store.GetConfig(NativeRevision.Pending) != "" ||
             !SyncRootRegistrar.IsSyncRoot(_root) || _store.PendingHold() != null)
             throw new IOException();
         if (!Initial) _store.CheckActivation(_root, _approval, _identity.ScopeDigest, _binding, false, token);

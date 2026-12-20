@@ -1,0 +1,382 @@
+using Microsoft.Win32.SafeHandles;
+using OpenCfDrive.Core.Backends;
+using OpenCfDrive.Core.CloudFiles;
+using OpenCfDrive.Core.Control;
+using OpenCfDrive.Core.Interop;
+using OpenCfDrive.Core.Migration;
+using OpenCfDrive.Core.Storage;
+using OpenCfDrive.Lab;
+using PreflightPreview;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace OpenCfDrive.App;
+
+// Built only for a synthetic, temporary, per-worker desktop. There is no
+// directory, account, endpoint or provider selection on this channel.
+internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
+{
+    private Guid _id = Guid.NewGuid(), _provider = Guid.NewGuid();
+    private readonly CloudPlaceholderService _cloud = new();
+    private readonly string _root = NativeWorker.LocalPath;
+    private AdoptionPlan? _plan;
+    private SafeFileHandle? _held;
+    private FileStream? _lease;
+    private EventWaitHandle? _ownership;
+    private SyncRootConnection? _connection;
+    private NativeEpoch? _reader;
+    private bool _registered;
+    private bool _detach;
+    private static readonly byte[] Purpose = "OpenCfDrive.TemporaryRoot/20"u8.ToArray();
+    internal sealed record Resume(string Workspace, string Generation, Guid Root, Guid Provider, AdoptionPlan Plan);
+
+    internal string Ticket(bool detach)
+    {
+        Verify();
+        Require(store.PendingHold() == null && store.GetConfig(NativeRevision.Pending) == "" &&
+            store.StillCurrent(store.ExpectedGeneration) && _connection?.ActiveDownloads == 0);
+        var ticket = new Resume(Path.GetFileName(NativeWorker.DirectoryPath)["ocfd-native20-".Length..],
+            store.ExpectedGeneration!, _id, _provider, _plan!);
+        var value = Convert.ToBase64String(System.Security.Cryptography.ProtectedData.Protect(
+            System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(ticket), Purpose,
+            System.Security.Cryptography.DataProtectionScope.CurrentUser));
+        _detach = detach;
+        return value;
+    }
+
+    internal static Resume Decode(string? line)
+    {
+        if (line is not { Length: > 64 and < 8192 }) throw new IOException();
+        return System.Text.Json.JsonSerializer.Deserialize<Resume>(System.Security.Cryptography.ProtectedData.Unprotect(
+            Convert.FromBase64String(line), Purpose, System.Security.Cryptography.DataProtectionScope.CurrentUser))
+            ?? throw new IOException();
+    }
+
+    internal async Task<ContinuousSync> Reconnect(Resume saved, Action notify, CancellationToken token)
+    {
+        _id = saved.Root;
+        _provider = saved.Provider;
+        _plan = saved.Plan;
+        _held = LocalInventory.Open(_root, true);
+        Require(store.PendingHold() == null && store.GetConfig(NativeRevision.Pending) == "" &&
+            store.GetConfig("AdoptionActivated") != "" && store.StillCurrent(saved.Generation) &&
+            CloudPlaceholderService.RootIdentity(_root) == _plan.RootId &&
+            SyncRootRegistrar.RegistrationMatches(_root, _id, _provider));
+        _ownership = SqliteMetadataStore.OwnRoot(_root);
+        _lease = store.AcquireAdoption();
+        var target = new HostedVerifier(_root, store.DbPath, _cloud, catalog, _plan, () => { })
+            { Scope = catalog.Binding, VerifyTemporaryOwner = Verify };
+        var proof = await NativeAdmission.ReviewAsync(store, catalog.Backend, _plan.Approval,
+            target, _lease, _ownership, false, token);
+        var pin = await catalog.Backend.StatAsync(Original, token);
+        var row = store.GetByRemotePath(Original) ?? throw new IOException();
+        if (row.Hash != pin.Hash)
+        {
+            using var folder = new LocalInventory(NativeWorker.RemotePath, null);
+            var path = Path.Combine(NativeWorker.RemotePath, Original);
+            using var leaf = LocalInventory.Open(path, false);
+            var stamp = LocalInventory.Inspect(leaf, false);
+            Require(stamp.Size == row.Size && row.Size is > 0 and <= 4194304);
+            _expected = File.ReadAllBytes(path);
+            _revision = NativeSample.Revision(new UTF8Encoding(false, true).GetString(_expected),
+                DateTimeOffset.FromUnixTimeMilliseconds(new DateTimeOffset(
+                    DateTime.FromFileTimeUtc(stamp.WriteTime)).ToUnixTimeMilliseconds()));
+            pin = await _revision.StatAsync(Original, token);
+            Require(pin.Hash == row.Hash && pin.ModifiedTime?.UtcDateTime == row.LocalWriteUtc);
+        }
+        var source = await (_revision ?? catalog.Backend).BindVersionAsync(pin, token);
+        _reader = new NativeEpoch(new RecallWindow(this, source));
+        _connection = new SyncRootConnection(store, _reader);
+        Require(_connection.Connect(_root));
+        var sync = CloudSyncEngine.OpenNativeLab(store, catalog.Backend, notify, proof);
+        _registered = true;
+        return sync;
+    }
+    private const string Original = "original";
+    private static void Require(bool ok) { if (!ok) throw new IOException(); }
+
+    internal static void Outside(string path)
+    {
+        Require(CfApi.CfGetSyncRootInfoByPath(path, 0, out _, sizeof(long), out _) ==
+            unchecked((int)0x80070186) && !SyncRootRegistrar.IsSyncRoot(path));
+    }
+
+    internal async Task<string> Scan(CancellationToken token)
+    {
+        Require(_plan == null);
+        foreach (var side in new[] { _root, NativeWorker.RemotePath })
+        {
+            ContinuousFiles.NewFolder(side);
+            using var held = new LocalInventory(side, null);
+            Outside(side);
+            foreach (var (key, text) in NativeSample.Payloads())
+            {
+                using var file = new FileStream(Path.Combine(side, key), FileMode.CreateNew, FileAccess.Write);
+                file.Write(Encoding.UTF8.GetBytes(text));
+            }
+        }
+        var (plan, report) = await store.PreviewAdoptionAsync(_root, catalog.Binding, catalog, token);
+        Require(plan.Excluded == 0 && report.MatchedFiles == 3 && report.ReusableBytes == 65543);
+        _plan = plan;
+        return $"Matched {report.MatchedFiles} • Excluded 0 • {report.ReusableBytes:N0} bytes";
+    }
+
+    private void Register()
+    {
+        var identity = Encoding.UTF8.GetBytes($"opencfdrive:{_provider:D}:{_id:D}");
+        var pin = GCHandle.Alloc(identity, GCHandleType.Pinned);
+        try
+        {
+            var registration = new CF_SYNC_REGISTRATION
+            {
+                StructSize = (uint)Marshal.SizeOf<CF_SYNC_REGISTRATION>(),
+                ProviderName = $"NativeDesktop-{_provider:N}", ProviderVersion = "1.0",
+                SyncRootIdentity = pin.AddrOfPinnedObject(), SyncRootIdentityLength = (uint)identity.Length
+            };
+            var policy = new CF_SYNC_POLICIES
+            {
+                StructSize = (uint)Marshal.SizeOf<CF_SYNC_POLICIES>(),
+                Hydration = new() { Primary = (ushort)CF_HYDRATION_POLICY_PRIMARY.CF_HYDRATION_POLICY_FULL },
+                Population = new() { Primary = (ushort)CF_POPULATION_POLICY_PRIMARY.CF_POPULATION_POLICY_FULL }
+            };
+            Outside(_root);
+            Require(CfApi.Succeeded(CfApi.CfRegisterSyncRoot(_root, ref registration, ref policy,
+                CF_REGISTER_FLAGS.CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT)));
+            _registered = true;
+            Verify();
+        }
+        finally { pin.Free(); }
+    }
+
+    internal void Verify()
+    {
+        Require(_registered && _held is { IsClosed: false } && _plan != null &&
+            CloudPlaceholderService.RootIdentity(_root) == _plan.RootId &&
+            SyncRootRegistrar.RegistrationMatches(_root, _id, _provider));
+    }
+
+    internal async Task<ContinuousSync> Start(Action notify, CancellationToken token)
+    {
+        var plan = _plan ?? throw new IOException();
+        Require(_held == null);
+        _held = LocalInventory.Open(_root, true);
+        _ = LocalInventory.Inspect(_held, true);
+        Require(CloudPlaceholderService.RootIdentity(_root) == plan.RootId);
+        using (var before = new LocalInventory(_root, null))
+        {
+            var all = before.Children("", token).ToArray();
+            Require(all.Length == 3 && all.All(f => f.Snapshot != null && !f.Directory &&
+                NativeSample.Payloads().Any(p => p.Name == f.Path)));
+        }
+        store.SaveAdoption(plan, plan.Approval);
+        Register();
+        var pin = await catalog.Backend.StatAsync(Original, token);
+        var source = await catalog.Backend.BindVersionAsync(pin, token);
+        _reader = new NativeEpoch(new RecallWindow(this, source));
+        _connection = new SyncRootConnection(store, _reader);
+        Require(_connection.Connect(_root));
+        var target = new HostedVerifier(_root, store.DbPath, _cloud, catalog, plan, () => { })
+            { Scope = catalog.Binding, VerifyTemporaryOwner = Verify };
+        var result = await store.AdoptAsync(_root, plan.Approval, target, null, token);
+        Require(!result.Cancelled && result.Verified == 3 && result.Failed == 0);
+        _ownership = SqliteMetadataStore.OwnRoot(_root);
+        _lease = store.AcquireAdoption();
+        var proof = await NativeAdmission.ReviewAsync(store, catalog.Backend, plan.Approval,
+            target, _lease, _ownership, true, token);
+        var sync = CloudSyncEngine.OpenNativeLab(store, catalog.Backend, notify, proof);
+        try
+        {
+            await sync.Run(token);
+            Require(!proof.Initial && !sync.Progress.Blocked && catalog.Backend.BytesReceived == 0);
+            return sync;
+        }
+        catch { sync.Dispose(); throw; }
+    }
+
+    private volatile bool _armed;
+    private NativeKoofrBackend? _revision;
+    private byte[] _expected = Encoding.UTF8.GetBytes(NativeSample.Payloads().Single(x => x.Name == Original).Text);
+
+    internal async Task<string> ReviewRemote(CancellationToken token)
+    {
+        Verify();
+        var row = store.GetByRemotePath(Original) ?? throw new IOException();
+        var path = Path.Combine(_root, Original);
+        var state = _cloud.QueryState(path);
+        if (!state.InSync || state.Partial || state.FileId != row.FileId || (state.RawAttributes & 0x80000) != 0)
+            return "Keep both copies • Local file pinned, changed or unavailable";
+        using var peer = new LocalInventory(NativeWorker.RemotePath, null);
+        var mirror = Path.Combine(NativeWorker.RemotePath, Original);
+        using var guard = LocalInventory.Open(mirror, false);
+        var snap = LocalInventory.Inspect(guard, false);
+        if (snap.Size is < 1 or > 4194304) return "Keep both copies • Review supports small UTF-8 samples";
+        var next = File.ReadAllBytes(mirror);
+        if (_expected.SequenceEqual(next)) return "No change";
+        var text = new UTF8Encoding(false, true).GetString(next);
+        var candidate = NativeSample.Revision(text, DateTimeOffset.FromUnixTimeMilliseconds(
+            new DateTimeOffset(DateTime.FromFileTimeUtc(snap.WriteTime)).ToUnixTimeMilliseconds()));
+        var op = Guid.NewGuid().ToString("N");
+        try
+        {
+            var item = await candidate.StatAsync(Original, token);
+            Require(item.Size == next.Length && item.Hash ==
+                "md5:" + Convert.ToHexStringLower(System.Security.Cryptography.MD5.HashData(next)));
+            var vault = Path.Combine(NativeWorker.DirectoryPath, "LabVault");
+            using var safe = new LocalInventory(vault, null);
+            using (var leaf = LocalInventory.Open(path, false))
+            {
+                var stamp = LocalInventory.InspectResident(leaf, row.FileId);
+                if (stamp.Size != _expected.Length || stamp.WriteTime != row.LocalWriteUtc?.ToFileTimeUtc() ||
+                    !File.ReadAllBytes(path).SequenceEqual(_expected)) return "Keep both copies • Local edit";
+                using var saved = new FileStream(Path.Combine(vault, op + ".saved"), FileMode.CreateNew);
+                saved.Write(_expected);
+                saved.Flush(true);
+            }
+            store.RecordActivity(op, "native-desktop", catalog.Binding, ActivityKind.Download,
+                ActivityState.Running, Original, size: next.Length, reason: "Review mirror revision");
+            _connection = await NativeRevision.SwitchAsync(store, _root, catalog.Binding, item, candidate,
+                _reader!, _connection!, Verify, source => new RecallWindow(this, source), token);
+            _revision?.Dispose();
+            _revision = candidate;
+            _expected = next;
+            byte[] restored;
+            _armed = true;
+            try { restored = await Task.Run(() => File.ReadAllBytes(path)); }
+            finally { _armed = false; }
+            Verify();
+            Require(restored.SequenceEqual(next) && !_cloud.QueryState(path).Partial &&
+                candidate.BytesReceived == next.Length && LocalInventory.Inspect(guard, false) == snap);
+            store.RecordActivity(op, "native-desktop", catalog.Binding, ActivityKind.Download,
+                ActivityState.Succeeded, Original, size: next.Length, transferred: candidate.BytesReceived);
+            return $"Updated • Verified {next.Length:N0} bytes";
+        }
+        catch
+        {
+            store.RecordActivity(op, "native-desktop", catalog.Binding, ActivityKind.Download,
+                ActivityState.Unknown, Original, reason: "Review version before continuing");
+            throw;
+        }
+        finally { if (_revision != candidate) candidate.Dispose(); }
+    }
+    private sealed class RecallWindow(LabRoot owner, IRangeSource source) : IRangeSource
+    {
+        public Task<Stream> OpenRangeAsync(string path, long offset, long length, CancellationToken token = default)
+        {
+            Require(owner._armed && path == Original && offset == 0 && length == owner._expected.Length);
+            owner.Verify();
+            return source.OpenRangeAsync(path, offset, length, token);
+        }
+    }
+
+    // Dehydrate only the initial generated object. Reject writers and stale
+    // identities on the very handle used for the change. No metadata reset.
+    internal async Task<string> Recall(CancellationToken token)
+    {
+        Verify();
+        var row = store.GetByRemotePath(Original) ?? throw new IOException();
+        var path = Path.Combine(_root, Original);
+        var expected = _expected;
+        var state = _cloud.QueryState(path);
+        if (!state.InSync || state.Partial || state.FileId != row.FileId || (state.RawAttributes & 0x80000) != 0)
+            return "Keep resident • File pinned, edited or unavailable";
+        using (var peer = LocalInventory.Open(NativeWorker.RemotePath, true))
+        {
+            _ = LocalInventory.Inspect(peer, true);
+            var copy = Path.Combine(NativeWorker.RemotePath, Original);
+            using var guard = LocalInventory.Open(copy, false);
+            Require(LocalInventory.Inspect(guard, false).Size == expected.Length &&
+                File.ReadAllBytes(copy).SequenceEqual(expected));
+        }
+        var source = _revision ?? catalog.Backend;
+        var pinned = await source.StatAsync(Original, token);
+        Require(pinned.Size == expected.Length && pinned.Hash == row.Hash);
+        var before = CloudPlaceholderService.GetOnDiskSize(path);
+        using (var file = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read))
+        {
+            var handle = file.SafeFileHandle;
+            var stamp = LocalInventory.InspectResident(handle, row.FileId);
+            Require(stamp.Size == expected.Length && stamp.WriteTime == row.LocalWriteUtc?.ToFileTimeUtc());
+            var actual = new byte[expected.Length];
+            file.ReadExactly(actual);
+            Require(actual.SequenceEqual(expected) && _cloud.QueryState(path).InSync);
+            Verify();
+            Require(CfApi.Succeeded(CfApi.CfDehydratePlaceholder(handle.DangerousGetHandle(), 0, -1,
+                CF_DEHYDRATE_FLAGS.CF_DEHYDRATE_FLAG_NONE, IntPtr.Zero)));
+            GC.KeepAlive(handle);
+        }
+        var after = CloudPlaceholderService.GetOnDiskSize(path);
+        Require(after >= 0 && before > after && _cloud.QueryState(path).Partial);
+        store.MarkDehydrated(Original);
+        store.RecordActivity(Guid.NewGuid().ToString("N"), "native-desktop", catalog.Binding,
+            ActivityKind.Release, ActivityState.Succeeded, Original, released: before - after);
+        var count = source.BytesReceived;
+        byte[] restored;
+        _armed = true;
+        try { restored = await Task.Run(() => File.ReadAllBytes(path)); }
+        finally { _armed = false; }
+        Verify();
+        Require(restored.SequenceEqual(expected) && !_cloud.QueryState(path).Partial &&
+            source.BytesReceived - count == expected.Length);
+        store.RecordActivity(Guid.NewGuid().ToString("N"), "native-desktop", catalog.Binding,
+            ActivityKind.Download, ActivityState.Succeeded, Original, size: expected.Length, transferred: expected.Length);
+        return $"Restored • Verified {expected.Length:N0} bytes via CFAPI";
+    }
+
+    internal void Close()
+    {
+        try
+        {
+            if (!_registered || _detach) return;
+            Verify();
+            var original = Path.Combine(_root, Original);
+            if (_cloud.QueryState(original).Partial)
+                throw new IOException("Restore the checked original before disconnecting.");
+            Require(store.PendingHold() == null && store.GetPendingChanges().Count == 0);
+            var rows = store.GetAll().ToDictionary(x => x.RemotePath, StringComparer.Ordinal);
+            var checkedFiles = new Dictionary<string, byte[]>();
+            foreach (var path in Directory.EnumerateFileSystemEntries(_root))
+            {
+                var key = Path.GetFileName(path);
+                using var held = LocalInventory.Open(path, false);
+                var state = _cloud.QueryState(path);
+                if (!state.IsPlaceholder)
+                {
+                    _ = LocalInventory.Inspect(held, false);
+                    continue;
+                }
+                var row = rows[key];
+                var stamp = LocalInventory.InspectResident(held, row.FileId);
+                Require(state.FileId == row.FileId && stamp.Size <= 128L << 20 && !state.Partial);
+                using var data = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                Require(LocalInventory.InspectResident(data.SafeFileHandle, row.FileId) == stamp);
+                var digest = System.Security.Cryptography.SHA256.HashData(data);
+                Require(data.Position == stamp.Size && LocalInventory.InspectResident(data.SafeFileHandle, row.FileId) == stamp);
+                checkedFiles.Add(path, digest);
+            }
+            Require(_connection?.ActiveDownloads is null or 0);
+            _reader?.DrainAsync(default).GetAwaiter().GetResult();
+            _connection?.Dispose();
+            _connection = null;
+            Verify();
+            Require(CfApi.CfUnregisterSyncRoot(_root) == 0);
+            _registered = false;
+            Outside(_root);
+            foreach (var (path, hash) in checkedFiles)
+            {
+                using var handle = LocalInventory.Open(path, false);
+                _ = LocalInventory.Inspect(handle, false);
+                using var stream = File.OpenRead(path);
+                Require(System.Security.Cryptography.SHA256.HashData(stream).SequenceEqual(hash));
+            }
+        }
+        finally
+        {
+            _connection?.Dispose();
+            _reader?.Dispose();
+            _revision?.Dispose();
+            _lease?.Dispose();
+            _ownership?.Dispose();
+            _held?.Dispose();
+        }
+    }
+}
