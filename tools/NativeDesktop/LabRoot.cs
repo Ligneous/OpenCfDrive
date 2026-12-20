@@ -97,8 +97,10 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
 
     internal static void Outside(string path)
     {
-        Require(CfApi.CfGetSyncRootInfoByPath(path, 0, out _, sizeof(long), out _) ==
-            unchecked((int)0x80070186) && !SyncRootRegistrar.IsSyncRoot(path));
+        var status = CfApi.CfGetSyncRootInfoByPath(path, 0, out _, sizeof(long), out _);
+        if (status != unchecked((int)0x80070186))
+            throw new IOException("Expected an unregistered location.", status);
+        Require(!SyncRootRegistrar.IsSyncRoot(path));
     }
 
     internal async Task<string> Scan(CancellationToken token)

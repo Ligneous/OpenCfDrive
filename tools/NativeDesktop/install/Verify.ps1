@@ -16,6 +16,8 @@ function Start-LabWorker([string]$ticket) {
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardInput = $info.RedirectStandardOutput = $true
+    $info.StandardInputEncoding = $info.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+    $info.Environment['TMP'] = $info.Environment['TEMP'] = $testTemp.FullName
     $info.ArgumentList.Add($(if ($ticket) { '--reconnect' } else { '--worker' }))
     $process = [Diagnostics.Process]::Start($info)
     if ($ticket) { $process.StandardInput.WriteLine($ticket) }
@@ -37,12 +39,16 @@ foreach ($version in '0.0.1','0.0.2') {
     dotnet publish OpenCfDrive.App/OpenCfDrive.App.csproj -c Release --artifacts-path "$out/build" -o "$out/app" -p:AdoptionLab=true -p:NativeDesktopLab=true -p:CfLab=true "-p:Version=$version"
     dotnet build "$PSScriptRoot/NativeLab.wixproj" -c Release "-p:Version=$version" "-p:LabSource=$out\app" -o "$out/$version"
 }
+$testTemp = New-Item -ItemType Directory -Path "$out\session"
 Invoke-LabInstaller /i '0.0.1'
 $worker = Start-LabWorker ''
 try {
     $key = Invoke-LabMessage workspace
-    if ($key -cnotmatch '^[0-9a-f]{32}$') { throw 'Workspace unavailable' }
-    $work = Join-Path ([IO.Path]::GetTempPath()) "ocfd-native20-$key"
+    if (!$key -or $key -cnotmatch '^[0-9a-f]{32}$') {
+        if ($key -cmatch '^startup-[-0-9]+$') { throw $key }
+        throw "Workspace unavailable (length $($key.Length), exited $($worker.HasExited), exit code $($worker.ExitCode))"
+    }
+    $work = Join-Path $testTemp.FullName "ocfd-native20-$key"
     Assert-LabMessage start Ready
     Assert-LabMessage scan 'Matched 3'
     Assert-LabMessage approve 'Verified 3'

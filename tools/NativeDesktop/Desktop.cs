@@ -35,7 +35,20 @@ internal static class NativeDesktop
             Application.Run(window);
             return 0;
         }
+#if PORTABLE_CFAPI
+        catch (Exception fault)
+        {
+            if (Console.IsOutputRedirected && args is ["--worker"] or ["--reconnect"])
+            {
+                var lines = new StackTrace(fault, true).GetFrames().Select(frame => frame.GetFileLineNumber())
+                    .Where(line => line > 0).Take(5);
+                Console.WriteLine($"startup-{fault.HResult}-{string.Join("-", lines)}");
+            }
+            return 1;
+        }
+#else
         catch { return 1; }
+#endif
 #endif
     }
 }
