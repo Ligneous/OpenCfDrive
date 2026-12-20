@@ -1,3 +1,4 @@
+#if ADOPTION_FIXTURE
 using Microsoft.Win32.SafeHandles;
 using OpenCfDrive.Core.Migration;
 using System.Buffers.Binary;
@@ -5,7 +6,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 
-namespace OpenCfDrive.App;
+namespace OpenCfDrive.Core.CloudFiles;
 
 // Each side of the desktop experiment is an ordinary generated folder.
 // Hold the roots and each relevant chain of parents against replacement.
@@ -29,8 +30,10 @@ internal sealed class ContinuousFiles : IDisposable
     private string Vault { get; }
     public string Binding { get; }
 
-    public ContinuousFiles(string parent, bool initialize)
+    private readonly NativeAdmission? _admitted;
+    public ContinuousFiles(string parent, bool initialize, NativeAdmission? admitted = null)
     {
+        _admitted = admitted;
         Local = Path.Combine(parent, "LabLocal");
         Remote = Path.Combine(parent, "LabRemote");
         Vault = Path.Combine(parent, "LabVault");
@@ -40,11 +43,13 @@ internal sealed class ContinuousFiles : IDisposable
             var binding = new List<string>();
             foreach (var folder in new[] { Local, Remote, Vault })
             {
-                if (initialize && !CreateDirectoryW(folder, IntPtr.Zero)) throw new IOException();
+                bool create = initialize && (admitted == null || folder == Vault);
+                if (create && !CreateDirectoryW(folder, IntPtr.Zero)) throw new IOException();
                 var handle = LocalInventory.Open(folder, true);
                 _handles.Add(handle);
-                var stamp = LocalInventory.Inspect(handle, true);
-                if (stamp.Id == 0 || initialize && Directory.EnumerateFileSystemEntries(folder).Any())
+                var stamp = admitted != null && folder == Local
+                    ? LocalInventory.InspectCloudRoot(handle) : LocalInventory.Inspect(handle, true);
+                if (stamp.Id == 0 || create && Directory.EnumerateFileSystemEntries(folder).Any())
                     throw new IOException();
                 binding.Add($"{stamp.Volume:x}-{stamp.Id:x}-{stamp.Created:x}");
             }
@@ -55,7 +60,9 @@ internal sealed class ContinuousFiles : IDisposable
 
     internal void Check(int reserveEntries = 0, long reserveBytes = 0)
     {
-        foreach (var root in _handles) LocalInventory.Inspect(root, true);
+        for (int i = 0; i < _handles.Count; i++)
+            if (i == 0 && _admitted != null) _admitted.InspectRoot(Local, _handles[i]);
+            else LocalInventory.Inspect(_handles[i], true);
         long retained = reserveBytes;
         int count = reserveEntries;
         if (count > 4096 || retained > 512 * MiB) throw new IOException();
@@ -76,9 +83,19 @@ internal sealed class ContinuousFiles : IDisposable
         async Task Scan(string path, LocalInventory.Stamp? expected, int depth)
         {
             if (depth > 24) throw new IOException();
-            using var folder = new LocalInventory(Path.Combine(root, path), expected);
+            using var folder = _admitted != null && root == Local && path == ""
+                ? LocalInventory.BoundRoot(root, _admitted) : new LocalInventory(Path.Combine(root, path), expected);
             foreach (var entry in folder.Children(path, token))
             {
+                if (_admitted != null && root == Local && _admitted.Contains(entry.Path))
+                {
+                    if (entry.Directory || entry.Snapshot != null || all.Count >= MaxEntries ||
+                        !forms.Add(entry.Path.Normalize())) throw new IOException();
+                    var resident = await _admitted.ReadResident(entry.Path, token);
+                    if (resident.Size > 128 * MiB || (bytes += resident.Size) > MaxBytes) throw new IOException();
+                    all.Add(entry.Path, resident);
+                    continue;
+                }
                 if (entry.Snapshot is not { } stamp || stamp.Id == 0 || all.Count >= MaxEntries ||
                     entry.Path.Length > 900 || !forms.Add(entry.Path.Normalize())) throw new IOException();
                 if (entry.Directory)
@@ -96,6 +113,7 @@ internal sealed class ContinuousFiles : IDisposable
         }
 
         await Scan("", null, 0);
+        if (_admitted != null && root == Local) _admitted.RequireAll(all);
         return all;
     }
 
@@ -108,7 +126,7 @@ internal sealed class ContinuousFiles : IDisposable
     // Existing parent IDs must still match the snapshot. New directories
     // enter the map only after verified creation. A removed source subtree
     // requires independent absence starting at its first missing ancestor.
-    internal static LocalInventory Parent(string root, string path, Dictionary<string, Node> tree,
+    internal LocalInventory Parent(string root, string path, Dictionary<string, Node> tree,
         out string? missing, bool allowMissing = false)
     {
         missing = null;
@@ -130,7 +148,8 @@ internal sealed class ContinuousFiles : IDisposable
         // Hold the whole verified chain continuously from the identity
         // checks until the dispatch has been settled. Never probe descendants
         // of a missing directory that might now contain a junction.
-        var chain = new LocalInventory(at, null);
+        var chain = _admitted != null && at == Local
+            ? LocalInventory.BoundRoot(at, _admitted) : new LocalInventory(at, null);
         try
         {
             foreach (var parent in parents)
@@ -275,3 +294,4 @@ internal sealed class ContinuousFiles : IDisposable
     [DllImport("kernel32.dll")]
     private static extern bool SetFileInformationByHandle(SafeFileHandle handle, int infoClass, byte[] data, uint size);
 }
+#endif

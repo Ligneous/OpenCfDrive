@@ -26,6 +26,10 @@ The [isolated synthetic prototype](https://github.com/Ligneous/OpenCfDrive/pull/
 
 ## Current integration candidate
 
+The [joined native experiment](docs/custom/desktop.md#resident-continuation) tests
+activation and background reconciliation on an adopted root. Keep live library
+admission closed. A single bounded recall is not general random access.
+
 P0.3 and P1.1 proceed together. The [portable synthetic worker](docs/custom/desktop.md) now watches two ordinary lab folders with a persistent queue. The [activity panel](docs/custom/activity.md) displays measured progress and groups receipts by scoped operation. The [bounded content probe](docs/custom/native-range.md) is separate. Next connect an admitted synthetic placeholder tree to the ongoing scheduler, independently verify receipts over a controlled transport and test installation, recovery and retention of queued local edits on a disposable runner. Keep production native activation disabled.
 
 The owner's diagnostic isolated an omitted path on the empty object. Use the [bounded metadata profile](docs/custom/object-read.md) to distinguish observed membership and request binding from a returned path. Neither authorizes hydration, writes, production conversion or ordinary startup. Keep live content tests and mutations separately gated.

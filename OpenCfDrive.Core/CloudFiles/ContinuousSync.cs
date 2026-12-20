@@ -1,3 +1,4 @@
+#if ADOPTION_FIXTURE
 using Stopwatch = System.Diagnostics.Stopwatch;
 using System.Security.Cryptography;
 using System.Text;
@@ -6,9 +7,9 @@ using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Control;
 using OpenCfDrive.Core.Migration;
 using OpenCfDrive.Core.Storage;
-using Node = OpenCfDrive.App.ContinuousFiles.Node;
+using Node = OpenCfDrive.Core.CloudFiles.ContinuousFiles.Node;
 
-namespace OpenCfDrive.App;
+namespace OpenCfDrive.Core.CloudFiles;
 
 // An opt-in, bounded two-folder experiment. The catalog and the local
 // adoption proof remain separate. No endpoint, caller path or cloud key.
@@ -39,14 +40,18 @@ internal sealed class ContinuousSync : IDisposable
     internal Action<DesktopProgress>? Observe { get; init; }
     internal bool LoseReceipt { get; init; }
 
-    internal ContinuousSync(SqliteMetadataStore store, string scope, Action request)
+    private readonly NativeAdmission? _admitted;
+    internal ContinuousSync(SqliteMetadataStore store, string scope, Action request, NativeAdmission? admitted = null)
     {
+        _admitted = admitted;
         _store = store;
         var initialize = store.GetConfig("desktop-roots") == "";
-        _files = new ContinuousFiles(Path.GetDirectoryName(store.DbPath)!, initialize);
+        if (admitted != null && admitted.Initial != initialize) throw new IOException();
+        _files = new ContinuousFiles(Path.GetDirectoryName(store.DbPath)!, initialize, admitted);
         _scope = Digest(scope + "/" + _files.Binding);
         try
         {
+            admitted?.Bind(_files.Binding);
             _files.Check();
             store.Continuous(_files.Binding, initialize);
             foreach (var root in new[] { _files.Local, _files.Remote })
@@ -119,22 +124,28 @@ internal sealed class ContinuousSync : IDisposable
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             Show(new("Waiting • Busy, changed or unsafe file", Blocked: true));
+            if (_admitted != null) throw;
         }
         catch
         {
             Show(new("Blocked • Check history", Blocked: true));
+            if (_admitted != null) throw;
         }
         finally { lock (_control) _inFlight = null; }
     }
 
     private async Task Reconcile(CancellationToken token)
     {
+        _admitted?.Verify(token);
         _files.Check();
         var db = _store.Continuous(_files.Binding, false);
         var baseline = db.Files.ToDictionary(x => x.Key, x =>
             JsonSerializer.Deserialize<Pair>(x.Value) ?? throw new IOException(), StringComparer.OrdinalIgnoreCase);
+        if (_admitted is { Initial: false })
+            _admitted.RequireAll(baseline.ToDictionary(x => x.Key, x => x.Value.Local, StringComparer.Ordinal));
         var left = await _files.Snapshot(_files.Local, token);
         var right = await _files.Snapshot(_files.Remote, token);
+        _admitted?.ValidateInitial(left, right);
         var names = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var path in left.Keys.Concat(right.Keys).Concat(baseline.Keys))
         {
@@ -159,6 +170,14 @@ internal sealed class ContinuousSync : IDisposable
                 continue;
             }
             var upload = b == old?.Remote;
+            if (_admitted?.Contains(path) == true && (!upload || a == null || b == null))
+            {
+                // Never replace or remove an adopted object in response to
+                // drift. Retain both versions until independent review.
+                conflicts.Add(new(Digest(JsonSerializer.Serialize(new { path, a, b, old })), Backend,
+                    _scope, ActivityKind.Conflict, path, null, null, 0, "adopted"));
+                continue;
+            }
             if ((!upload && a != old?.Local) || (a != null && b != null && a.Directory != b.Directory))
             {
                 var stamp = Digest(JsonSerializer.Serialize(new { path, a, b, old }));
@@ -229,6 +248,7 @@ internal sealed class ContinuousSync : IDisposable
         }
         if (jobs.Length + conflicts.Count + matched.Count + db.Queue.Count != 0)
             _store.PrepareContinuous(db, matched, jobs.Select(j => j.Job).ToArray(), conflicts, _scope);
+        _admitted?.Activate(token);
         var total = jobs.Sum(j => j.Change.Bytes);
         var outstanding = total;
         for (int i = 0; i < jobs.Length; i++)
@@ -264,14 +284,17 @@ internal sealed class ContinuousSync : IDisposable
         var from = c.Upload ? _files.Local : _files.Remote;
         var into = c.Upload ? _files.Remote : _files.Local;
         var current = c.To ?? c.Path;
-        using var a = ContinuousFiles.Parent(from, current, source, out var missing, c.From == null);
-        using var b = ContinuousFiles.Parent(into, current, target, out _);
-        using var oldSource = c.To == null ? null : ContinuousFiles.Parent(from, c.Path, source, out missing, true);
-        using var oldTarget = c.To == null ? null : ContinuousFiles.Parent(into, c.Path, target, out _);
+        using var a = _files.Parent(from, current, source, out var missing, c.From == null);
+        using var b = _files.Parent(into, current, target, out _);
+        using var oldSource = c.To == null ? null : _files.Parent(from, c.Path, source, out missing, true);
+        using var oldTarget = c.To == null ? null : _files.Parent(into, c.Path, target, out _);
         var input = ContinuousFiles.Full(from, current);
         var prior = ContinuousFiles.Full(into, c.Path);
         var output = ContinuousFiles.Full(into, current);
-        using var src = c.From == null ? null : ContinuousFiles.Lock(input, c.From);
+        var adopted = _admitted?.Contains(current) == true;
+        if (adopted && (!c.Upload || c.To != null || c.From == null || c.Prior == null)) throw new IOException();
+        using var src = c.From == null ? null : adopted
+            ? _admitted!.LockResident(current, c.From.Stamp) : ContinuousFiles.Lock(input, c.From);
         using var previous = c.Prior == null ? null : ContinuousFiles.Lock(prior, c.Prior, true);
         if (previous != null)
         {
@@ -288,6 +311,7 @@ internal sealed class ContinuousSync : IDisposable
             if (c.To != null || c.From == null) ContinuousFiles.Absent(missing ?? ContinuousFiles.Full(from, c.Path));
             if (c.To != null || c.Prior == null) ContinuousFiles.Absent(output);
             if (!_store.StillCurrent(_store.ExpectedGeneration)) throw new IOException();
+            _admitted?.Verify(token);
             token.ThrowIfCancellationRequested();
             var direction = c.Upload ? GuardDirection.Outgoing : GuardDirection.Incoming;
             var risk = c.From == null ? new Impact(1, 0, 0, 0, c.Prior!.Size) : c.To != null
@@ -348,3 +372,4 @@ internal sealed class ContinuousSync : IDisposable
         _files.Dispose();
     }
 }
+#endif

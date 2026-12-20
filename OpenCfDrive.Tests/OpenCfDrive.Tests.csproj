@@ -36,7 +36,7 @@
     <Compile Include="..\tests\Adoption\BatchContracts.cs" />
     <Compile Include="..\tools\NativeDesktop\HostedVerifier.cs" />
     <Compile Include="..\tools\NativeDesktop\SyntheticPair.cs" />
-    <Compile Include="..\tools\NativeDesktop\ContinuousSync.cs;..\tools\NativeDesktop\ContinuousFiles.cs;..\tools\NativeDesktop\ContinuousTests.cs" />
+    <Compile Include="..\tools\NativeDesktop\ContinuousTests.cs" />
     <Compile Include="..\tools\NativeDesktop\Worker.cs;..\tools\NativeDesktop\SyntheticWriter.cs;..\tools\NativeDesktop\WorkerTests.cs" />
     <ProjectReference Include="..\tools\AdoptionProbe\AdoptionProbe.csproj" />
   </ItemGroup>

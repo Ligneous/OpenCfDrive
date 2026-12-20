@@ -116,7 +116,8 @@ public sealed partial class SqliteMetadataStore
     public IReadOnlyList<ActivityEvent> Activities(int limit = 50, string search = "", ActivityKind? kind = null,
         ActivityState? state = null, DateTimeOffset? from = null, DateTimeOffset? until = null,
         ActivityEvent? after = null, bool oldest = false, bool excludeTransfers = false,
-        CancellationToken cancellationToken = default, bool latestOnly = false, ActivityEvent? operation = null)
+        CancellationToken cancellationToken = default, bool latestOnly = false, ActivityEvent? operation = null,
+        bool reviewOnly = false)
     {
         if (limit is < 1 or > 250 || search.Length > 4096) throw new ArgumentOutOfRangeException();
         using var db = new SqliteConnection(new SqliteConnectionStringBuilder
@@ -146,6 +147,7 @@ public sealed partial class SqliteMetadataStore
             cmd.Parameters.AddWithValue("$state", state.ToString());
         }
         if (excludeTransfers) clauses.Add("Kind NOT IN ('Upload','Download')");
+        if (reviewOnly) clauses.Add("State IN ('Blocked','Failed','Unknown','Acknowledged','Waiting')");
         if (search.Length > 0)
         {
             // Literal CJK, digits and punctuation have no casing. Avoid marshaling

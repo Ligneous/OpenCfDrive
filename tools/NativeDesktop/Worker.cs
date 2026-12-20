@@ -29,7 +29,7 @@ internal sealed class NativeWorker : IAsyncDisposable
     private const string Label = "Koofr Native Lab";
 
     internal static string DirectoryPath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OpenCfDrive.Native.Synthetic.18");
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OpenCfDrive.Native.Synthetic.19");
     internal static string LocalPath => Path.Combine(DirectoryPath, "LabLocal");
     internal static string RemotePath => Path.Combine(DirectoryPath, "LabRemote");
     internal static string SamplesPath => Path.Combine(DirectoryPath, "Samples");
@@ -143,7 +143,7 @@ internal sealed class NativeWorker : IAsyncDisposable
                 case "approve" when _session != null && _scanned && !_reviewed:
                     var check = await _session.RehearseAsync(_ => { }, token);
                     if (check.Cancelled || check.Failed != 0 || check.Verified != 3) throw new IOException();
-                    _sync = new ContinuousSync(_store, Scope, _scheduler.RequestLocalRun);
+                    _sync = CloudSyncEngine.OpenNativeLab(_store, _inventory.Backend, _scheduler.RequestLocalRun);
                     _store.RecordActivity(Guid.NewGuid().ToString("N"), Label, Scope, ActivityKind.Review,
                         ActivityState.Succeeded, "catalog", size: check.VerifiedBytes,
                         source: ActivitySource.User, reason: "Rehearsal only. Files unchanged.");
@@ -164,7 +164,14 @@ internal sealed class NativeWorker : IAsyncDisposable
                     return "Read 4,096 bytes • Offset 123";
 #if HOSTED_NATIVE
                 case "cfapi" when _reviewed:
-                    await HostedCycle.Run(_store, token);
+                    try { await HostedCycle.Run(_store, token); }
+                    catch (Exception ex)
+                    {
+                        _healthy = false;
+                        var frames = new System.Diagnostics.StackTrace(ex, true).GetFrames()
+                            .Where(f => f.GetFileLineNumber() > 0).Take(8);
+                        return "Blocked " + string.Join("-", frames.Select(f => f.GetFileLineNumber()));
+                    }
                     return "Resident • Handoff verified";
 #endif
                 case "exercise" when _reviewed:

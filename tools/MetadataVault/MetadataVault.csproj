@@ -11,5 +11,8 @@
   <ItemGroup>
     <AssemblyMetadata Include="CollectorDigest" Value="$(CollectorDigest)" />
     <AssemblyMetadata Include="RangeDigest" Value="$(RangeDigest)" />
+    <AssemblyMetadata Include="ProviderDigest" Value="$(ProviderDigest)" />
+    <AssemblyMetadata Include="ReaderDigest" Value="$(ReaderDigest)" />
+    <AssemblyMetadata Include="ReaderLibraryDigest" Value="$(ReaderLibraryDigest)" />
   </ItemGroup>
 </Project>
