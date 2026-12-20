@@ -164,7 +164,14 @@ internal sealed class NativeWorker : IAsyncDisposable
                     return "Read 4,096 bytes • Offset 123";
 #if HOSTED_NATIVE
                 case "cfapi" when _reviewed:
-                    await HostedCycle.Run(_store, token);
+                    try { await HostedCycle.Run(_store, token); }
+                    catch (Exception ex)
+                    {
+                        _healthy = false;
+                        var frames = new System.Diagnostics.StackTrace(ex, true).GetFrames()
+                            .Where(f => f.GetFileLineNumber() > 0).Take(8);
+                        return "Blocked " + string.Join("-", frames.Select(f => f.GetFileLineNumber()));
+                    }
                     return "Resident • Handoff verified";
 #endif
                 case "exercise" when _reviewed:

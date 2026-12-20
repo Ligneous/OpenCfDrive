@@ -124,10 +124,12 @@ internal sealed class ContinuousSync : IDisposable
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             Show(new("Waiting • Busy, changed or unsafe file", Blocked: true));
+            if (_admitted != null) throw;
         }
         catch
         {
             Show(new("Blocked • Check history", Blocked: true));
+            if (_admitted != null) throw;
         }
         finally { lock (_control) _inFlight = null; }
     }

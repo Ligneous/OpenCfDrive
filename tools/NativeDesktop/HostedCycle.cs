@@ -36,7 +36,14 @@ internal static class HostedCycle
                         ("range", "Read "), ("exercise", "Scratch cycle"), ("cfapi", "Resident")
                     })
                     {
-                        if (!(await link.Send(op)).StartsWith(prefix, StringComparison.Ordinal)) return stage;
+                        var receipt = await link.Send(op);
+                        if (!receipt.StartsWith(prefix, StringComparison.Ordinal))
+                        {
+                            if (op == "cfapi" && receipt.StartsWith("Blocked ") &&
+                                int.TryParse(receipt.Split(' ')[1].Split('-')[0], out var line) && line > 0)
+                                return 10000 + line;
+                            return stage;
+                        }
                         stage++;
                     }
                 }
