@@ -177,7 +177,7 @@ internal sealed class LocalInventory : IDisposable
     private static Stamp InspectHandle(SafeFileHandle handle, bool directory, bool resident)
     {
         if (!GetFileInformationByHandle(handle, out var info) ||
-            (resident && !info.Attributes.HasFlag(FileAttributes.ReparsePoint)) ||
+            (resident && !directory && !info.Attributes.HasFlag(FileAttributes.ReparsePoint)) ||
             !Safe(resident ? info.Attributes & ~FileAttributes.ReparsePoint : info.Attributes) ||
             info.Attributes.HasFlag(FileAttributes.Directory) != directory || (!directory && info.Links != 1))
             throw new IOException("Unsafe or inaccessible item.");
