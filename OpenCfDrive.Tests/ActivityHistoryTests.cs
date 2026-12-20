@@ -19,6 +19,23 @@ public sealed class ActivityHistoryTests : IDisposable
     public void Dispose() => SqliteMetadataStore.Delete(_path);
 
     [Fact]
+    public void SearchFindsLiteralPathsAndMoveTargetsWithoutRevivingQueuedVersions()
+    {
+        const string source = "\u6848\u4f8b/5%_01.txt";
+        const string target = "\u8d44\u6599/R\u00e9sum\u00e9.txt";
+        foreach (var state in new[] { ActivityState.Queued, ActivityState.Succeeded })
+            _store.RecordActivity("move", "sample", "root", ActivityKind.Move, state, source, target);
+        _store.RecordActivity("next", "sample", "root", ActivityKind.Upload, ActivityState.Queued,
+            "\u6848\u4f8b/52201.txt");
+        foreach (var term in new[] { "\u6848\u4f8b/5%_", "5%_01", "\u8d44\u6599", "\u8d44\u6599/R\u00c9SUM\u00c9" })
+        {
+            Assert.Equal(2, _store.Activities(search: term).Count);
+            Assert.Equal(ActivityState.Succeeded, Assert.Single(_store.Activities(search: term, latestOnly: true)).State);
+            Assert.Empty(_store.Activities(search: term, latestOnly: true, state: ActivityState.Queued));
+        }
+    }
+
+    [Fact]
     public void AcknowledgementsAreNotSuccessfulDeletes()
     {
         _store.RecordActivity("op", "sample", "root", ActivityKind.RemoteDelete,

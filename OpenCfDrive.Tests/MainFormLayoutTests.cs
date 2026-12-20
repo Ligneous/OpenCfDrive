@@ -26,6 +26,37 @@ public sealed class MainFormLayoutTests
 
     public static TheoryData<string> States => new(Samples.Names);
 
+    [Fact]
+    public void NativePanelTracksLiveWorkWithoutCountingItsQueuedRecordTwice() => Sta.Run(() =>
+    {
+        var active = new DesktopProgress("Uploading", "Sample.jpg", Upload: true, Done: 1024, Size: 4096,
+            Speed: 1024, Remaining: 2, RemainingBytes: 4096, Active: true, TotalFiles: 2, TotalBytes: 5120, OperationId: "test");
+        Assert.Contains("~4 s", NativeActivityPanel.BatchSummary(active));
+        foreach (var idle in new[] { active with { Active = false }, active with { Speed = 0 },
+                     active with { Blocked = true }, active with { Paused = true } })
+            Assert.DoesNotContain("~", NativeActivityPanel.BatchSummary(idle));
+        var queued = new ActivityEvent(1, active.OperationId, "NativeContinuous", "lab", ActivityKind.Upload,
+            ActivityState.Queued, active.Path, null, DateTimeOffset.UtcNow, active.Size, null, null,
+            ActivitySource.Engine, null, null);
+        using var panel = new NativeActivityPanel(_ => { }) { Opacity = 0 };
+        panel.Size = new Size(panel.Font.Height * 25, panel.Font.Height * 31);
+        panel.Show();
+        var list = Descendants(panel).OfType<TransferListBox>().Single();
+        Button Find(string label) => Descendants(panel).OfType<Button>().Single(b => b.Text == label);
+        panel.Display(active.Status, [queued], true, false, active, true);
+        Assert.Single(list.Items);
+        Assert.True(Find("Cancel").Visible);
+        Assert.True(Find("Folder").Enabled);
+        Assert.Equal(200, Descendants(panel).OfType<ProgressBar>().Single().Value);
+        panel.Display("Needs attention", [queued], true, false, new("Conflict", Blocked: true), true);
+        Assert.False(Find("Cancel").Visible);
+        Assert.True(Find("Pause").Enabled);
+        Assert.Contains("Queued", list.Items[0]!.ToString());
+        panel.Display("Paused by you", [queued], true, false, new("Paused by you", Paused: true), true);
+        Assert.True(Find("Resume").Enabled);
+        Assert.False(Find("Folder").Enabled);
+    });
+
     /// <summary>Each state, light and dark.</summary>
     public static TheoryData<string, bool> StatesLightAndDark
     {

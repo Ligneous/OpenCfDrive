@@ -213,9 +213,8 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
         if (item.Size != bytes.Length || item.ModifiedTime != KoofrSample.Time ||
             item.Hash != "md5:" + Convert.ToHexStringLower(MD5.HashData(bytes))) throw new IOException();
         var count = _backend.BytesReceived;
-        await using var response = await _backend.OpenRangeAsync(path, 123, 4096, token);
         var page = new byte[4096];
-        await response.ReadExactlyAsync(page, token);
+        if (await _backend.ReadAtAsync(path, 123, page, token) != page.Length) throw new IOException();
         if (_backend.BytesReceived - count != page.Length || !page.AsSpan().SequenceEqual(bytes.AsSpan(123, page.Length)))
             throw new IOException();
     }

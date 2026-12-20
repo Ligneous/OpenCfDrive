@@ -1,4 +1,4 @@
-//go:build metaread
+//go:build metaread || rangeread
 
 package main
 
@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"os"
 	"strings"
-	"time"
 	"unicode"
 
 	"example.org/koofrcontract/internal/catalog"
@@ -38,6 +37,10 @@ func (g grant) sealFor(image string) string {
 }
 
 func parseGrant(in io.Reader, image string) (grant, bool) {
+	return parseBoundGrant(in, image, func(g grant) string { return g.sealFor(image) })
+}
+
+func parseBoundGrant(in io.Reader, image string, seal func(grant) string) (grant, bool) {
 	b, err := io.ReadAll(io.LimitReader(in, 4097))
 	defer clear(b)
 	if err != nil || len(b) > 4096 || !strict.UniqueJSON(b) {
@@ -51,7 +54,7 @@ func parseGrant(in io.Reader, image string) (grant, bool) {
 	if !g.valid() || len(image) != 64 || g.email == "" || len(g.email) > 254 || strings.Contains(g.email, ":") ||
 		strings.IndexFunc(g.email, unicode.IsSpace) >= 0 || strings.IndexFunc(g.email, unicode.IsControl) >= 0 ||
 		strings.Count(g.email, "@") != 1 || len(g.password) == 0 || len(g.password) > 1024 ||
-		strings.IndexFunc(g.password, unicode.IsControl) >= 0 || v["scope"] != g.sealFor(image) {
+		strings.IndexFunc(g.password, unicode.IsControl) >= 0 || v["scope"] != seal(g) {
 		return grant{}, false
 	}
 	return g, true
@@ -83,7 +86,7 @@ type metered struct {
 
 func (m metered) RoundTrip(r *http.Request) (*http.Response, error) {
 	i := m.o.calls
-	if i >= 6 || i >= len(m.targets) || r.Method != "GET" || r.URL.String() != origin+m.targets[i] ||
+	if i >= 8 || i >= len(m.targets) || r.Method != "GET" || r.URL.String() != origin+m.targets[i] ||
 		r.URL.RequestURI() != m.targets[i] || r.URL.Opaque != "" || r.Host != r.URL.Host || r.Body != nil ||
 		r.ContentLength != 0 || len(r.Header) != 3 || r.Header.Get("Accept") != "application/json" ||
 		r.Header.Get("User-Agent") != "go koofrclient" || !strings.HasPrefix(r.Header.Get("Authorization"), "Basic ") {
@@ -174,16 +177,29 @@ func (h hints) conflicts(other hints) bool {
 }
 
 func readMetadata(ctx context.Context, g grant, tr http.RoundTripper) outcome {
+	return observe(ctx, g, tr, []int{0, 1, 2, 3, 4, 5}, nil)
+}
+
+// The metadata build only uses the original plan. The separately compiled
+// content build repeats its selected info queries after the bounded sample.
+func observe(ctx context.Context, g grant, tr http.RoundTripper, plan []int, sample func() string) outcome {
 	o := blank()
 	if !g.valid() || g.email == "" || g.password == "" {
 		return o
 	}
 	parent := g.folder + "/catalog"
-	wire := metered{tr, g.targets(), &o}
+	targets := g.targets()
+	order := make([]string, len(plan))
+	for n, i := range plan {
+		order[n] = targets[i]
+	}
+	wire := metered{tr, order, &o}
 	var first map[string]catalog.Entry
 	evidence := make(map[string]hints, catalog.Count)
 	var observed [2]string
-	for i, target := range wire.targets {
+	var infoHints [2]hints
+	for n, target := range wire.targets {
+		i := plan[n]
 		o.result = "protocol"
 		limit := int64(16384)
 		if i == 2 || i == 5 {
@@ -242,8 +258,8 @@ func readMetadata(ctx context.Context, g grant, tr http.RoundTripper) outcome {
 			o.result = "object"
 			name := [2]string{"empty", "original"}[i-3]
 			entry := first[name]
-			observed[i-3] = pathBasis(f, parent+"/"+name)
-			if observed[i-3] == "" {
+			basis := pathBasis(f, parent+"/"+name)
+			if basis == "" {
 				o.field = "path"
 				return o
 			}
@@ -257,9 +273,17 @@ func readMetadata(ctx context.Context, g grant, tr http.RoundTripper) outcome {
 				return o
 			}
 			h, valid := readHints(f)
-			if !valid || h.conflicts(evidence[name]) {
+			if !valid || h.conflicts(evidence[name]) ||
+				(observed[i-3] != "" && (observed[i-3] != basis || infoHints[i-3] != h)) {
 				o.result = "changed"
 				return o
+			}
+			observed[i-3], infoHints[i-3] = basis, h
+			if sample != nil && i == 4 && n+1 < len(plan) && plan[n+1] != 5 {
+				if failure := sample(); failure != "" {
+					o.result = failure
+					return o
+				}
 			}
 		}
 	}
@@ -267,7 +291,7 @@ func readMetadata(ctx context.Context, g grant, tr http.RoundTripper) outcome {
 		o.result = networkError(ctx.Err())
 		return o
 	}
-	if o.calls != 6 {
+	if o.calls != len(plan) {
 		o.result = "protocol"
 		return o
 	}
@@ -277,52 +301,23 @@ func readMetadata(ctx context.Context, g grant, tr http.RoundTripper) outcome {
 	return o
 }
 
-func automated(args []string) outcome {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if len(args) == 0 {
-		g := grant{scope{"sample", "native", "/ocfd-lab-" + strings.Repeat("a", 32)}, "fixture.invalid", "sample"}
-		return readMetadata(ctx, g, &offlineMetadata{})
-	}
-	if len(args) != 1 || args[0] != "--authorized-metadata" {
-		return blank()
-	}
+func pinnedImage() string {
 	if stat, err := os.Stdin.Stat(); err != nil || stat.Mode()&os.ModeNamedPipe == 0 {
-		return blank()
+		return ""
 	}
 	path, err := os.Executable()
 	if err != nil {
-		return blank()
+		return ""
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return blank()
+		return ""
 	}
 	h := sha256.New()
 	_, err = io.Copy(h, f)
 	f.Close()
 	if err != nil {
-		return blank()
+		return ""
 	}
-	g, ok := parseGrant(os.Stdin, fmt.Sprintf("%x", h.Sum(nil)))
-	if !ok {
-		return blank()
-	}
-	tr := transport()
-	defer tr.CloseIdleConnections()
-	return readMetadata(ctx, g, tr)
-}
-
-func main() {
-	o := blank()
-	defer func() {
-		if recover() != nil {
-			o = blank()
-		}
-		o.print(os.Stdout)
-		if o.result != "ok" {
-			os.Exit(1)
-		}
-	}()
-	o = automated(os.Args[1:])
+	return fmt.Sprintf("%x", h.Sum(nil))
 }

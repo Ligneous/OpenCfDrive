@@ -9,6 +9,9 @@ internal sealed class NativeActivityPanel : Form
     private readonly Label _status;
     private readonly Button _pause;
     private readonly Button _folder;
+    private readonly Button _cancel;
+    private readonly ProgressBar _overall = new() { Dock = DockStyle.Top, Height = 5, Maximum = 1000,
+        AccessibleName = "Batch transfer progress", Margin = new Padding(14, 0, 14, 6) };
     private readonly Label _empty;
     private readonly TransferListBox _activity = new() { Dock = DockStyle.Fill };
     private readonly Font _heading;
@@ -16,7 +19,7 @@ internal sealed class NativeActivityPanel : Form
     private long _lastHide = -1000;
     private readonly Action<string> _command;
 
-    internal NativeActivityPanel(Action<string> command)
+    internal NativeActivityPanel(Action<string> command, Action<ActivityEvent>? inspect = null)
     {
         _command = command;
         FormBorderStyle = FormBorderStyle.None;
@@ -36,10 +39,10 @@ internal sealed class NativeActivityPanel : Form
         _empty.TextAlign = ContentAlignment.MiddleCenter;
         var body = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4,
+            Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5,
             ColumnStyles = { new ColumnStyle(SizeType.Percent, 100) },
             RowStyles = { new RowStyle(SizeType.AutoSize), new RowStyle(SizeType.AutoSize),
-                new RowStyle(SizeType.Percent, 100), new RowStyle(SizeType.AutoSize) }
+                new RowStyle(SizeType.AutoSize), new RowStyle(SizeType.Percent, 100), new RowStyle(SizeType.AutoSize) }
         };
         var top = new TableLayoutPanel
         {
@@ -55,10 +58,15 @@ internal sealed class NativeActivityPanel : Form
         top.Controls.Add(settings, 1, 0);
         body.Controls.Add(top, 0, 0);
         body.Controls.Add(_status, 0, 1);
+        body.Controls.Add(_overall, 0, 2);
         var rows = new Panel { Dock = DockStyle.Fill };
         rows.Controls.AddRange([_activity, _empty]);
-        _activity.Chosen += _ => Dispatch("history");
-        body.Controls.Add(rows, 0, 2);
+        _activity.Chosen += transfer =>
+        {
+            if (transfer.Activity is { } entry && inspect != null) { Hide(); inspect(entry); }
+            else Dispatch(transfer.Activity == null ? "local" : "history");
+        };
+        body.Controls.Add(rows, 0, 3);
         Button Quick(string label)
         {
             var b = Theme.Button(label);
@@ -66,36 +74,74 @@ internal sealed class NativeActivityPanel : Form
             b.Padding = new(6, 3, 6, 3);
             return b;
         }
-        _folder = Quick("Samples");
-        _folder.Click += (_, _) => Dispatch("folder");
+        _folder = Quick("Folder");
+        _folder.Click += (_, _) => Dispatch("local");
         _pause = Quick("Pause");
         _pause.Click += (_, _) => Dispatch((string)_pause.Tag!);
         var history = Quick("All activity");
         history.Click += (_, _) => Dispatch("history");
-        var bottom = Theme.ButtonRow(_folder, _pause, history);
+        _cancel = Quick("Cancel");
+        _cancel.Click += (_, _) => Dispatch("cancel");
+        _tips.SetToolTip(_cancel, "Cancel the active copy and pause. Pending work is kept.");
+        var bottom = Theme.ButtonRow(_folder, _pause, _cancel, history);
         bottom.Padding = new(10, 4, 0, 6);
         bottom.BackColor = Theme.Page;
-        body.Controls.Add(bottom, 0, 3);
+        body.Controls.Add(bottom, 0, 4);
         Controls.Add(body);
     }
 
-    internal void Display(string message, IReadOnlyList<ActivityEvent> rows, bool connected, bool busy)
+    internal static string BatchSummary(DesktopProgress? snapshot)
     {
-        var paused = message.StartsWith("Paused by you", StringComparison.Ordinal);
-        var attention = message.StartsWith("Paused", StringComparison.Ordinal) || message.StartsWith("Blocked", StringComparison.Ordinal);
-        _status.Text = message;
+        if (snapshot is not { Remaining: > 0, RemainingBytes: >= 0 } p) return "";
+        var text = $"{p.Remaining:N0} {(p.Remaining == 1 ? "file" : "files")} left  ·  {MainForm.FormatBytes(p.RemainingBytes)}";
+        // Only estimate while bytes are actually moving. Never count an
+        // adopted file as transferred or turn verification into a time estimate.
+        if (!p.Active || p.Paused || p.Blocked || p.Speed <= 0 || p.RemainingBytes == 0) return text;
+        var seconds = (long)Math.Ceiling((double)p.RemainingBytes / p.Speed);
+        if (seconds is <= 0 or > 86400) return text;
+        var eta = seconds switch
+        {
+            < 60 => $"{seconds} s",
+            < 3600 => $"{(seconds + 59) / 60} min",
+            _ => $"{seconds / 3600d:0.#} h"
+        };
+        return $"{text}  ·  ~{eta}";
+    }
+
+    internal void Display(string message, IReadOnlyList<ActivityEvent> rows, bool connected, bool busy,
+        DesktopProgress? progress = null, bool reviewed = false)
+    {
+        var paused = progress?.Paused == true || message.StartsWith("Paused by you", StringComparison.Ordinal);
+        var attention = progress?.Blocked == true || message.StartsWith("Paused", StringComparison.Ordinal) ||
+            message.StartsWith("Blocked", StringComparison.Ordinal) || message.StartsWith("Needs attention", StringComparison.Ordinal);
+        var active = connected && !attention && !paused && progress is { Active: true };
+        var summary = BatchSummary(progress);
+        _status.Text = summary.Length == 0 ? message : message + Environment.NewLine + summary;
+        _overall.Visible = progress is { Remaining: > 0, TotalBytes: > 0 } && progress.RemainingBytes <= progress.TotalBytes;
+        if (progress is { TotalBytes: > 0 })
+            _overall.Value = (int)Math.Clamp((progress.TotalBytes - progress.RemainingBytes) / (double)progress.TotalBytes * _overall.Maximum, 0, _overall.Maximum);
         _status.ForeColor = SystemInformation.HighContrast ? SystemColors.WindowText :
             paused ? Theme.Busy : attention ? Theme.Problem : !connected || busy ? Theme.Subtle : SystemColors.ControlText;
-        _title.Text = "Native Lab   ·   " + (paused ? "Paused" : attention ? "Needs attention" : busy ? "Working" :
+        _title.Text = "Native Lab   ·   " + (paused ? "Paused" : attention ? "Needs attention" : active ? "Syncing" : busy ? "Working" :
             connected ? "Synthetic catalog" : "Stopped");
         AccessibleName = $"{_title.Text}. {message}";
-        _pause.Enabled = !busy && (!connected || !attention || paused);
+        _pause.Enabled = !busy;
         _pause.Text = !connected ? "Start" : paused ? "Resume" : "Pause";
         _pause.Tag = !connected ? "start" : paused ? "resume" : "pause";
-        _folder.Enabled = connected && !busy;
-        _activity.ShowTransfers(TransferList.Empty with { History = rows });
-        _activity.Visible = rows.Count > 0;
-        _empty.Visible = rows.Count == 0;
+        _folder.Enabled = reviewed && connected && !busy && !paused;
+        _cancel.Visible = active;
+        _cancel.Enabled = active && !busy;
+        Transfer[] moving = [];
+        if (active && progress is { } p)
+        {
+            moving = [new(1, p.Upload ? TransferKind.Upload : TransferKind.Download, p.Path,
+                p.Size, TransferState.Active, DateTimeOffset.Now, p.Done, p.Speed > 0 ? p.Speed : null)];
+            if (p.OperationId.Length != 0)
+                rows = rows.Where(x => x.Backend != "NativeContinuous" || x.OperationId != p.OperationId).ToArray();
+        }
+        _activity.ShowTransfers(new TransferList(moving, []) { History = rows });
+        _activity.Visible = active || rows.Count > 0;
+        _empty.Visible = !active && rows.Count == 0;
     }
 
     internal void Toggle(Point cursor)

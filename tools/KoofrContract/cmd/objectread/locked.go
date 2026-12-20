@@ -1,4 +1,4 @@
-//go:build !objectread && !objectdiag && !metaread
+//go:build !objectread && !objectdiag && !metaread && !rangeread
 
 package main
 

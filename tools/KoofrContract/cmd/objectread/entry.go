@@ -1,4 +1,4 @@
-//go:build !metaread
+//go:build !metaread && !rangeread
 
 package main
 

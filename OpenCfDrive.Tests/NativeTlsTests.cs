@@ -140,6 +140,65 @@ public sealed class NativeTlsTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task RandomReadsClipAtEofAndReuseOnlyAVerifiedCompleteVersion()
+    {
+        var payload = "fixture-a"u8.ToArray();
+        var files = new Dictionary<string, byte[]> { ["original"] = payload, ["empty"] = [] };
+        await using var server = new NativeTlsFixture(files);
+        using var backend = server.Connect();
+        var page = new byte[16];
+        await Refused(() => backend.ReadAtAsync("original", 1, page, default));
+        await backend.StatAsync("original", default);
+        await backend.StatAsync("empty", default);
+        Assert.Equal(0, await backend.ReadAtAsync("empty", 0, page, default));
+        Assert.Equal(0, await backend.ReadAtAsync("original", 9, page, default));
+        Assert.Equal(0, await backend.ReadAtAsync("original", long.MaxValue, page, default));
+        Assert.Equal(0, await backend.ReadAtAsync("original", 1, Memory<byte>.Empty, default));
+        Assert.Equal(0, server.ContentRequests);
+        foreach (var offset in new[] { 1, 0, 3, 7, 3, 8 })
+        {
+            var count = await backend.ReadAtAsync("original", offset, page.AsMemory(0, 2), default);
+            Assert.Equal(Math.Min(9 - offset, 2), count);
+            Assert.Equal(payload[offset..(offset + count)], page[..count]);
+        }
+        Assert.Equal(6, server.ContentRequests);
+        await Task.WhenAll(Enumerable.Range(0, 6).Select(async _ =>
+        {
+            var reader = new byte[16];
+            Assert.Equal(9, await backend.ReadAtAsync("original", 0, reader, default));
+            Assert.Equal(payload, reader[..9]);
+            reader[0] = 0;
+        }));
+        Assert.Equal(7, server.ContentRequests);
+        Assert.Equal(0, backend.ReservedBytes);
+        files["original"] = "fixture-b"u8.ToArray();
+        Array.Fill(page, (byte)42);
+        await Refused(() => backend.ReadAtAsync("original", 1, page, default));
+        Assert.All(page, b => Assert.Equal(42, b));
+        Assert.Equal(7, server.ContentRequests);
+    }
+
+    [Fact]
+    public async Task FailedAndCancelledReadsNeverSeedTheCache()
+    {
+        await using var server = Server();
+        using var backend = server.Connect();
+        await backend.StatAsync(Sample, default);
+        var buffer = new byte[10];
+        server.Fault = "corrupt";
+        await Refused(() => backend.ReadAtAsync(Sample, 0, buffer, default));
+        Assert.All(buffer, b => Assert.Equal(0, b));
+        server.Fault = "";
+        Assert.Equal(10, await backend.ReadAtAsync(Sample, 0, buffer, default));
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => backend.ReadAtAsync(Sample, 0, buffer, cancelled.Token));
+        server.Fault = "revoked";
+        await Refused(() => backend.ReadAtAsync(Sample, 0, buffer, default));
+        Assert.Equal(2, server.ContentRequests);
+    }
+
+    [Fact]
     public async Task InvalidAuthenticationStopsBeforeMetadata()
     {
         await using var server = Server();

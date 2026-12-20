@@ -5,7 +5,12 @@ using OpenCfDrive.Core.CloudFiles;
 namespace OpenCfDrive.Core.Storage;
 
 internal sealed record GuardActivity(string Operation, string Backend, string Scope, ActivityKind Kind, string Path,
-    string? Target, long? Size, long? Bytes, string Evidence);
+    string? Target, long? Size, long? Bytes, string Evidence)
+{
+#if ADOPTION_FIXTURE
+    internal ContinuousReceipt? LabReceipt { get; init; }
+#endif
+}
 
 internal enum GuardDirection { Incoming, Outgoing }
 internal enum GuardSource { Sync, Replay, MoveOut, Explicit, BackendFailure }
@@ -136,6 +141,10 @@ public sealed partial class SqliteMetadataStore
         command.Transaction = transaction;
         if (PendingHold(command, this) != null)
             throw new InvalidOperationException("An earlier operation needs reconciliation.");
+#if ADOPTION_FIXTURE
+        if (operation?.Backend == ContinuousBackend)
+            RequireQueuedContinuous(command, operation);
+#endif
 
         // Completed exposure remains charged for a rolling interval. Count
         // future rows too if the clock moved back. Outstanding work never expires.
@@ -223,7 +232,12 @@ public sealed partial class SqliteMetadataStore
 
     private static void RecordGuardActivity(SqliteCommand command, long id, GuardActivity entry, ActivityState state) =>
         Append(command, entry.Operation, entry.Kind, state, entry.Path, entry.Target, entry.Size,
-            transferred: state == ActivityState.Succeeded ? entry.Bytes : null, source: ActivitySource.User,
+            transferred: state == ActivityState.Succeeded ? entry.Bytes : null,
+#if ADOPTION_FIXTURE
+            source: entry.Backend == ContinuousBackend ? ActivitySource.Engine : ActivitySource.User,
+#else
+            source: ActivitySource.User,
+#endif
             related: $"plan/{id}/{entry.Evidence}", backend: entry.Backend, scope: entry.Scope);
 
     internal void RecordProgress(long id, long completed, GuardState state, GuardActivity? operation = null)
@@ -262,6 +276,8 @@ public sealed partial class SqliteMetadataStore
 #if ADOPTION_FIXTURE
             if (operation.Backend == PairBackend && state == GuardState.Completed)
                 SettleDesktopPair(command, operation);
+            if (operation.Backend == ContinuousBackend && state == GuardState.Completed)
+                SettleContinuous(command, operation);
 #endif
         }
         if (operation == null && state is (GuardState.Partial or GuardState.Uncertain))
