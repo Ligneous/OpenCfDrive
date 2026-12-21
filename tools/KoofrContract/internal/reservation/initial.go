@@ -41,11 +41,15 @@ type Receipt struct {
 // Provision is available only in a dedicated lab build. The observer does
 // fresh GETs and has no access to the body of a mutation response.
 func (a Initial) Provision(ctx context.Context) (Receipt, error) {
-	return a.run(ctx, writeprobe.Observe, &http.Transport{
+	return a.run(ctx, writeprobe.Observe, fixedTransport())
+}
+
+func fixedTransport() *http.Transport {
+	return &http.Transport{
 		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
 		DisableKeepAlives: true, DisableCompression: true, MaxConnsPerHost: 1,
 		ResponseHeaderTimeout: 12 * time.Second, TLSHandshakeTimeout: 10 * time.Second, MaxResponseHeaderBytes: 16384,
-	})
+	}
 }
 
 type observer func(context.Context, writeprobe.Config, [32]byte, string, int) (writeprobe.Evidence, error)
@@ -205,6 +209,10 @@ func post(parent context.Context, t http.RoundTripper, c writeprobe.Config, s sc
 		(res.ContentLength >= 0 && res.ContentLength != int64(len(raw))) {
 		return denied
 	}
+	return validateResult(op, raw)
+}
+
+func validateResult(op creation, raw []byte) error {
 	if len(raw) == 0 && op.Folder {
 		return nil
 	}

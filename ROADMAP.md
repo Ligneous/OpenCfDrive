@@ -34,4 +34,6 @@ P0.3 and P1.1 proceed together. The [portable CFAPI experiment](docs/custom/desk
 
 The owner's diagnostic isolated an omitted path on the empty object. Use the [bounded metadata profile](docs/custom/object-read.md) to distinguish observed membership and request binding from a returned path. Neither authorizes hydration, writes, production conversion or ordinary startup. Keep live content tests and mutations separately gated.
 
+The [dedicated write trial](docs/custom/write-lab.md) restricts first use and conditional replacements to a disposable account. Exercise one watched edit through the shared scheduler and reconcile the actual bytes before advancing the local mirror. Keep destructive operations, general cloud dispatch and production adoption closed pending independent evidence.
+
 Record evidence, outstanding risks and the relevant baseline after each significant change. Keep proposals separate from verified results.

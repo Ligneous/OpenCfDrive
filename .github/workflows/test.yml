@@ -138,6 +138,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -mod=readonly -count=1 -tags writelab ./cmd/writegate ./internal/reservation
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet run --project ../WriteSchedule -p:AdoptionLab=true -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet run --project ../MetadataVault -- --check
 
       - name: Sum up the coverage

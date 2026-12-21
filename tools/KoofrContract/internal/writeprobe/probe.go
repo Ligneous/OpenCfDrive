@@ -23,12 +23,36 @@ import (
 )
 
 type Config struct {
+	scheduled                             bool
+	replaced                              bool
+	modified                              *int64
 	Email, Password, Root, ProtectedMount string
 	ProtectedAccount                      [32]byte
 	// The host reserves an upper bound before dispatch. The reservation must
 	// survive missing receipts. Record reports consumed body bytes for audit.
 	Reserve func(int64) error
 	Record  func(int64) error
+}
+
+// ObserveEdit accepts just the two fixed scheduler states.
+func ObserveEdit(ctx context.Context, c Config, account [32]byte, mount string, after bool) (Evidence, int64, error) {
+	c.scheduled = after
+	return ObserveOriginal(ctx, c, account, mount, true)
+}
+
+// ObserveOriginal never accepts a supplied filename, URL or arbitrary
+// content. The timestamp comes from the server's matching list and stat.
+func ObserveOriginal(ctx context.Context, c Config, account [32]byte, mount string, replaced bool) (Evidence, int64, error) {
+	var ms int64
+	c.replaced, c.modified = replaced, &ms
+	e, err := Observe(ctx, c, account, mount, 3)
+	if err != nil || ms <= 0 {
+		if err != nil {
+			return Evidence{}, 0, err
+		}
+		return Evidence{}, 0, invalid
+	}
+	return e, ms, nil
 }
 
 func (Config) String() string   { return "[write observer]" }
@@ -360,9 +384,16 @@ func (p probe) tree(ctx context.Context, base string, count int) ([32]byte, erro
 			continue
 		}
 		modified := value[int64](row["modified"])
+		expected := "fixture-a"
+		if p.replaced {
+			expected = "fixture-b"
+		}
+		if p.scheduled {
+			expected = "fixture-c"
+		}
 		same := func(f object) bool {
 			return bound(f, target) && eq(f["type"], "file") && eq(f["name"], "original") &&
-				eq(f["size"], 9) && eq(f["hash"], fmt.Sprintf("%x", md5.Sum([]byte("fixture-a")))) &&
+				eq(f["size"], 9) && eq(f["hash"], fmt.Sprintf("%x", md5.Sum([]byte(expected)))) &&
 				modified > 0 && modified <= 253402300799999 && eq(f["modified"], modified)
 		}
 		if !same(row) {
@@ -382,7 +413,7 @@ func (p probe) tree(ctx context.Context, base string, count int) ([32]byte, erro
 				if err != nil {
 					return zero, err
 				}
-				if string(b) != "fixture-a" {
+				if string(b) != expected {
 					return zero, errors.New("original-bytes")
 				}
 				observed = append(observed, entry{false, target, string(b)})
@@ -395,6 +426,9 @@ func (p probe) tree(ctx context.Context, base string, count int) ([32]byte, erro
 		membersAfter := value[[]object](after["files"])
 		if len(after) != 1 || len(membersAfter) != 1 || !same(membersAfter[0]) {
 			return zero, errors.New("changed")
+		}
+		if p.modified != nil {
+			*p.modified = modified
 		}
 	}
 	b, _ := json.Marshal(observed)

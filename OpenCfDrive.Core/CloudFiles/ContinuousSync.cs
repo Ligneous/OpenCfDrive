@@ -8,6 +8,9 @@ using OpenCfDrive.Core.Control;
 using OpenCfDrive.Core.Migration;
 using OpenCfDrive.Core.Storage;
 using Node = OpenCfDrive.Core.CloudFiles.ContinuousFiles.Node;
+using OpenCfDrive.Core.Backends;
+using Mutation = OpenCfDrive.Core.Backends.Mutation;
+using OpenCfDrive.Core.Models;
 
 namespace OpenCfDrive.Core.CloudFiles;
 
@@ -39,6 +42,9 @@ internal sealed class ContinuousSync : IDisposable
     public DesktopProgress Progress => Volatile.Read(ref _progress);
     internal Action<DesktopProgress>? Observe { get; init; }
     internal bool LoseReceipt { get; init; }
+    // The opt-in scheduler probe may publish exactly one change through a
+    // separate broker. Ordinary desktops have no such capability.
+    internal ICloudWriter? EditWriter { get; init; }
 
     private readonly NativeAdmission? _admitted;
     internal ContinuousSync(SqliteMetadataStore store, string scope, Action request, NativeAdmission? admitted = null)
@@ -145,6 +151,8 @@ internal sealed class ContinuousSync : IDisposable
             _admitted.RequireAll(baseline.ToDictionary(x => x.Key, x => x.Value.Local, StringComparer.Ordinal));
         var left = await _files.Snapshot(_files.Local, token);
         var right = await _files.Snapshot(_files.Remote, token);
+        if (EditWriter != null && (_admitted != null || left.Count != 1 || right.Count != 1 ||
+            !left.ContainsKey("original") || !right.ContainsKey("original"))) throw new IOException();
         _admitted?.ValidateInitial(left, right);
         var names = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var path in left.Keys.Concat(right.Keys).Concat(baseline.Keys))
@@ -331,6 +339,22 @@ internal sealed class ContinuousSync : IDisposable
         string? after = null;
         try
         {
+            if (EditWriter != null)
+            {
+                if (!c.Upload || c.Path != "original" || c.To != null || staged == null ||
+                    c.Prior is not { Size: 9, Directory: false } || c.From is not { Size: 9, Directory: false })
+                    throw new IOException();
+                byte[] content = new byte[9];
+                if (RandomAccess.Read(staged, content, 0) != content.Length) throw new IOException();
+                var expected = new CloudItem { Path = c.Path, Name = c.Path, Size = 9, Hash = c.Prior.Hash };
+                var plan = new Mutation(new(Provider.KoofrNative, _scope, false), MutationKind.ReplaceFile,
+                    c.Path, c.Path, expected, 9, c.From.Hash, activity.Operation);
+                var receipt = await EditWriter.ExecuteAsync(plan, new MemoryStream(content, false), null, token);
+                if (receipt is not { Dispatch: DispatchState.Answered, Outcome: Disposition.Confirmed,
+                    Fault: RemoteFault.None, Actual: { Path: "original", Name: "original", Size: 9, IsDirectory: false } } ||
+                    receipt.Actual.Hash != c.From.Hash || !_store.StillCurrent(_store.ExpectedGeneration))
+                    throw new IOException();
+            }
             if (c.To != null) ContinuousFiles.Rename(previous!, output);
             else
             {
