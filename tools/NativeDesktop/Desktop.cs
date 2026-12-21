@@ -18,7 +18,7 @@ internal static class NativeDesktop
         {
             if (args is ["--worker"]) return NativeWorker.Run().GetAwaiter().GetResult();
 #if PORTABLE_CFAPI
-            if (args is ["--reconnect"]) return NativeWorker.Run(true).GetAwaiter().GetResult();
+            if (args is ["--reconnect"]) return NativeWorker.Run(reconnect: true, persistent: true).GetAwaiter().GetResult();
             if (args is ["--session"]) return NativeWorker.Run(persistent: true).GetAwaiter().GetResult();
 #endif
 #if HOSTED_NATIVE

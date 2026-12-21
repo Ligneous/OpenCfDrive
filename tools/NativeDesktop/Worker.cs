@@ -298,6 +298,9 @@ internal sealed class NativeWorker : IAsyncDisposable
         using var session = persistent ? new LabSession() : null;
         _session = session;
         _resume = reconnect ? LabRoot.Decode(await Console.In.ReadLineAsync()) : session?.Resume;
+        // A parent-held ticket may reopen only a temporary session. A saved
+        // one always requires startup from its independent durable grant.
+        if (reconnect && session?.Saved == true) throw new IOException();
         Attach(_resume?.Workspace ?? Guid.NewGuid().ToString("N"));
 #endif
         if (!Path.IsPathFullyQualified(DirectoryPath)) return 2;

@@ -120,6 +120,12 @@ try {
     Assert-LabMessage approve 'Verified 3'
     $old = Invoke-LabMessage ticket
     if ($old.Length -lt 64) { throw 'Missing transient ticket' }
+    $temporary = Invoke-LabMessage detach
+    if ($temporary.Length -lt 64) { throw 'Detach before opt-in failed' }
+    Stop-LabWorker
+    $worker = Start-LabWorker $temporary
+    Assert-LabMessage reconnect Reconnected
+    if ((Invoke-LabMessage workspace) -cne $savedKey) { throw 'Changed temporary workspace' }
     Assert-LabMessage persist Saved
     Assert-LabMessage release Released
     Stop-LabWorker

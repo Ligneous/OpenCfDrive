@@ -21,6 +21,62 @@ public sealed partial class SqliteMetadataStore
 
     internal const string ContinuousBackend = "NativeContinuous";
 
+    // Keep a single operation for all verified range callbacks following
+    // a release, even across a process restart. A partial transfer never
+    // promotes the row to hydrated. Do not compute reclaimed bytes from EOF.
+    internal void ObserveLabResidency(FileRecord row, string scope, long delivered, bool resident, long? released = null)
+    {
+        if (row.FileId == 0 || row.Size <= 0 || delivered < 0 || delivered > row.Size ||
+            (delivered == 0 ? released is null or < 0 || resident : released != null)) throw ChangedPlan();
+        using var db = OpenGuard();
+        using var tx = db.BeginTransaction(deferred: false);
+        using var cmd = db.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            UPDATE Files SET IsHydrated=$full WHERE RemotePath=$path AND FileId=$id AND Size=$size
+                AND Hash=$hash AND IsPlaceholder=1 AND InSync=1
+                AND (SELECT Binding FROM SyncScope WHERE Id=1)=$scope;
+            """;
+        cmd.Parameters.AddWithValue("$path", row.RemotePath);
+        cmd.Parameters.AddWithValue("$id", row.FileId);
+        cmd.Parameters.AddWithValue("$size", row.Size);
+        cmd.Parameters.AddWithValue("$hash", row.Hash ?? throw ChangedPlan());
+        cmd.Parameters.AddWithValue("$scope", scope);
+        cmd.Parameters.AddWithValue("$full", resident);
+        if (cmd.ExecuteNonQuery() != 1) throw ChangedPlan();
+
+        cmd.Parameters.Clear();
+        cmd.Parameters.AddWithValue("$key", "native-read/" + row.RemotePath);
+        var operation = Guid.NewGuid().ToString("N");
+        long total = 0;
+        var binding = Evidence(new { scope, row.FileId, row.Size, row.Hash, row.LocalWriteUtc });
+        if (delivered == 0)
+        {
+            Append(cmd, Guid.NewGuid().ToString("N"), ActivityKind.Release,
+                released > 0 ? ActivityState.Succeeded : ActivityState.Unknown, row.RemotePath,
+                released: released > 0 ? released : null, backend: "native-desktop", scope: scope,
+                reason: released > 0 ? null : "Online-only. No measurable allocation decrease.");
+        }
+        else
+        {
+            cmd.CommandText = "SELECT Value FROM Config WHERE Key=$key;";
+            var prior = cmd.ExecuteScalar() as string;
+            if (prior?.Split('/') is not [var expected, var id, var bytes] || expected != binding ||
+                !Guid.TryParseExact(id, "N", out _) || !long.TryParse(bytes, out var count) || count < 0)
+                throw ChangedPlan();
+            operation = id;
+            total = checked(count + delivered);
+            Append(cmd, operation, ActivityKind.Download,
+                resident ? ActivityState.Succeeded : ActivityState.Running, row.RemotePath,
+                size: row.Size, transferred: total, reason: resident ? "Hydrated" : "Verified range only",
+                backend: "native-desktop", scope: scope);
+        }
+        cmd.CommandText = "INSERT OR REPLACE INTO Config(Key,Value) VALUES ($key,$value);";
+        cmd.Parameters.AddWithValue("$value", $"{binding}/{operation}/{total}");
+        cmd.ExecuteNonQuery();
+        tx.Commit();
+    }
+
     // The disposable desktop has a separate schema. Losing either table is
     // a continuity failure. Never reconstruct a missing baseline on startup.
     internal ContinuousState Continuous(string binding, bool initialize)

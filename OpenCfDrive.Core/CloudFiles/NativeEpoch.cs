@@ -18,6 +18,7 @@ public sealed class NativeEpoch : IRangeSource, IDisposable
         private readonly object _gate = new();
         private bool _closed;
         private int _callbacks;
+        private TaskCompletionSource? _idle;
         private readonly TaskCompletionSource _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         internal void Stop()
@@ -32,6 +33,19 @@ public sealed class NativeEpoch : IRangeSource, IDisposable
         }
 
         internal Task Drain => _drained.Task;
+
+        // CfExecute may wake the file reader before the callback commits
+        // its receipt. Wait for that receipt without retiring the reader.
+        internal Task WaitForIdle(CancellationToken token)
+        {
+            lock (_gate)
+            {
+                if (_closed) throw new IOException("Read generation retired.");
+                if (_callbacks == 0) return Task.CompletedTask;
+                _idle ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+                return _idle.Task.WaitAsync(TimeSpan.FromSeconds(30), token);
+            }
+        }
 
         internal IDisposable Enter()
         {
@@ -50,7 +64,12 @@ public sealed class NativeEpoch : IRangeSource, IDisposable
             {
                 if (Interlocked.Exchange(ref _done, 1) != 0) return;
                 lock (owner._gate)
-                    if (--owner._callbacks == 0 && owner._closed) owner._drained.TrySetResult();
+                {
+                    if (--owner._callbacks != 0) return;
+                    owner._idle?.TrySetResult();
+                    owner._idle = null;
+                    if (owner._closed) owner._drained.TrySetResult();
+                }
             }
         }
 

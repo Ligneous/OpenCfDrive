@@ -199,6 +199,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
 
     private volatile bool _active;
     private volatile bool _switching;
+    private volatile string? _releasing;
     private NativeKoofrBackend? _revision;
     private byte[] _expected = Encoding.UTF8.GetBytes(NativeSample.Payloads().Single(x => x.Name == Original).Text);
 
@@ -221,6 +222,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         // bytes fill a hole in the old file. Preserve the complete old
         // version before attempting any change to its metadata.
         if (state.Partial) await Task.Run(() => FinishCurrent(Original, _expected), token);
+        await _reader!.Capture().WaitForIdle(token);
         var text = new UTF8Encoding(false, true).GetString(next);
         var candidate = NativeSample.Revision(text, DateTimeOffset.FromUnixTimeMilliseconds(
             new DateTimeOffset(DateTime.FromFileTimeUtc(snap.WriteTime)).ToUnixTimeMilliseconds()));
@@ -250,6 +252,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
             _revision = candidate;
             _expected = next;
             var restored = await Task.Run(() => File.ReadAllBytes(path));
+            await _reader.Capture().WaitForIdle(token);
             Verify();
             Require(restored.SequenceEqual(next) && !_cloud.QueryState(path).Partial &&
                 candidate.BytesReceived == next.Length && LocalInventory.Inspect(guard, false) == snap);
@@ -299,7 +302,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
     {
         Verify();
         var row = store.GetByRemotePath(key) ?? throw new IOException();
-        Require(_active && store.StillCurrent(store.ExpectedGeneration) && store.PendingHold() == null &&
+        Require(_active && key != _releasing && store.StillCurrent(store.ExpectedGeneration) && store.PendingHold() == null &&
             (_switching || store.GetConfig(NativeRevision.Pending) == "") &&
             row.LocalPath == Path.Combine(_root, key) && row.FileIdentity == key && row.InSync &&
             row.Size == expected.Length && row.Hash ==
@@ -308,9 +311,8 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
 
     private void Accepted(string key, long delivered, bool resident)
     {
-        store.RecordActivity(Guid.NewGuid().ToString("N"), "native-desktop", catalog.Binding,
-            ActivityKind.Download, ActivityState.Succeeded, key, size: delivered, transferred: delivered,
-            reason: resident ? "Hydrated" : "Verified range only");
+        var row = store.GetByRemotePath(key) ?? throw new IOException();
+        store.ObserveLabResidency(row, catalog.Binding, delivered, resident);
     }
 
     private void FinishCurrent(string key, byte[] expected)
@@ -364,6 +366,17 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         var pinned = await source.StatAsync(key, token);
         Require(pinned.Size == expected.Length && pinned.Hash == row.Hash);
         CheckRead(key, expected);
+        _releasing = key;
+        try
+        {
+            await _reader!.Capture().WaitForIdle(token);
+            return Dehydrate(key, row, path, expected);
+        }
+        finally { _releasing = null; }
+    }
+
+    private string Dehydrate(string key, FileRecord row, string path, byte[] expected)
+    {
         var before = CloudPlaceholderService.GetOnDiskSize(path);
         using (var file = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read))
         {
@@ -384,11 +397,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         var after = CloudPlaceholderService.GetOnDiskSize(path);
         Require(after >= 0 && (before > after || key != Original && before == after) &&
             _cloud.QueryState(path).Partial);
-        store.MarkDehydrated(key);
-        store.RecordActivity(Guid.NewGuid().ToString("N"), "native-desktop", catalog.Binding,
-            ActivityKind.Release, before > after ? ActivityState.Succeeded : ActivityState.Unknown, key,
-            released: before > after ? before - after : null,
-            reason: before > after ? null : "Online-only. No measurable allocation decrease.");
+        store.ObserveLabResidency(row, catalog.Binding, 0, false, before - after);
         return before > after ? $"Released • {before - after:N0} bytes" : "Released • Allocation unchanged";
     }
 
@@ -403,6 +412,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         NativeAdmission.CheckIdentity(file, row.FileId, Original);
         Require(CfApi.Succeeded(CfApi.CfHydratePlaceholder(file.DangerousGetHandle(), 0, 4096,
             CF_HYDRATE_FLAGS.CF_HYDRATE_FLAG_NONE, IntPtr.Zero)));
+        await _reader!.Capture().WaitForIdle(token);
         long[] ranges = new long[128];
         Require(CfApi.Succeeded(HostedVerifier.CfGetPlaceholderRangeInfo(file, 1, 0, _expected.Length,
             ranges, 1024, out var returned)) && returned == 16 && ranges[0] == 0 &&
@@ -420,6 +430,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         var released = await Release(token);
         if (!released.StartsWith("Released", StringComparison.Ordinal)) return released;
         var restored = await Task.Run(() => File.ReadAllBytes(path));
+        await _reader!.Capture().WaitForIdle(token);
         Verify();
         Require(restored.SequenceEqual(expected) && !_cloud.QueryState(path).Partial &&
             source.BytesReceived - count == expected.Length);
@@ -502,6 +513,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
     {
         try
         {
+            if (_active) _reader!.Capture().WaitForIdle(default).GetAwaiter().GetResult();
             if (!_registered || _detach || retain) return;
             Verify();
             Require(store.PendingHold() == null && store.GetConfig(NativeRevision.Pending) == "" &&
@@ -556,6 +568,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
                 checkedFiles.Add(path, digest);
             }
             Require(_connection?.ActiveDownloads is null or 0);
+            _reader?.Capture().WaitForIdle(default).GetAwaiter().GetResult();
             _reader?.DrainAsync(default).GetAwaiter().GetResult();
             foreach (var (path, hash) in checkedFiles)
             {

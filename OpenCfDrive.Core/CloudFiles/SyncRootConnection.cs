@@ -342,7 +342,8 @@ public sealed class SyncRootConnection : IDisposable
             if (generation != null)
             {
                 var row = _store.GetByRemotePath(remotePath);
-                if (row == null || row.LocalPath != guardKey || row.FileId != info.FileId ||
+                if (row == null || !string.Equals(row.LocalPath, guardKey, StringComparison.OrdinalIgnoreCase) ||
+                    row.FileId != info.FileId ||
                     row.Size != info.FileSize || row.FileIdentity != remotePath ||
                     info.FileIdentity == IntPtr.Zero || info.FileIdentityLength == 0 ||
                     Marshal.PtrToStringUTF8(info.FileIdentity, (int)info.FileIdentityLength) != remotePath)
@@ -379,8 +380,8 @@ public sealed class SyncRootConnection : IDisposable
                 // Delivery of a single range does not prove full residency.
                 var state = _placeholders.QueryState(guardKey);
                 if (!state.IsPlaceholder || state.FileId != info.FileId) throw new IOException();
-                if (!state.Partial) _store.MarkHydrated(remotePath);
-                NativeRangeAccepted?.Invoke(remotePath, delivered, !state.Partial);
+                if (NativeRangeAccepted is { } accepted) accepted(remotePath, delivered, !state.Partial);
+                else if (!state.Partial) _store.MarkHydrated(remotePath);
             });
         }
         catch (Exception ex)
