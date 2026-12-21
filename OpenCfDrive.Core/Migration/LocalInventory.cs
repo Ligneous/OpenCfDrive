@@ -179,13 +179,23 @@ internal sealed class LocalInventory : IDisposable
         if (expectedId == 0 || unchecked((long)stamp.Id) != expectedId) throw new IOException();
         return stamp;
     }
+
+    // Metadata only. Callers must separately verify the admission, provider
+    // identity and actual placeholder state. Never hand this stamp to a copy.
+    internal static Stamp InspectOffline(SafeFileHandle handle, long expectedId)
+    {
+        var stamp = InspectHandle(handle, false, true, offline: true);
+        if (expectedId == 0 || unchecked((long)stamp.Id) != expectedId) throw new IOException();
+        return stamp;
+    }
 #endif
 
-    private static Stamp InspectHandle(SafeFileHandle handle, bool directory, bool resident)
+    private static Stamp InspectHandle(SafeFileHandle handle, bool directory, bool resident, bool offline = false)
     {
+        const FileAttributes recall = FileAttributes.Offline | (FileAttributes)0x00400000 | (FileAttributes)0x00040000;
         if (!GetFileInformationByHandle(handle, out var info) ||
             (resident && !directory && !info.Attributes.HasFlag(FileAttributes.ReparsePoint)) ||
-            !Safe(resident ? info.Attributes & ~FileAttributes.ReparsePoint : info.Attributes) ||
+            !Safe(resident ? info.Attributes & ~(FileAttributes.ReparsePoint | (offline ? recall : 0)) : info.Attributes) ||
             info.Attributes.HasFlag(FileAttributes.Directory) != directory || (!directory && info.Links != 1))
             throw new IOException("Unsafe or inaccessible item.");
         static long Time(FILETIME t) => ((long)t.dwHighDateTime << 32) | (uint)t.dwLowDateTime;

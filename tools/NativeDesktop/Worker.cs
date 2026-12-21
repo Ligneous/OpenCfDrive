@@ -23,6 +23,8 @@ internal sealed class NativeWorker : IAsyncDisposable
 #if PORTABLE_CFAPI
     private readonly LabRoot _lab;
     private static LabRoot.Resume? _resume;
+    private static LabSession? _session;
+    private bool _ending;
     internal static string DirectoryPath { get; private set; } = "";
     internal static void Attach(string key)
     {
@@ -60,6 +62,8 @@ internal sealed class NativeWorker : IAsyncDisposable
         if (!_store.BindScope(Scope)) throw new IOException();
         _pair = new SyntheticPair(_store, _inventory.Backend);
 #if PORTABLE_CFAPI
+        if (_session != null) _session.Verify(_store);
+        else LabSession.RequireEphemeral(_store);
         _lab = new LabRoot(_store, _inventory);
 #endif
         _scheduler = new SyncScheduler(Poll, TimeSpan.FromSeconds(15));
@@ -71,6 +75,10 @@ internal sealed class NativeWorker : IAsyncDisposable
         try
         {
             _healthy = false;
+#if PORTABLE_CFAPI
+            if (_ending) return;
+            _session?.Verify(_store);
+#endif
             if (!_store.StillCurrent(_store.ExpectedGeneration) || _store.PendingHold() != null) return;
             _paused = _pair.Paused;
             if (_paused) return;
@@ -97,6 +105,9 @@ internal sealed class NativeWorker : IAsyncDisposable
     public async Task<string> Command(string command, CancellationToken token)
     {
 #if PORTABLE_CFAPI
+        if (_ending) throw new IOException();
+        if (_reviewed && command != "progress") _session?.Verify(_store);
+        if (command == "session" && _session != null) return _session.Saved ? "Restore" : "New";
         if (command == "workspace") return Path.GetFileName(DirectoryPath)["ocfd-native20-".Length..];
         if (_store.GetConfig(NativeRevision.Pending) != "")
         {
@@ -107,12 +118,33 @@ internal sealed class NativeWorker : IAsyncDisposable
         if (_resume != null && !_reviewed)
         {
             if (command != "reconnect") throw new IOException();
+            _session?.Verify(_store);
             _sync = await _lab.Reconnect(_resume, _scheduler.RequestLocalRun, token);
             _reviewed = _scanned = true;
             await _scheduler.SyncNowAsync();
             return "Reconnected";
         }
-        if (_reviewed && command is "ticket" or "detach")
+        if (_reviewed && _session != null && command is "persist" or "revoke")
+        {
+            await _gate.WaitAsync(token);
+            try
+            {
+                var ticket = _lab.Ticket(false);
+                if (command == "persist")
+                {
+                    _session.Save(_store, ticket);
+                    return "Saved • Reopen this lab after exit";
+                }
+                if (_pair.Pending || _store.GetPendingChanges().Count != 0 ||
+                    _store.Continuous(_store.GetConfig("desktop-roots"), false).Queue.Count != 0)
+                    return "Blocked • Resolve pending work before ending the session";
+                _session.Revoke(_store);
+                _ending = true;
+                return "Revoked";
+            }
+            finally { _gate.Release(); }
+        }
+        if (_reviewed && _session?.Saved != true && command is "ticket" or "detach")
         {
             await _gate.WaitAsync(token);
             try { return _lab.Ticket(command == "detach"); }
@@ -185,6 +217,12 @@ internal sealed class NativeWorker : IAsyncDisposable
                     return "Verified 3 • Watching temporary CFAPI root";
                 case "recall" when _reviewed:
                     return await _lab.Recall(token);
+                case "release" when _reviewed:
+                    return await _lab.Release(token);
+                case "free-samples" when _reviewed:
+                    return await _lab.ReleaseSamples(token);
+                case "partial" when _reviewed:
+                    return await _lab.Partial(token);
                 case "revision" when _reviewed:
                     var updated = await _lab.ReviewRemote(token);
                     _scheduler.RequestLocalRun();
@@ -253,11 +291,13 @@ internal sealed class NativeWorker : IAsyncDisposable
     }
 
 #if NATIVE_DESKTOP
-    internal static async Task<int> Run(bool reconnect = false)
+    internal static async Task<int> Run(bool reconnect = false, bool persistent = false)
     {
         if (!Console.IsInputRedirected || !Console.IsOutputRedirected) return 2;
 #if PORTABLE_CFAPI
-        if (reconnect) _resume = LabRoot.Decode(await Console.In.ReadLineAsync());
+        using var session = persistent ? new LabSession() : null;
+        _session = session;
+        _resume = reconnect ? LabRoot.Decode(await Console.In.ReadLineAsync()) : session?.Resume;
         Attach(_resume?.Workspace ?? Guid.NewGuid().ToString("N"));
 #endif
         if (!Path.IsPathFullyQualified(DirectoryPath)) return 2;
@@ -297,7 +337,8 @@ internal sealed class NativeWorker : IAsyncDisposable
         await _scheduler.DisposeAsync();
         _sync?.Dispose();
 #if PORTABLE_CFAPI
-        _lab.Close();
+        _lab.Close(retain: _session?.Saved == true && !_ending);
+        if (_ending) _session!.Closed();
 #else
         _session?.Dispose();
 #endif

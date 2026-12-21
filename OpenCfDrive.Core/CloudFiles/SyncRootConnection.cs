@@ -90,6 +90,7 @@ public sealed class SyncRootConnection : IDisposable
     private long _progressReports;
 
     internal long ProgressReports => Interlocked.Read(ref _progressReports);
+    internal Action<string, long, bool>? NativeRangeAccepted { get; set; }
 
     /// <summary>A local delete or move out of the drive, reported on the callback thread.</summary>
     /// <param name="remotePath">The item's server path; folders end in '/'.</param>
@@ -338,6 +339,15 @@ public sealed class SyncRootConnection : IDisposable
             // Keyed by the full path, which is what IsHydrating is asked about
             // (NormalizedPath has no drive letter).
             var guardKey = string.IsNullOrEmpty(normalizedPath) ? remotePath : ToLocalPath(normalizedPath);
+            if (generation != null)
+            {
+                var row = _store.GetByRemotePath(remotePath);
+                if (row == null || row.LocalPath != guardKey || row.FileId != info.FileId ||
+                    row.Size != info.FileSize || row.FileIdentity != remotePath ||
+                    info.FileIdentity == IntPtr.Zero || info.FileIdentityLength == 0 ||
+                    Marshal.PtrToStringUTF8(info.FileIdentity, (int)info.FileIdentityLength) != remotePath)
+                    throw new IOException("Native read binding changed.");
+            }
             _hydratingPaths.AddOrUpdate(guardKey, 1, (_, active) => active + 1);
             DownloadStarted?.Invoke(guardKey);
 
@@ -364,7 +374,14 @@ public sealed class SyncRootConnection : IDisposable
 
             _server?.Succeeded();
             if (generation == null) _store.MarkHydrated(remotePath);
-            else generation.Deliver(() => _store.MarkHydrated(remotePath));
+            else generation.Deliver(() =>
+            {
+                // Delivery of a single range does not prove full residency.
+                var state = _placeholders.QueryState(guardKey);
+                if (!state.IsPlaceholder || state.FileId != info.FileId) throw new IOException();
+                if (!state.Partial) _store.MarkHydrated(remotePath);
+                NativeRangeAccepted?.Invoke(remotePath, delivered, !state.Partial);
+            });
         }
         catch (Exception ex)
         {

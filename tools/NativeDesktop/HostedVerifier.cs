@@ -17,7 +17,7 @@ internal class HostedVerifier(string folderRoot, string database, CloudPlacehold
     internal static bool Hosted => Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true" &&
         Environment.GetEnvironmentVariable("ADOPTION_RUNNER") == "github-hosted";
     [DllImport("cldapi.dll", ExactSpelling = true)]
-    private static extern int CfGetPlaceholderRangeInfo(SafeFileHandle file, int infoClass, long offset,
+    internal static extern int CfGetPlaceholderRangeInfo(SafeFileHandle file, int infoClass, long offset,
         long length, [Out] long[] ranges, uint bytes, out uint returned);
 
     [DllImport("cldapi.dll", ExactSpelling = true)]

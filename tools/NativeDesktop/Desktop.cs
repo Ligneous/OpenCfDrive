@@ -19,6 +19,7 @@ internal static class NativeDesktop
             if (args is ["--worker"]) return NativeWorker.Run().GetAwaiter().GetResult();
 #if PORTABLE_CFAPI
             if (args is ["--reconnect"]) return NativeWorker.Run(true).GetAwaiter().GetResult();
+            if (args is ["--session"]) return NativeWorker.Run(persistent: true).GetAwaiter().GetResult();
 #endif
 #if HOSTED_NATIVE
             if (args is ["--verify-scale"]) return HostedScale.Run().GetAwaiter().GetResult();
@@ -38,7 +39,7 @@ internal static class NativeDesktop
 #if PORTABLE_CFAPI
         catch (Exception fault)
         {
-            if (Console.IsOutputRedirected && args is ["--worker"] or ["--reconnect"])
+            if (Console.IsOutputRedirected && args is ["--worker"] or ["--reconnect"] or ["--session"])
             {
                 var lines = new StackTrace(fault, true).GetFrames().Select(frame => frame.GetFileLineNumber())
                     .Where(line => line > 0).Take(5);
@@ -61,10 +62,12 @@ internal sealed class WorkerLink : IAsyncDisposable
         var file = Environment.ProcessPath!;
 #if PORTABLE_CFAPI
         if (Path.GetFileName(file) != "OpenCfDriveCfLab.exe") throw new IOException();
+        var mode = reconnect ? "--reconnect" : "--session";
 #else
         if (Path.GetFileName(file) != "OpenCfDriveNativeLab.exe") throw new IOException();
+        const string mode = "--worker";
 #endif
-        var info = new ProcessStartInfo(file, reconnect ? "--reconnect" : "--worker")
+        var info = new ProcessStartInfo(file, mode)
         {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
             RedirectStandardOutput = true, StandardOutputEncoding = new UTF8Encoding(false),
@@ -120,6 +123,12 @@ internal sealed class NativeSettings : Form
     private readonly Button _remote = Theme.Button("Lab remote");
     private readonly Button _power = Theme.Button("Start worker");
     private readonly Button _diagnostics = Theme.Button("Diagnostics");
+#if PORTABLE_CFAPI
+    private readonly Button _free = Theme.Button("Free space ▾");
+    private readonly ContextMenuStrip _release = new();
+    private readonly Button _session = Theme.Button("Keep on exit");
+    private bool _saved;
+#endif
     private readonly ContextMenuStrip _tools = new();
     private readonly ListView _recent = new() { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true,
         AccessibleName = "Recent native activity", HideSelection = false, ShowItemToolTips = true };
@@ -156,12 +165,13 @@ internal sealed class NativeSettings : Form
 #if PORTABLE_CFAPI
         Text = "OpenCfDrive Native CFAPI Lab    /    Settings";
         Add(Theme.Heading("Koofr Native   /   Temporary CFAPI Lab", _title));
-        Add(Theme.Hint("Local synthetic samples only. Each worker starts a fresh session. Keep personal files out."));
+        Add(Theme.Hint("Synthetic files only. Keep on exit lets this lab resume on the same PC. Keep personal files out."));
+        Add(Theme.ButtonRow(_scan, _review, _local, _remote, _free));
 #else
         Add(Theme.Heading("Koofr Native   /   Synthetic Lab", _title));
         Add(Theme.Hint("LabLocal ↔ LabRemote on this PC. Synthetic files only. No cloud writes or drive registration."));
-#endif
         Add(Theme.ButtonRow(_scan, _review, _local, _remote));
+#endif
         var card = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, BackColor = Theme.Card,
             Margin = new Padding(0, 8, 0, 0), Padding = new Padding(14, 9, 14, 9), ColumnCount = 1,
             ColumnStyles = { new ColumnStyle(SizeType.Percent, 100) } };
@@ -175,7 +185,23 @@ internal sealed class NativeSettings : Form
         card.Controls.Add(_progress);
         card.Controls.Add(_batch);
         Add(card);
+#if PORTABLE_CFAPI
+        Add(Theme.ButtonRow(_pause, _cancel, _power, _session, _diagnostics));
+        _release.Items.Add("Free space on original", null, (_, _) => Run("release"));
+        _release.Items.Add("Free space on both samples", null, (_, _) => Run("free-samples"));
+        _free.Click += (_, _) => _release.Show(_free, new Point(0, _free.Height));
+        _session.Click += (_, _) =>
+        {
+            var message = _saved
+                ? "Stop monitoring, revoke automatic recovery and restore resident files. Both folders stay on disk."
+                : "Keep this temporary root registered after exit? On the next launch, review checks run automatically. Changes in both lab folders can sync again. Use End session before removing the app.";
+            if (MessageBox.Show(this, message, _saved ? "End this lab session" : "Continue after exit",
+                MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2)
+                == DialogResult.OK) Run(_saved ? "revoke" : "persist");
+        };
+#else
         Add(Theme.ButtonRow(_pause, _cancel, _power, _diagnostics));
+#endif
         var history = Theme.Button("All activity");
         var hide = Theme.Button("Hide to tray");
         var bar = new TableLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, ColumnCount = 2, Margin = Padding.Empty,
@@ -333,6 +359,9 @@ internal sealed class NativeSettings : Form
         _review.Enabled = _scanned && !_reviewed && on && !_busy && !IsPaused && !blocked;
         _remote.Enabled = _local.Enabled = on && _reviewed && !_busy && !IsPaused;
 #if PORTABLE_CFAPI
+        _free.Enabled = _local.Enabled && !blocked;
+        _session.Enabled = on && _reviewed && !_busy && (_saved || !blocked);
+        _session.Text = _saved ? "End session" : "Keep on exit";
         _diagnostics.Enabled = _local.Enabled && !IsPaused;
 #else
         _diagnostics.Enabled = _local.Enabled && !blocked && !IsPaused;
@@ -450,13 +479,36 @@ internal sealed class NativeSettings : Form
         {
             if (_exiting) return;
 #if PORTABLE_CFAPI
+            if (command == "revoke" && _link != null && _saved)
+            {
+                var reply = await _link.Send(command);
+                if (reply != "Revoked") { _status.Text = reply; return; }
+                var closing = _link;
+                _link = null;
+                _reviewed = _scanned = false;
+                _snapshot = null;
+                try { await closing.DisposeAsync(); }
+                catch
+                {
+                    MessageBox.Show(this, "Approval ended. Cleanup is not confirmed. Keep both folders and the database for review.",
+                        "Cleanup needs attention", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    throw;
+                }
+                _saved = false;
+                _status.Text = "Ended • Files retained locally";
+                return;
+            }
             if (command == "restart" && _link != null && _reviewed)
             {
-                var ticket = await _link.Send("detach");
-                if (ticket.Length < 64) throw new IOException();
+                var ticket = _saved ? null : await _link.Send("detach");
+                if (ticket is { Length: < 64 }) throw new IOException();
                 await _link.DisposeAsync();
-                _link = new WorkerLink(true);
-                await _link.Restore(ticket);
+                _link = new WorkerLink(ticket != null);
+                if (ticket == null)
+                {
+                    if (await _link.Send("reconnect") != "Reconnected") throw new IOException();
+                }
+                else await _link.Restore(ticket);
                 _status.Text = "Reconnected to the same temporary root";
                 return;
             }
@@ -473,7 +525,16 @@ internal sealed class NativeSettings : Form
 #if PORTABLE_CFAPI
                 _history?.Dispose();
                 _history = null;
+                var session = await _link.Send("session");
+                if (session is not ("Restore" or "New")) throw new IOException();
+                _saved = session == "Restore";
+                if (_saved)
+                {
+                    if (await _link.Send("reconnect") != "Reconnected") throw new IOException();
+                    _reviewed = true;
+                }
                 NativeWorker.Attach(await _link.Send("workspace"));
+                if (_saved) command = "status";
 #endif
             }
             if (_link == null) { _status.Text = "Start the worker first"; return; }
@@ -481,6 +542,9 @@ internal sealed class NativeSettings : Form
             _snapshot = null;
             RefreshPanel();
             var result = await _link.Send(command);
+#if PORTABLE_CFAPI
+            if (command == "persist" && result.StartsWith("Saved • ", StringComparison.Ordinal)) _saved = true;
+#endif
             if (_exiting) return;
             _status.Text = result;
             if (command == "scan")
@@ -531,6 +595,9 @@ internal sealed class NativeSettings : Form
             _history?.Dispose();
             _panel.Dispose();
             _tools.Dispose();
+#if PORTABLE_CFAPI
+            _release.Dispose();
+#endif
             _tips.Dispose();
             _icons.Dispose();
             _heading.Dispose();
@@ -594,11 +661,12 @@ internal sealed class NativePlan : Form
         body.Controls.Add(files);
         body.Controls.Add(Theme.Heading("Start the isolated lab", _heading));
 #if PORTABLE_CFAPI
-        body.Controls.Add(Theme.Text("Register a temporary Windows sync root and convert these three generated files in place. Exit normally to disconnect. Files stay on disk."));
+        body.Controls.Add(Theme.Text("Register a temporary Windows sync root and convert these three generated files in place. A normal exit ends the session unless you select Keep on exit. Files stay on disk."));
+        body.Controls.Add(Theme.Text("Changes in LabLocal and LabRemote on this PC can affect both folders. Only use synthetic files."));
 #else
         body.Controls.Add(Theme.Text("Recheck these samples without uploading or downloading them. This rehearsal does not convert files or register a drive."));
-#endif
         body.Controls.Add(Theme.Text("Changes in LabLocal and LabRemote on this PC can affect both folders. Only use synthetic files. Approval ends when the worker stops."));
+#endif
         var cancel = Theme.Button("Cancel");
         cancel.DialogResult = DialogResult.Cancel;
         var confirm = Theme.Button("Verify and start lab");

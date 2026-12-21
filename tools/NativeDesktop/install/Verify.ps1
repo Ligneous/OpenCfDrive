@@ -11,14 +11,14 @@ function Invoke-LabInstaller([string]$action, [string]$version) {
     $result = Start-Process msiexec.exe -ArgumentList "$action ""$package"" /qn /norestart" -WindowStyle Hidden -PassThru -Wait
     if ($result.ExitCode -ne 0) { throw "Installer returned $($result.ExitCode)" }
 }
-function Start-LabWorker([string]$ticket) {
+function Start-LabWorker([string]$ticket, [switch]$Session) {
     $info = [Diagnostics.ProcessStartInfo]::new($exe)
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardInput = $info.RedirectStandardOutput = $true
     $info.StandardInputEncoding = $info.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
     $info.Environment['TMP'] = $info.Environment['TEMP'] = $testTemp.FullName
-    $info.ArgumentList.Add($(if ($ticket) { '--reconnect' } else { '--worker' }))
+    $info.ArgumentList.Add($(if ($Session) { '--session' } elseif ($ticket) { '--reconnect' } else { '--worker' }))
     $process = [Diagnostics.Process]::Start($info)
     if ($ticket) { $process.StandardInput.WriteLine($ticket) }
     return $process
@@ -61,6 +61,9 @@ try {
     Assert-LabMessage scan 'Matched 3'
     Assert-LabMessage approve 'Verified 3'
     Assert-LabMessage recall Restored
+    Assert-LabMessage free-samples 'Released 2'
+    if ([IO.File]::ReadAllText("$work/LabLocal/original") -cne ('x' * 65536) -or
+        [IO.File]::ReadAllText("$work/LabLocal/résumé.txt") -cne 'example') { throw 'Failed to recall both samples' }
     $ticket = Invoke-LabMessage detach
     if ($ticket.Length -lt 64) { throw 'Detach rejected' }
     Stop-LabWorker
@@ -73,6 +76,8 @@ try {
     if ([IO.File]::ReadAllText($peer) -cne ('x' * 65536)) { throw 'Peer drift' }
     foreach ($size in 73729,81922) {
         $expected = 'z' * $size
+        if ($size -eq 73729) { Assert-LabMessage partial Partial }
+        else { Assert-LabMessage release Released }
         [IO.File]::WriteAllText($peer, $expected)
         Assert-LabMessage revision Updated
         Assert-LabMessage recall Restored
@@ -99,6 +104,59 @@ try {
     $adopted = "$work/LabLocal/original"
     [IO.File]::AppendAllText($adopted, 'C')
     Stop-LabWorker
+
+    # The opt-in session must survive closing every worker, without passing
+    # a parent-held grant, work path or account to the replacement process.
+    $worker = Start-LabWorker -Session
+    Assert-LabMessage session New
+    $savedKey = Invoke-LabMessage workspace
+    if ($savedKey -cnotmatch '^[0-9a-f]{32}$' -or $savedKey -eq $key) { throw 'Expected a fresh workspace' }
+    $saved = Join-Path $testTemp.FullName "ocfd-native20-$savedKey"
+    $source = "$saved/LabLocal/original"
+    $edit = "$saved/LabLocal/offline.txt"
+    $dest = "$saved/LabRemote/offline.txt"
+    Assert-LabMessage start Ready
+    Assert-LabMessage scan 'Matched 3'
+    Assert-LabMessage approve 'Verified 3'
+    $old = Invoke-LabMessage ticket
+    if ($old.Length -lt 64) { throw 'Missing transient ticket' }
+    Assert-LabMessage persist Saved
+    Assert-LabMessage release Released
+    Stop-LabWorker
+    $worker = Start-LabWorker $old
+    $worker.StandardInput.Close()
+    if (!$worker.WaitForExit(15000) -or !$worker.ExitCode) { throw 'A stale transient ticket survived activation' }
+    $worker = Start-LabWorker -Session
+    Assert-LabMessage session Restore
+    Assert-LabMessage reconnect Reconnected
+    if ((Invoke-LabMessage workspace) -cne $savedKey -or [IO.File]::ReadAllText($source) -cne ('x' * 65536)) {
+        throw 'Failed to read a released file after restart'
+    }
+    Assert-LabMessage pause Paused
+    Stop-LabWorker
+    [IO.File]::WriteAllText($edit, 'unsent')
+    $worker = Start-LabWorker -Session
+    Assert-LabMessage session Restore
+    Assert-LabMessage reconnect Reconnected
+    Assert-LabMessage status Paused
+    if (Test-Path -LiteralPath $dest) { throw 'Pause was lost across exit' }
+    $worker.Kill()
+    if (!$worker.WaitForExit(15000)) { throw 'Saved worker did not exit' }
+    $worker = Start-LabWorker -Session
+    Assert-LabMessage session Restore
+    Assert-LabMessage reconnect Reconnected
+    Assert-LabMessage status Paused
+    if (Test-Path -LiteralPath $dest) { throw 'Pause was lost across a crash' }
+    Assert-LabMessage resume Watching
+    if ([IO.File]::ReadAllText($dest) -cne 'unsent') { throw 'Missed offline edit' }
+    Assert-LabMessage revoke Revoked
+    Stop-LabWorker
+    $worker = Start-LabWorker -Session
+    Assert-LabMessage session New
+    if ((Invoke-LabMessage workspace) -ceq $savedKey) { throw 'Revoked session reopened' }
+    Stop-LabWorker
+    if ([IO.File]::ReadAllText($edit) -cne 'unsent' -or [IO.File]::ReadAllText($source) -cne ('x' * 65536) -or
+        ((Get-Item -LiteralPath $source).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Session retention failure' }
     Invoke-LabInstaller /x '0.0.2'
     if ((Test-Path $exe) -or [IO.File]::ReadAllText($only) -cne 'AB' -or
         [IO.File]::ReadAllText($mirror) -cne 'A' -or

@@ -242,11 +242,14 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
                 hash = Convert.ToHexStringLower(MD5.HashData(Encoding.UTF8.GetBytes(p.Text)))
             }).ToArray();
             if (request.Method != HttpMethod.Get) throw new IOException();
-            if (request.RequestUri!.PathAndQuery == "/content" + mount + "/files/get?path=%2Fsample%2Fcatalog%2Foriginal" &&
+            if (request.RequestUri!.PathAndQuery.StartsWith("/content/", StringComparison.Ordinal) &&
                 request.Headers.Range is { Unit: "bytes", Ranges.Count: 1 } range &&
-                range.Ranges.Single() is { From: long from, To: long to } && from >= 0 && from <= to && to < files[1].size)
+                range.Ranges.Single() is { From: long from, To: long to } && from >= 0 && from <= to)
             {
-                var file = Encoding.UTF8.GetBytes(payloads.Single(p => p.Name == "original").Text);
+                var payload = payloads.Single(p => request.RequestUri.PathAndQuery ==
+                    "/content" + mount + "/files/get?path=" + Uri.EscapeDataString(root + "/" + p.Name));
+                var file = Encoding.UTF8.GetBytes(payload.Text);
+                if (to >= file.Length) throw new IOException();
                 var block = new ByteArrayContent(file, (int)from, (int)(to - from + 1));
                 block.Headers.ContentRange = new(from, to, file.Length);
                 return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.PartialContent) { Content = block });

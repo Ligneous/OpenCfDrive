@@ -18,9 +18,10 @@ internal sealed class ContinuousFiles : IDisposable
     internal const long MaxBytes = 256 * MiB;
     internal sealed record Node(LocalInventory.Stamp Stamp, string? Hash)
     {
+        internal const string Deferred = "offline";
         public bool Directory => Hash == null;
         public long Size => Directory ? 0 : Stamp.Size;
-        public bool SameBytes(Node other) => Hash == other.Hash && Size == other.Size;
+        public bool SameBytes(Node other) => Hash != Deferred && Hash == other.Hash && Size == other.Size;
         internal static Node Folder(LocalInventory.Stamp stamp) => new(stamp with { WriteTime = 0, Size = 0 }, null);
     }
 
