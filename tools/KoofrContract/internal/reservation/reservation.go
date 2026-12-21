@@ -1,5 +1,5 @@
-// Package reservation models the offline pre-dispatch gate only. No network,
-// credential source, live issuer, bootstrap or automatic recovery is provided.
+// Package reservation models the pre-dispatch gate. Default builds are offline.
+// Only the separate writelab build includes a three-step provisioning sender.
 package reservation
 
 import (

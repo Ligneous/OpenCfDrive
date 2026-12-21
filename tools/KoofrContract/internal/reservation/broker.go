@@ -11,7 +11,7 @@ import (
 
 // Offline B-write protocol. A host supplies pinned keys, scope and two
 // independently provisioned stores. Untrusted callers supply neither paths
-// to the stores nor a URL. There is no live sender in this package.
+// to the stores nor a URL. This conditional path has no live sender.
 type scope struct {
 	Account, Build, Run Digest
 	Mount, Root         string
