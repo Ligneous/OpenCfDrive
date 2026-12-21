@@ -325,6 +325,78 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         return $"Restored • Verified {expected.Length:N0} bytes via CFAPI";
     }
 
+    [DllImport("cldapi.dll", ExactSpelling = true)]
+    private static extern int CfRevertPlaceholder(SafeFileHandle file, uint flags, IntPtr overlapped);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share, IntPtr security,
+        FileMode mode, uint attributes, IntPtr template);
+
+    [DllImport("cldapi.dll", ExactSpelling = true)]
+    private static extern int CfGetPlaceholderInfo(SafeFileHandle file, int infoClass,
+        [Out] byte[] buffer, uint bytes, out uint returned);
+
+    private void RestoreOrdinary(string path, long expectedId, long catalogSize, byte[] expected)
+    {
+        // Unregistration may silently skip a placeholder. Restore only this
+        // admission's resident file, with writers and renames excluded.
+        Verify();
+        var key = Path.GetFileName(path);
+        Require(!_cloud.QueryState(path).Partial);
+        // WRITE_DAC and FILE_READ_ATTRIBUTES, no data-access handle during revert.
+        using var handle = CreateFileW(path, 0x40080, FileShare.Read, IntPtr.Zero,
+            FileMode.Open, 0x00300000, IntPtr.Zero);
+        if (handle.IsInvalid) throw new IOException("Cannot lock placeholder.", Marshal.GetHRForLastWin32Error());
+        var stamp = LocalInventory.InspectResident(handle, expectedId);
+        var identity = CloudPlaceholderService.BuildFileIdentity(key);
+        var info = new byte[8192];
+        Require(CfApi.Succeeded(CfGetPlaceholderInfo(handle, 0, info, (uint)info.Length, out var count)) &&
+            count >= 28 + identity.Length && BitConverter.ToInt32(info, 24) == identity.Length &&
+            BitConverter.ToInt64(info, 8) == expectedId && info.AsSpan(28, identity.Length).SequenceEqual(identity));
+        Require(!_cloud.QueryState(path).Partial);
+        using (var data = File.OpenRead(path))
+        {
+            Require(data.Length == stamp.Size && System.Security.Cryptography.SHA256.HashData(data).SequenceEqual(expected));
+            var initial = key == Original ? _expected : Encoding.UTF8.GetBytes(
+                NativeSample.Payloads().Single(item => item.Name == key).Text);
+            if (data.Length != catalogSize || !_cloud.QueryState(path).InSync ||
+                !System.Security.Cryptography.SHA256.HashData(initial).SequenceEqual(expected))
+            {
+                // An edit can leave the provider length stale. Keep an independent
+                // copy before reconciling it. Never acknowledge an unsent edit.
+                using var parent = new LocalInventory(NativeWorker.DirectoryPath, null);
+                var copy = Path.Combine(NativeWorker.DirectoryPath, Guid.NewGuid().ToString("N") + ".retained");
+                using var backup = new FileStream(copy, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+                data.Position = 0;
+                data.CopyTo(backup);
+                backup.Flush(true);
+                backup.Position = 0;
+                Require(System.Security.Cryptography.SHA256.HashData(backup).SequenceEqual(expected));
+            }
+        }
+        // Update the current length only, on the same locked object. No
+        // dehydration, mark-in-sync flag or change of placeholder identity.
+        var metadata = Marshal.AllocHGlobal(Marshal.SizeOf<CF_FS_METADATA>());
+        var pin = GCHandle.Alloc(identity, GCHandleType.Pinned);
+        try
+        {
+            Marshal.StructureToPtr(new CF_FS_METADATA { FileSize = stamp.Size }, metadata, false);
+            Require(CfApi.Succeeded(CfApi.CfUpdatePlaceholder(handle.DangerousGetHandle(), metadata,
+                pin.AddrOfPinnedObject(), (uint)identity.Length, IntPtr.Zero, 0,
+                CF_UPDATE_FLAGS.CF_UPDATE_FLAG_NONE, out _, IntPtr.Zero)));
+        }
+        finally { pin.Free(); Marshal.FreeHGlobal(metadata); }
+        Require(!_cloud.QueryState(path).Partial);
+        using (var verified = File.OpenRead(path))
+            Require(System.Security.Cryptography.SHA256.HashData(verified).SequenceEqual(expected));
+        var status = CfRevertPlaceholder(handle, 0, IntPtr.Zero);
+        if (status != 0) throw new IOException("Placeholder restoration failed.", status);
+        var after = LocalInventory.Inspect(handle, false);
+        using var restored = File.OpenRead(path);
+        Require(after.Id == stamp.Id && after.Volume == stamp.Volume && after.Size == stamp.Size &&
+            System.Security.Cryptography.SHA256.HashData(restored).SequenceEqual(expected));
+    }
+
     internal void Close()
     {
         try
@@ -384,6 +456,11 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
             }
             Require(_connection?.ActiveDownloads is null or 0);
             _reader?.DrainAsync(default).GetAwaiter().GetResult();
+            foreach (var (path, hash) in checkedFiles)
+            {
+                var row = rows[Path.GetFileName(path)];
+                RestoreOrdinary(path, row.FileId, row.Size, hash);
+            }
             _connection?.Dispose();
             _connection = null;
             Verify();
@@ -393,7 +470,8 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
             foreach (var (path, hash) in checkedFiles)
             {
                 using var handle = LocalInventory.Open(path, false);
-                _ = LocalInventory.Inspect(handle, false);
+                var stamp = LocalInventory.Inspect(handle, false);
+                Require(unchecked((long)stamp.Id) == rows[Path.GetFileName(path)].FileId);
                 using var stream = File.OpenRead(path);
                 Require(System.Security.Cryptography.SHA256.HashData(stream).SequenceEqual(hash));
             }
