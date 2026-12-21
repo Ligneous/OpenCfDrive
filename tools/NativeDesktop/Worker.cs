@@ -20,7 +20,18 @@ internal sealed class NativeWorker : IAsyncDisposable
     private readonly SyntheticPair _pair;
     private volatile ContinuousSync? _sync;
     private volatile bool _paused;
+#if PORTABLE_CFAPI
+    private readonly LabRoot _lab;
+    private static LabRoot.Resume? _resume;
+    internal static string DirectoryPath { get; private set; } = "";
+    internal static void Attach(string key)
+    {
+        if (!Guid.TryParseExact(key, "N", out var id)) throw new IOException();
+        DirectoryPath = Path.Combine(Path.GetTempPath(), "ocfd-native20-" + id.ToString("N"));
+    }
+#else
     private AdoptionSession? _session;
+#endif
     private bool _reviewed;
     private bool _scanned;
     private volatile bool _healthy;
@@ -28,8 +39,10 @@ internal sealed class NativeWorker : IAsyncDisposable
     private string Scope => _inventory.Binding;
     private const string Label = "Koofr Native Lab";
 
+#if !PORTABLE_CFAPI
     internal static string DirectoryPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OpenCfDrive.Native.Synthetic.19");
+#endif
     internal static string LocalPath => Path.Combine(DirectoryPath, "LabLocal");
     internal static string RemotePath => Path.Combine(DirectoryPath, "LabRemote");
     internal static string SamplesPath => Path.Combine(DirectoryPath, "Samples");
@@ -37,10 +50,18 @@ internal sealed class NativeWorker : IAsyncDisposable
 
     internal NativeWorker(string history)
     {
+#if PORTABLE_CFAPI
+        if (_resume != null)
+            _store = SqliteMetadataStore.ReopenAdoptedLab(history, _resume.Generation);
+        else
+#endif
         _store = SqliteMetadataStore.OpenPrimary(history, history + ".fallback",
             () => !Directory.EnumerateFileSystemEntries(Path.GetDirectoryName(history)!).Any());
         if (!_store.BindScope(Scope)) throw new IOException();
         _pair = new SyntheticPair(_store, _inventory.Backend);
+#if PORTABLE_CFAPI
+        _lab = new LabRoot(_store, _inventory);
+#endif
         _scheduler = new SyncScheduler(Poll, TimeSpan.FromSeconds(15));
     }
 
@@ -53,6 +74,10 @@ internal sealed class NativeWorker : IAsyncDisposable
             if (!_store.StillCurrent(_store.ExpectedGeneration) || _store.PendingHold() != null) return;
             _paused = _pair.Paused;
             if (_paused) return;
+#if PORTABLE_CFAPI
+            if (_store.GetConfig(NativeRevision.Pending) != "") return;
+            if (_reviewed) _lab.Verify();
+#endif
             var backend = _inventory.Backend;
             if (await backend.CheckAsync(token) != ConnectionState.Ready ||
                 !(await _inventory.ListAsync("", token)).Complete) throw new IOException();
@@ -61,6 +86,7 @@ internal sealed class NativeWorker : IAsyncDisposable
         }
         catch
         {
+            _healthy = false;
             _store.RecordActivity(Guid.NewGuid().ToString("N"), Label, Scope, ActivityKind.Pause,
                 ActivityState.Blocked, "catalog", reason: "Native verification stopped");
             throw;
@@ -70,6 +96,29 @@ internal sealed class NativeWorker : IAsyncDisposable
 
     public async Task<string> Command(string command, CancellationToken token)
     {
+#if PORTABLE_CFAPI
+        if (command == "workspace") return Path.GetFileName(DirectoryPath)["ocfd-native20-".Length..];
+        if (_store.GetConfig(NativeRevision.Pending) != "")
+        {
+            const string hold = "Paused • Interrupted version update. Preserve both copies for review.";
+            return command == "progress"
+                ? System.Text.Json.JsonSerializer.Serialize(new DesktopProgress(hold, Blocked: true)) : hold;
+        }
+        if (_resume != null && !_reviewed)
+        {
+            if (command != "reconnect") throw new IOException();
+            _sync = await _lab.Reconnect(_resume, _scheduler.RequestLocalRun, token);
+            _reviewed = _scanned = true;
+            await _scheduler.SyncNowAsync();
+            return "Reconnected";
+        }
+        if (_reviewed && command is "ticket" or "detach")
+        {
+            await _gate.WaitAsync(token);
+            try { return _lab.Ticket(command == "detach"); }
+            finally { _gate.Release(); }
+        }
+#endif
         // A running copy owns the scheduler gate. Progress and the interrupt
         // signal must not wait behind that copy. Only the command loop changes
         // the pause bit, and only after dispatch has stopped or settled.
@@ -123,6 +172,24 @@ internal sealed class NativeWorker : IAsyncDisposable
                 case "sync" when _reviewed:
                     return await _pair.SyncAsync(token);
                 case "start": case "status":
+#if PORTABLE_CFAPI
+                    return _reviewed ? "Watching • Temporary CFAPI root" : "Ready • Synthetic catalog only";
+                case "scan" when !_scanned:
+                    var summary = await _lab.Scan(token);
+                    _scanned = true;
+                    return summary;
+                case "approve" when _scanned && !_reviewed:
+                    _sync = await _lab.Start(_scheduler.RequestLocalRun, token);
+                    _reviewed = true;
+                    _scheduler.RequestLocalRun();
+                    return "Verified 3 • Watching temporary CFAPI root";
+                case "recall" when _reviewed:
+                    return await _lab.Recall(token);
+                case "revision" when _reviewed:
+                    var updated = await _lab.ReviewRemote(token);
+                    _scheduler.RequestLocalRun();
+                    return updated;
+#else
                     if (_pair.Pending)
                         return _reviewed ? "Protected • 1 pending • Sync pair to verify" : "Ready • 1 pending • Review samples first";
                     return _reviewed ? "Protected • Rehearsal checked • Sync blocked" : "Ready • Synthetic catalog only";
@@ -150,6 +217,7 @@ internal sealed class NativeWorker : IAsyncDisposable
                     _reviewed = true;
                     _scheduler.RequestLocalRun();
                     return "Verified 3 • Watching lab folders only";
+#endif
                 case "range" when _reviewed:
                     var id = Guid.NewGuid().ToString("N");
                     _store.RecordActivity(id, Label, Scope, ActivityKind.Download, ActivityState.Running, "original", size: 4096);
@@ -185,16 +253,39 @@ internal sealed class NativeWorker : IAsyncDisposable
     }
 
 #if NATIVE_DESKTOP
-    internal static async Task<int> Run()
+    internal static async Task<int> Run(bool reconnect = false)
     {
-        if (!Console.IsInputRedirected || !Console.IsOutputRedirected ||
-            !Path.IsPathFullyQualified(DirectoryPath)) return 2;
+        if (!Console.IsInputRedirected || !Console.IsOutputRedirected) return 2;
+#if PORTABLE_CFAPI
+        if (reconnect) _resume = LabRoot.Decode(await Console.In.ReadLineAsync());
+        Attach(_resume?.Workspace ?? Guid.NewGuid().ToString("N"));
+#endif
+        if (!Path.IsPathFullyQualified(DirectoryPath)) return 2;
         using var parent = new LocalInventory(Path.GetDirectoryName(DirectoryPath)!, null);
+#if PORTABLE_CFAPI
+        LabRoot.Outside(Path.GetDirectoryName(DirectoryPath)!);
+        if (_resume == null) ContinuousFiles.NewFolder(DirectoryPath);
+        else if (CloudSyncEngineRootChanged()) throw new IOException();
+
+        static bool CloudSyncEngineRootChanged()
+        {
+            using var lab = new LocalInventory(DirectoryPath, null);
+            var ticket = _resume!;
+            return CloudPlaceholderService.RootIdentity(LocalPath) != ticket.Plan.RootId ||
+                !SyncRootRegistrar.RegistrationMatches(LocalPath, ticket.Root, ticket.Provider) ||
+                lab.Children("", default).Any(x => x.Path != "LabLocal" && x.Snapshot == null);
+        }
+#else
         Directory.CreateDirectory(DirectoryPath);
+#endif
         using var root = new LocalInventory(DirectoryPath, null);
         return await OpenCfDrive.Service.SyncWorker.RunDesktopAsync(() =>
         {
-            if (root.Children("", default).Any(entry => entry.Snapshot == null))
+            if (root.Children("", default).Any(entry => entry.Snapshot == null
+#if PORTABLE_CFAPI
+                && !(_resume != null && entry.Path == "LabLocal")
+#endif
+                ))
                 throw new IOException();
             return new NativeWorker(History);
         });
@@ -205,7 +296,11 @@ internal sealed class NativeWorker : IAsyncDisposable
         _sync?.Cancel();
         await _scheduler.DisposeAsync();
         _sync?.Dispose();
+#if PORTABLE_CFAPI
+        _lab.Close();
+#else
         _session?.Dispose();
+#endif
         _inventory.Dispose();
         _gate.Dispose();
     }

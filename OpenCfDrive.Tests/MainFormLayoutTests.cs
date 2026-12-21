@@ -101,7 +101,7 @@ public sealed class MainFormLayoutTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void ActivityHistoryAndPanel_ShowOneRowPerOperationAndAnUnfilteredTimeline(bool dark) => Sta.Run(() =>
+    public void ActivityHistoryAndPanel_ShowOneRowPerOperationAndAnUnfilteredTimeline(bool dark) => Sta.RunHistory(() =>
     {
         using var mode = ColorMode.Use(dark);
         if (mode.Unavailable) return;
@@ -189,7 +189,20 @@ public sealed class MainFormLayoutTests
             Assert.Equal("Acknowledged", grid.Rows[1].Cells[2].Value);
             Assert.Contains("Result unknown", controls.OfType<TextBox>().Single(b => b.AccessibleName == "Selected event").Text);
             Assert.False(Find("Show in folder").Enabled);
+            grid.CurrentCell = grid.Rows[1].Cells[0];
+            Find("Timeline").PerformClick();
+            WaitFor(1);
+            var detail = controls.OfType<TextBox>().Single(b => b.AccessibleName == "Selected event");
+            Assert.Contains("Deletion is unconfirmed", detail.Text);
             SaveEvent("5", ActivityKind.RemoteDelete, ActivityState.Succeeded, "Draft.txt");
+            Find("Refresh").PerformClick();
+            WaitFor(2);
+            Assert.Equal("Acknowledged", grid.Rows[0].Cells[2].Value);
+            Assert.Equal("Succeeded", grid.Rows[1].Cells[2].Value);
+            Assert.Contains("Deletion is unconfirmed", detail.Text);
+            Assert.Contains(controls.OfType<Label>(), l => l.Text.Contains("Latest recorded state: Succeeded"));
+            Find("Back to results").PerformClick();
+            WaitFor(1);
             Find("Refresh").PerformClick();
             WaitFor(1);
             _ = form.ShowAllAsync();
@@ -205,7 +218,7 @@ public sealed class MainFormLayoutTests
     });
 
     [Fact]
-    public void ActivityHistory_PagesAndFiltersConfirmedEvents() => Sta.Run(() =>
+    public void ActivityHistory_PagesAndFiltersConfirmedEvents() => Sta.RunHistory(() =>
     {
         var temp = Directory.CreateTempSubdirectory("history-ui-");
         var store = new SqliteMetadataStore(Path.Combine(temp.FullName, "synthetic.db"));
@@ -1545,6 +1558,21 @@ public sealed class MainFormLayoutTests
     /// </summary>
     private static class Sta
     {
+        // A nested DoEvents pump alone can uninstall the WinForms context
+        // between queries. Keep the real dispatcher for the entire test.
+        public static void RunHistory(Action action) => Run(() =>
+        {
+            using var loop = new ApplicationContext();
+            using var dispatcher = new Control();
+            _ = dispatcher.Handle;
+            dispatcher.BeginInvoke(() =>
+            {
+                try { action(); }
+                finally { loop.ExitThread(); }
+            });
+            Application.Run(loop);
+        });
+
         public static void Run(Action action)
         {
             ExceptionDispatchInfo? failure = null;

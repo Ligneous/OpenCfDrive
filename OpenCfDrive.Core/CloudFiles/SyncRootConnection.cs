@@ -170,7 +170,7 @@ public sealed class SyncRootConnection : IDisposable
         _time = time ?? TimeProvider.System;
         _folderChanged = folderChanged ?? ShellNotify.FolderChanged;
         _store = store;
-        _serve = serve;
+        _serve = serve is NativeEpoch epoch ? epoch.Capture() : serve;
         _log = log;
         _problem = problem;
         _localDelete = localDelete;
@@ -291,8 +291,13 @@ public sealed class SyncRootConnection : IDisposable
         {
             info = Marshal.PtrToStructure<CF_CALLBACK_INFO>(callbackInfoPtr);
             fetch = Marshal.PtrToStructure<CF_CALLBACK_PARAMETERS>(callbackParametersPtr).FetchData;
+            var generation = _serve as NativeEpoch.Generation;
+            using var callback = generation?.Enter();
 
             var remotePath = ResolveRemotePath(info);
+            if (generation != null && (remotePath == null || info.FileId == 0 ||
+                _store.GetByRemotePath(remotePath)?.FileId != info.FileId))
+                throw new IOException("Read identity changed.");
             if (remotePath is null)
             {
                 _log?.Invoke($"FETCH_DATA for unknown file id {info.FileId}; completing with failure.");
@@ -358,7 +363,8 @@ public sealed class SyncRootConnection : IDisposable
             }
 
             _server?.Succeeded();
-            _store.MarkHydrated(remotePath);
+            if (generation == null) _store.MarkHydrated(remotePath);
+            else generation.Deliver(() => _store.MarkHydrated(remotePath));
         }
         catch (Exception ex)
         {
@@ -523,7 +529,10 @@ public sealed class SyncRootConnection : IDisposable
                 }
 
                 var executeStart = clock.ElapsedMilliseconds;
-                ExecuteTransfer(info, pinned.AddrOfPinnedObject(), position, size, StatusSuccess);
+                if (_serve is NativeEpoch.Generation generation)
+                    generation.Deliver(() => ExecuteTransfer(info, pinned.AddrOfPinnedObject(), position, size, StatusSuccess));
+                else
+                    ExecuteTransfer(info, pinned.AddrOfPinnedObject(), position, size, StatusSuccess);
                 executeMs += clock.ElapsedMilliseconds - executeStart;
                 delivered += size;
                 chunks++;

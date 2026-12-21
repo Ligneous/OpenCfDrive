@@ -17,7 +17,11 @@ internal static class NativeDesktop
         try
         {
             if (args is ["--worker"]) return NativeWorker.Run().GetAwaiter().GetResult();
+#if PORTABLE_CFAPI
+            if (args is ["--reconnect"]) return NativeWorker.Run(true).GetAwaiter().GetResult();
+#endif
 #if HOSTED_NATIVE
+            if (args is ["--verify-scale"]) return HostedScale.Run().GetAwaiter().GetResult();
             if (args is ["--verify-hosted"])
             {
                 ApplicationConfiguration.Initialize();
@@ -31,7 +35,20 @@ internal static class NativeDesktop
             Application.Run(window);
             return 0;
         }
+#if PORTABLE_CFAPI
+        catch (Exception fault)
+        {
+            if (Console.IsOutputRedirected && args is ["--worker"] or ["--reconnect"])
+            {
+                var lines = new StackTrace(fault, true).GetFrames().Select(frame => frame.GetFileLineNumber())
+                    .Where(line => line > 0).Take(5);
+                Console.WriteLine($"startup-{fault.HResult}-{string.Join("-", lines)}");
+            }
+            return 1;
+        }
+#else
         catch { return 1; }
+#endif
 #endif
     }
 }
@@ -39,11 +56,15 @@ internal static class NativeDesktop
 internal sealed class WorkerLink : IAsyncDisposable
 {
     private readonly Process _worker;
-    internal WorkerLink()
+    internal WorkerLink(bool reconnect = false)
     {
         var file = Environment.ProcessPath!;
+#if PORTABLE_CFAPI
+        if (Path.GetFileName(file) != "OpenCfDriveCfLab.exe") throw new IOException();
+#else
         if (Path.GetFileName(file) != "OpenCfDriveNativeLab.exe") throw new IOException();
-        var info = new ProcessStartInfo(file, "--worker")
+#endif
+        var info = new ProcessStartInfo(file, reconnect ? "--reconnect" : "--worker")
         {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
             RedirectStandardOutput = true, StandardOutputEncoding = new UTF8Encoding(false),
@@ -55,6 +76,14 @@ internal sealed class WorkerLink : IAsyncDisposable
         _worker = Process.Start(info) ?? throw new IOException();
     }
 
+#if PORTABLE_CFAPI
+    internal async Task Restore(string ticket)
+    {
+        await _worker.StandardInput.WriteLineAsync(ticket);
+        if (await Send("reconnect") != "Reconnected") throw new IOException();
+    }
+#endif
+
     internal async Task<string> Send(string command)
     {
         await _worker.StandardInput.WriteLineAsync(command);
@@ -63,7 +92,12 @@ internal sealed class WorkerLink : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        try { _worker.StandardInput.Close(); await _worker.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(50)); }
+        try
+        {
+            _worker.StandardInput.Close();
+            await _worker.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(50));
+            if (_worker.ExitCode != 0) throw new IOException();
+        }
         finally { _worker.Dispose(); }
     }
 }
@@ -119,8 +153,14 @@ internal sealed class NativeSettings : Form
             grid.RowStyles.Add(fill ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
             grid.Controls.Add(c, 0, row);
         }
+#if PORTABLE_CFAPI
+        Text = "OpenCfDrive Native CFAPI Lab    /    Settings";
+        Add(Theme.Heading("Koofr Native   /   Temporary CFAPI Lab", _title));
+        Add(Theme.Hint("Local synthetic samples only. Each worker starts a fresh session. Keep personal files out."));
+#else
         Add(Theme.Heading("Koofr Native   /   Synthetic Lab", _title));
         Add(Theme.Hint("LabLocal ↔ LabRemote on this PC. Synthetic files only. No cloud writes or drive registration."));
+#endif
         Add(Theme.ButtonRow(_scan, _review, _local, _remote));
         var card = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, BackColor = Theme.Card,
             Margin = new Padding(0, 8, 0, 0), Padding = new Padding(14, 9, 14, 9), ColumnCount = 1,
@@ -202,10 +242,21 @@ internal sealed class NativeSettings : Form
         hide.Click += (_, _) => Hide();
         void Diagnostic(string label, string command) => _tools.Items.Add(label, null, (_, _) => Run(command));
         Diagnostic("Read 4 KiB", "range");
+#if PORTABLE_CFAPI
+        Diagnostic("Release and recall original", "recall");
+        Diagnostic("Restart worker on this root", "restart");
+        _tools.Items.Add("Review mirror change to original", null, (_, _) =>
+        {
+            if (MessageBox.Show(this, "Apply the current synthetic mirror version of original? Only unchanged resident content can be replaced. The previous bytes are retained in the lab vault.",
+                "Review remote change", MessageBoxButtons.OKCancel, MessageBoxIcon.Question,
+                MessageBoxDefaultButton.Button2) == DialogResult.OK) Run("revision");
+        });
+#else
         Diagnostic("Run scratch cycle", "exercise");
         Diagnostic("Queue local edit", "queue");
         Diagnostic("Sync pair", "sync");
         Diagnostic("Open samples", "folder");
+#endif
         _diagnostics.Click += (_, _) => _tools.Show(_diagnostics, new Point(0, _diagnostics.Height));
         AutoScaleDimensions = new(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -281,7 +332,11 @@ internal sealed class NativeSettings : Form
         _scan.Enabled = on && !_reviewed && !_busy && !IsPaused;
         _review.Enabled = _scanned && !_reviewed && on && !_busy && !IsPaused && !blocked;
         _remote.Enabled = _local.Enabled = on && _reviewed && !_busy && !IsPaused;
+#if PORTABLE_CFAPI
+        _diagnostics.Enabled = _local.Enabled && !IsPaused;
+#else
         _diagnostics.Enabled = _local.Enabled && !blocked && !IsPaused;
+#endif
         _cancel.Visible = moving;
         _cancel.Enabled = !_busy && moving;
         _current.Visible = _progress.Visible = moving;
@@ -371,7 +426,13 @@ internal sealed class NativeSettings : Form
         if (Interlocked.Exchange(ref _link, null) is { } old)
         {
             try { await old.DisposeAsync(); }
-            catch { /* Closed pipe. Never repeat the request. */ }
+            catch
+            {
+#if PORTABLE_CFAPI
+                MessageBox.Show("Cleanup could not be confirmed. Keep the lab files and request review. Do not unregister manually.",
+                    "Temporary root requires review", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+#endif
+            }
         }
         if (!_exiting)
         {
@@ -388,13 +449,33 @@ internal sealed class NativeSettings : Form
         try
         {
             if (_exiting) return;
+#if PORTABLE_CFAPI
+            if (command == "restart" && _link != null && _reviewed)
+            {
+                var ticket = await _link.Send("detach");
+                if (ticket.Length < 64) throw new IOException();
+                await _link.DisposeAsync();
+                _link = new WorkerLink(true);
+                await _link.Restore(ticket);
+                _status.Text = "Reconnected to the same temporary root";
+                return;
+            }
+#endif
             if (command == "stop")
             {
                 await DisconnectAsync();
                 _status.Text = "Stopped • Activity retained";
                 return;
             }
-            if (command == "start") _link ??= new WorkerLink();
+            if (command == "start" && _link == null)
+            {
+                _link = new WorkerLink();
+#if PORTABLE_CFAPI
+                _history?.Dispose();
+                _history = null;
+                NativeWorker.Attach(await _link.Send("workspace"));
+#endif
+            }
             if (_link == null) { _status.Text = "Start the worker first"; return; }
             _status.Text = "Checking…";
             _snapshot = null;
@@ -422,6 +503,14 @@ internal sealed class NativeSettings : Form
             };
             if (folder != null)
             {
+#if PORTABLE_CFAPI
+                if (command == "local")
+                {
+                    if (OpenCfDrive.Core.CloudFiles.CloudPlaceholderService.RootIdentity(folder) == null ||
+                        !OpenCfDrive.Core.CloudFiles.SyncRootRegistrar.IsSyncRoot(folder)) throw new IOException();
+                }
+                else
+#endif
                 if ((File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0) throw new IOException();
                 using var explorer = Process.Start(new ProcessStartInfo("explorer.exe")
                     { UseShellExecute = false, ArgumentList = { folder } });
@@ -467,7 +556,7 @@ internal sealed class NativeSettings : Form
 }
 
 // A portable plan reviews the generated catalog only. No credential, real
-// directory, conversion or permanent approval can be selected in this dialog.
+// directory or permanent approval can be selected in this dialog.
 internal sealed class NativePlan : Form
 {
     private readonly Font _title;
@@ -504,7 +593,11 @@ internal sealed class NativePlan : Form
         }
         body.Controls.Add(files);
         body.Controls.Add(Theme.Heading("Start the isolated lab", _heading));
+#if PORTABLE_CFAPI
+        body.Controls.Add(Theme.Text("Register a temporary Windows sync root and convert these three generated files in place. Exit normally to disconnect. Files stay on disk."));
+#else
         body.Controls.Add(Theme.Text("Recheck these samples without uploading or downloading them. This rehearsal does not convert files or register a drive."));
+#endif
         body.Controls.Add(Theme.Text("Changes in LabLocal and LabRemote on this PC can affect both folders. Only use synthetic files. Approval ends when the worker stops."));
         var cancel = Theme.Button("Cancel");
         cancel.DialogResult = DialogResult.Cancel;

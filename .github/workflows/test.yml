@@ -27,6 +27,20 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  native-installed:
+    name: Native synthetic installation and reconnect
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Exercise the test-only MSI and preserve unsent content
+        shell: pwsh
+        env:
+          LAB_RUNNER: ${{ runner.environment }}
+        run: ./tools/NativeDesktop/install/Verify.ps1
   unit:
     name: Unit and contract tests
     runs-on: windows-latest
@@ -54,6 +68,8 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $desktop = Start-Process "$out/app/OpenCfDriveNativeLab.exe" -ArgumentList '--verify-hosted' -WindowStyle Hidden -PassThru
             if (!$desktop.WaitForExit(120000) -or $desktop.ExitCode -ne 0) { throw "Native desktop failed at step $($desktop.ExitCode)" }
+            $scale = Start-Process "$out/app/OpenCfDriveNativeLab.exe" -ArgumentList '--verify-scale' -WindowStyle Hidden -PassThru
+            if (!$scale.WaitForExit(300000) -or $scale.ExitCode -ne 0) { throw "Native scale failed at step $($scale.ExitCode)" }
             if ((Get-Event -SourceIdentifier NativeLab -ErrorAction SilentlyContinue) -or (Test-Path $env:RCLONE_CONFIG)) { throw 'Unexpected rclone activity' }
           } finally {
             Unregister-Event -SourceIdentifier NativeLab

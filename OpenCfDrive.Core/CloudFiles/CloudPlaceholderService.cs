@@ -278,6 +278,19 @@ public sealed class CloudPlaceholderService
     /// </summary>
     public const int ChangedSinceLookedAt = unchecked((int)0x80070179);
 
+#if ADOPTION_FIXTURE
+    internal static int ReplaceResident(string path, long id, (long Length, DateTime WriteUtc) expected,
+        long size, DateTimeOffset modified) =>
+        WithWin32Handle(path, handle =>
+        {
+            if (!GetFileInformationByHandle(handle, out var info) ||
+                (((long)info.FileIndexHigh << 32) | info.FileIndexLow) != id ||
+                LocalVersion(handle) != expected || (info.FileAttributes & 0x80000) != 0)
+                return ChangedSinceLookedAt;
+            return UpdateFromRemote(handle, size, modified, discardLocalChanges: false);
+        }, exclusive: true);
+#endif
+
     /// <summary>A file's size and write time, by its path (no handle to its data).</summary>
     public static (long Length, DateTime WriteUtc)? LocalVersion(string localPath)
     {

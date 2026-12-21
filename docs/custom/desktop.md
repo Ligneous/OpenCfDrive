@@ -56,3 +56,30 @@ unresolved activity and version evidence independently of any future display
 retention setting. Recovery needs before and after identity, path lineage,
 content references and explicit coverage gaps, including external changes.
 History alone does not prove recoverability.
+
+### Temporary native desktop
+
+The explicit CFAPI lab build owns one fresh synthetic pair per session. Approval
+registers only the new local side. Review and adopt the three resident samples
+before starting background reconciliation. The lab can recall the original
+sample and review a bounded change to its peer. Rebinding cancels and drains
+the old callbacks, checks the resident version, retains the old data and
+requires a fresh content source. A requested worker restart passes a
+user-protected ticket over inherited streams. It must match the registration,
+directory identity, journal generation and admission evidence.
+
+This is a controlled recall window. Do not use Explorer to dehydrate unrelated
+files. Partial content, an unresolved update or a queued mutation can prevent
+cleanup. Preserve the workspace for review on refusal. A clean exit checks
+content around unregistration and keeps the files. There is no unattended
+recovery after losing the ticket or proof of a server-side immutable version.
+The test MSI is restricted to disposable hosted runners.
+
+Windows can skip files during unregistration. In the lab a length-changing
+edit survived byte-for-byte but retained a cloud reparse tag. Before teardown,
+check the file ID, cloud identity, full residency and digest. Retain a separate
+copy for changed lengths or out-of-sync state, refresh the observed size on
+the locked handle without marking anything in sync, and explicitly revert
+each placeholder. Verify ordinary file identity and bytes before and after
+unregistration. Preserve the workspace on any failure. This does not settle
+an upload or authorize similar actions in an existing library.

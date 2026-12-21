@@ -21,7 +21,8 @@ internal sealed class LocalInventory : IDisposable
     public LocalInventory(string path, Stamp? expected) : this(path, expected, null) { }
 
     private readonly Func<SafeFileHandle, Stamp>? _boundRoot;
-    private LocalInventory(string path, Stamp? expected, Func<SafeFileHandle, Stamp>? boundRoot)
+    private readonly int _boundIndex = -1;
+    private LocalInventory(string path, Stamp? expected, Func<SafeFileHandle, Stamp>? boundRoot, string? root = null)
     {
         _boundRoot = boundRoot;
         _path = path;
@@ -34,8 +35,10 @@ internal sealed class LocalInventory : IDisposable
             {
                 var handle = OpenForScan(parent, directory: true);
                 _parents.Add(handle);
-                _start = boundRoot != null && parent == path ? boundRoot(handle) : Inspect(handle, directory: true);
+                if (boundRoot != null && parent == root) _boundIndex = _parents.Count - 1;
+                _start = InspectParent(_parents.Count - 1);
             }
+            if (boundRoot != null && _boundIndex < 0) throw new IOException();
             if (expected.HasValue && _start != expected.Value)
                 throw new IOException("Directory changed.");
         }
@@ -48,10 +51,13 @@ internal sealed class LocalInventory : IDisposable
 
     internal static bool Safe(FileAttributes attributes) => (attributes & Unsafe) == 0;
 
+    private Stamp InspectParent(int index) =>
+        index == _boundIndex ? _boundRoot!(_parents[index]) : Inspect(_parents[index], directory: true);
+
     public bool Unchanged()
     {
-        for (var i = 0; i < _parents.Count - 1; i++) Inspect(_parents[i], directory: true);
-        return (_boundRoot?.Invoke(_parents[^1]) ?? Inspect(_parents[^1], directory: true)) == _start;
+        for (var i = 0; i < _parents.Count - 1; i++) InspectParent(i);
+        return InspectParent(_parents.Count - 1) == _start;
     }
 
     public IEnumerable<Item> Children(string relative, CancellationToken token)
@@ -160,8 +166,9 @@ internal sealed class LocalInventory : IDisposable
         => InspectHandle(handle, directory, false);
 
 #if ADOPTION_FIXTURE
-    internal static LocalInventory BoundRoot(string path, CloudFiles.NativeAdmission proof) =>
-        new(path, null, handle => proof.InspectRoot(path, handle));
+    internal static LocalInventory BoundRoot(string root, CloudFiles.NativeAdmission proof,
+        string? directory = null, Stamp? expected = null) =>
+        new(directory ?? root, expected, handle => proof.InspectRoot(root, handle), root);
 
     internal static Stamp InspectCloudRoot(SafeFileHandle handle) => InspectHandle(handle, true, true);
 

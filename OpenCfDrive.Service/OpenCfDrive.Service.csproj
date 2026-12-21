@@ -20,6 +20,7 @@
        Program.cs and statically select the native worker session. -->
   <PropertyGroup Condition="'$(NativeDesktopLab)' == 'true' and '$(AdoptionLab)' == 'true'">
     <DefineConstants>$(DefineConstants);NATIVE_DESKTOP</DefineConstants>
+    <DefineConstants Condition="'$(CfLab)' == 'true'">$(DefineConstants);PORTABLE_CFAPI</DefineConstants>
     <OutputType>Library</OutputType>
     <AssemblyName>OpenCfDriveNativeLab.Service</AssemblyName>
     <RootNamespace>OpenCfDrive.Service</RootNamespace>
