@@ -74,3 +74,12 @@ cleanup. Preserve the workspace for review on refusal. A clean exit checks
 content around unregistration and keeps the files. There is no unattended
 recovery after losing the ticket or proof of a server-side immutable version.
 The test MSI is restricted to disposable hosted runners.
+
+Windows can skip files during unregistration. In the lab a length-changing
+edit survived byte-for-byte but retained a cloud reparse tag. Before teardown,
+check the file ID, cloud identity, full residency and digest. Retain a separate
+copy for changed lengths or out-of-sync state, refresh the observed size on
+the locked handle without marking anything in sync, and explicitly revert
+each placeholder. Verify ordinary file identity and bytes before and after
+unregistration. Preserve the workspace on any failure. This does not settle
+an upload or authorize similar actions in an existing library.

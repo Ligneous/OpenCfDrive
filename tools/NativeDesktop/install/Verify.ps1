@@ -96,11 +96,15 @@ try {
     if ([IO.File]::ReadAllText($mirror) -cne 'A') { throw 'Lost edit' }
     Assert-LabMessage pause Paused
     [IO.File]::AppendAllText($only, 'B')
+    $adopted = "$work/LabLocal/original"
+    [IO.File]::AppendAllText($adopted, 'C')
     Stop-LabWorker
     Invoke-LabInstaller /x '0.0.2'
     if ((Test-Path $exe) -or [IO.File]::ReadAllText($only) -cne 'AB' -or
         [IO.File]::ReadAllText($mirror) -cne 'A' -or
-        [IO.File]::ReadAllText("$work/LabLocal/original") -cne $expected) { throw 'Retention failure' }
+        [IO.File]::ReadAllText($peer) -cne $expected -or
+        [IO.File]::ReadAllText($adopted) -cne ($expected + 'C') -or
+        ((Get-Item -LiteralPath $adopted).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Retention failure' }
     'Native test MSI installed, upgraded, recovered, removed and retained the unsent edit.'
 } finally {
     if (!$worker.HasExited) { Stop-LabWorker }
