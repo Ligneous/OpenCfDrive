@@ -23,6 +23,8 @@ import (
 )
 
 type Config struct {
+	auditSince                            int64
+	marker                                *Deletion
 	scheduled                             bool
 	replaced                              bool
 	modified                              *int64
@@ -111,6 +113,9 @@ func (p probe) get(ctx context.Context, label, target string, content bool) ([]b
 	}
 	req.SetBasicAuth(p.Email, p.Password)
 	req.Header.Set("User-Agent", "go koofrclient")
+	if label == "revision" || label == "versions" || label == "versions-repeat" {
+		req.Header.Set("X-Koofr-Version", "2.1")
+	}
 	req.Header.Set("Accept-Encoding", "identity")
 	limit := int64(16384)
 	if content {
@@ -128,6 +133,23 @@ func (p probe) get(ctx context.Context, label, target string, content bool) ([]b
 		return fail("transport")
 	}
 	defer resp.Body.Close()
+	if label == "removed-marker" {
+		// Only this exact target may be observed as absent. This endpoint
+		// never supplies an absence proof on a failed list or auth error.
+		if p.auditSince <= 0 || resp.StatusCode != 404 || resp.Uncompressed || resp.ContentLength >= limit || len(resp.Trailer) != 0 {
+			return fail(fmt.Sprintf("status-%d", resp.StatusCode))
+		}
+		for _, k := range []string{"Content-Encoding", "Content-Range", "Location", "Link", "Trailer"} {
+			if len(resp.Header.Values(k)) > 0 {
+				return fail("header")
+			}
+		}
+		raw, e := io.ReadAll(io.LimitReader(resp.Body, limit))
+		if p.Record(int64(len(raw))) != nil || e != nil || int64(len(raw)) >= limit || resp.ContentLength >= 0 && int64(len(raw)) != resp.ContentLength || len(resp.Trailer) != 0 || ctx.Err() != nil {
+			return fail("response")
+		}
+		return nil, nil
+	}
 	if resp.StatusCode != 200 {
 		return fail(fmt.Sprintf("http-%d", resp.StatusCode))
 	}
@@ -254,7 +276,11 @@ func (p probe) inspect(ctx context.Context, account [32]byte, mount string, coun
 	if err != nil {
 		return none, err
 	}
-	if !empty(trash, true) {
+	if p.marker != nil && p.marker.State == 2 {
+		if !p.checkTrash(trash, m) {
+			return none, errors.New("unverified trash entry " + shape(trash) + " " + p.trashKinds(trash, m))
+		}
+	} else if !empty(trash, true) {
 		return none, errors.New("trash-items " + shape(trash))
 	}
 	recovery := sha256.Sum256([]byte(fmt.Sprintf("write-probe/v1/empty-trash/%d/%d", total, value[int64](trash["retentionDays"]))))
@@ -368,6 +394,12 @@ func (p probe) tree(ctx context.Context, base string, count int) ([32]byte, erro
 			break
 		}
 		rows := value[[]object](members["files"])
+		if i == 2 && p.marker != nil {
+			rows, err = p.observeMarker(ctx, base, rows)
+			if err != nil {
+				return zero, err
+			}
+		}
 		if len(members) != 1 || len(rows) != 1 || !eq(rows[0]["name"], names[i]) {
 			return zero, errors.New("membership")
 		}
@@ -400,6 +432,30 @@ func (p probe) tree(ctx context.Context, base string, count int) ([32]byte, erro
 			return zero, errors.New("original-version")
 		}
 		query := url.QueryEscape(target)
+		if p.auditSince > 0 {
+			// Separate metadata-only post-removal evidence. Never construct a
+			// content inventory here or pass it to a mutation gate.
+			if p.marker == nil || p.marker.State != 2 || !p.scheduled {
+				return zero, invalid
+			}
+			if _, err := p.get(ctx, "removed-marker", base+"/files/info?path="+url.QueryEscape(p.Root+"/check/marker"), false); err != nil {
+				return zero, err
+			}
+			info, err := p.read(ctx, "retained-info", base+"/files/info?path="+query)
+			if err != nil {
+				return zero, err
+			}
+			after, err := p.read(ctx, "retained-parent", base+listing)
+			if err != nil {
+				return zero, err
+			}
+			members := value[[]object](after["files"])
+			if !same(info) || len(after) != 1 || len(members) != 1 || !same(members[0]) {
+				return zero, errors.New("retained-metadata")
+			}
+			p.marker.Current = modified
+			return sha256.Sum256(after["files"]), nil
+		}
 		for j := 0; j < 2; j++ {
 			info, err := p.read(ctx, "info", base+"/files/info?path="+query)
 			if err != nil {
@@ -424,6 +480,12 @@ func (p probe) tree(ctx context.Context, base string, count int) ([32]byte, erro
 			return zero, err
 		}
 		membersAfter := value[[]object](after["files"])
+		if p.marker != nil && p.marker.State == 1 {
+			membersAfter, err = p.splitMarker(membersAfter)
+			if err != nil {
+				return zero, err
+			}
+		}
 		if len(after) != 1 || len(membersAfter) != 1 || !same(membersAfter[0]) {
 			return zero, errors.New("changed")
 		}

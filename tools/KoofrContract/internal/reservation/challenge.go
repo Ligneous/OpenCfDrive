@@ -15,6 +15,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -50,6 +51,40 @@ func (a Initial) next(ctx context.Context, build Digest, observe viewOriginal, t
 }
 
 type Proposal func(context.Context, Digest) ([]byte, error)
+
+func (a Initial) VerifyHistory(ctx context.Context) error {
+	d := a.Empty
+	old := scope{Account: d.Account, Build: a.Build, Run: a.Binding, Mount: d.Mount, Root: a.Candidate.Root}
+	genesis := record{Total: Budget{Headroom: 16 << 20}, Outcome: fmt.Sprintf("empty:%x", hash(old))}
+	b := broker{Journal: filepath.Join(a.Directory, "journal"), Witness: filepath.Join(a.Directory, "witness"), Scope: old, Genesis: hash(genesis)}
+	tip, n, err := b.head(Digest{})
+	if err != nil || n != 15 || tip.Pending != (Plan{}) || !strings.HasPrefix(tip.Outcome, "applied:") || tip.Total != (Budget{Objects: 3, Bytes: 9, Uploaded: 45, Displaced: 36, Headroom: (16 << 20) - 36}) {
+		return denied
+	}
+	e, ms, h, err := writeprobe.History(ctx, a.Candidate, d.Account, d.Mount)
+	if err != nil {
+		return err
+	}
+	if ms <= 0 || e.Recovery != d.Recovery || h == (Digest{}) {
+		return denied
+	}
+	return appendHistory(a.Directory, hash(tip), h, ms)
+}
+
+func appendHistory(dir string, head, history Digest, modified int64) error {
+	f, e := os.OpenFile(filepath.Join(dir, "history.proof"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if e != nil {
+		return denied
+	}
+	_, e = fmt.Fprintf(f, "%x:%x:%d", head, history, modified)
+	if e == nil {
+		e = f.Sync()
+	}
+	if f.Close() != nil || e != nil {
+		return denied
+	}
+	return nil
+}
 
 func (a Initial) Scheduled(ctx context.Context, build Digest, offer Proposal) (Receipt, error) {
 	if offer == nil {

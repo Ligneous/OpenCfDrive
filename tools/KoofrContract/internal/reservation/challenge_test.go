@@ -28,6 +28,8 @@ func TestChallenge(t *testing.T) {
 			a := Initial{Directory: filepath.Join(t.TempDir(), "one"), Build: s.Build, Binding: s.Run, Candidate: c, Empty: d}
 			observe := func(_ context.Context, _ writeprobe.Config, user [32]byte, mount string, n int) (writeprobe.Evidence, error) {
 				v := d
+				// Every simulated inventory is a fresh read, as in the live observer.
+				v.At = time.Now().Unix()
 				v.Tree = hash(tree[:n])
 				return v, nil
 			}
@@ -123,6 +125,9 @@ func TestChallenge(t *testing.T) {
 				if e != nil || receipt.Verified != 3 || receipt.Payload != 27 || calls != 3 {
 					t.Fatalf("successful sequence stopped %+v", receipt)
 				}
+				if _, err := a.challenge(context.Background(), hash("second"), see, tr); err == nil || calls != 3 {
+					t.Fatal("challenge replay")
+				}
 				trial := func(body string) error {
 					_, err := a.runSteps(context.Background(), hash("scheduled"), see, checkTransport(func(r *http.Request) (*http.Response, error) {
 						calls++
@@ -142,6 +147,7 @@ func TestChallenge(t *testing.T) {
 				if trial("fixture-d") == nil || calls != 3 || trial("fixture-c") != nil || calls != 4 || trial("fixture-c") == nil || calls != 4 {
 					t.Fatal("scheduler replay or evidence")
 				}
+				testMarkers(t, a, state)
 				return
 			} else if e == nil || receipt.Verified >= 3 {
 				t.Fatal("accepted invalid receipt")

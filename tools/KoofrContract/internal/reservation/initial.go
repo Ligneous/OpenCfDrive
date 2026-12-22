@@ -149,6 +149,14 @@ func post(parent context.Context, t http.RoundTripper, c writeprobe.Config, s sc
 		!name.MatchString(s.Root+"/check/original") || op != initialTree(s)[i] {
 		return denied
 	}
+	return sendCreation(parent, t, c, s, i, op)
+}
+
+func sendCreation(parent context.Context, t http.RoundTripper, c writeprobe.Config, s scope, i int, op creation) error {
+	if !mountID.MatchString(s.Mount) || s.Mount == c.ProtectedMount || s.Account == c.ProtectedAccount || s.Root != c.Root ||
+		!name.MatchString(s.Root+"/check/original") || i < 0 || i > 3 || i == 3 && op != markerItem(s) || i < 3 && op != initialTree(s)[i] {
+		return denied
+	}
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
 	route := "/api/v2/mounts/" + s.Mount + "/files/"
@@ -163,11 +171,11 @@ func post(parent context.Context, t http.RoundTripper, c writeprobe.Config, s sc
 		body.Write(data)
 	} else {
 		route = "/content" + route + "put"
-		q.Set("filename", "original")
+		q.Set("filename", path.Base(op.Target))
 		q.Set("info", "true")
 		q.Set("autorename", "false")
 		writer := multipart.NewWriter(&body)
-		part, e := writer.CreateFormFile("file", "original")
+		part, e := writer.CreateFormFile("file", path.Base(op.Target))
 		if e != nil {
 			return denied
 		}
@@ -231,7 +239,7 @@ func validateResult(op creation, raw []byte) error {
 		if fields["name"] != nil && !eq("name", path.Base(op.Target)) || fields["type"] != nil && !eq("type", "dir") {
 			return denied
 		}
-	} else if !eq("name", "original") || string(fields["size"]) != "9" || !eq("hash", fmt.Sprintf("%x", md5.Sum([]byte(op.Payload)))) || fields["type"] != nil && !eq("type", "file") {
+	} else if !eq("name", path.Base(op.Target)) || string(fields["size"]) != "9" || !eq("hash", fmt.Sprintf("%x", md5.Sum([]byte(op.Payload)))) || fields["type"] != nil && !eq("type", "file") {
 		return denied
 	}
 	return nil

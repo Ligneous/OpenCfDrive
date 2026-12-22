@@ -44,6 +44,7 @@ func TestDedicatedInitial(t *testing.T) {
 			observe := func(_ context.Context, _ writeprobe.Config, user [32]byte, mount string, n int) (writeprobe.Evidence, error) {
 				seen++
 				v := d
+				v.At = time.Now().Unix()
 				if user != d.Account || mount != d.Mount || n != sent {
 					t.Fatal("binding")
 				}

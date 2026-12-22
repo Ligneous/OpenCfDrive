@@ -1,5 +1,5 @@
 // Package reservation models the pre-dispatch gate. Default builds are offline.
-// Only the separate writelab build includes a three-step provisioning sender.
+// Only the separate writelab build includes the fixed mutation senders.
 package reservation
 
 import (

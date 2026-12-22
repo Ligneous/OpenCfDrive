@@ -9,9 +9,9 @@ import (
 	"time"
 )
 
-// Offline B-write protocol. A host supplies pinned keys, scope and two
-// independently provisioned stores. Untrusted callers supply neither paths
-// to the stores nor a URL. This conditional path has no live sender.
+// Shared B-write protocol. A host supplies pinned keys, scope and two
+// stores. Untrusted callers supply neither paths to the stores nor a URL.
+// The dedicated writelab build can supply a fixed transport.
 type scope struct {
 	Account, Build, Run Digest
 	Mount, Root         string

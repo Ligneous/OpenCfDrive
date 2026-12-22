@@ -125,7 +125,7 @@ func readPins() (pin, error) {
 }
 
 func run(cmd string) error {
-	if (cmd != "inspect" && cmd != "provision" && cmd != "challenge" && cmd != "conditions" && cmd != "scheduled") || os.Getenv("CI") != "" || os.Getenv("GITHUB_ACTIONS") != "" {
+	if (cmd != "inspect" && cmd != "provision" && cmd != "challenge" && cmd != "conditions" && cmd != "scheduled" && cmd != "history" && cmd != "marker" && cmd != "marker-review" && cmd != "observe-removal") || os.Getenv("CI") != "" || os.Getenv("GITHUB_ACTIONS") != "" {
 		return candidateDenied
 	}
 	before, e := readPins()
@@ -202,7 +202,7 @@ func run(cmd string) error {
 		return candidateDenied
 	}
 	x := reservation.Initial{Directory: filepath.Join(dir, "initial"), Build: bound.Image, Binding: sha256.Sum256(raw), Candidate: c, Empty: bound.Empty}
-	if cmd == "challenge" || cmd == "conditions" || cmd == "scheduled" {
+	if cmd == "challenge" || cmd == "conditions" || cmd == "scheduled" || cmd == "history" || cmd == "marker" || cmd == "marker-review" || cmd == "observe-removal" {
 		exe, err := os.Executable()
 		if err != nil {
 			return candidateDenied
@@ -217,6 +217,26 @@ func run(cmd string) error {
 			prior.EmailHash != next.EmailHash || prior.UserHash != next.UserHash || prior.Mount != next.Mount || prior.Candidate != next.Candidate ||
 			!prior.Approved || !next.Approved || len(slots) < 2*(bound.Slots+51) {
 			return candidateDenied
+		}
+		if cmd == "marker" {
+			if len(slots) != 2*(bound.Slots+179) || len(slots)/2+57 > 256 || create(filepath.Join(dir, "marker.once"), before.Image[:]) != nil {
+				return candidateDenied
+			}
+			m.conditional = true
+			r, err := x.Marker(ctx, before.Image)
+			fmt.Printf("marker_reserved=%d independently_verified=%d file_bytes=%d\n", r.Reserved, r.Verified, r.Payload)
+			return err
+		}
+		if cmd == "history" {
+			if len(slots) != 2*(bound.Slots+165) || create(filepath.Join(dir, "history-v21.once"), before.Image[:]) != nil {
+				return candidateDenied
+			}
+			m.conditional = true
+			if err := x.VerifyHistory(ctx); err != nil {
+				return err
+			}
+			fmt.Println("verified prior versions=2 content_bytes=18 unchanged_head=true")
+			return nil
 		}
 		if cmd == "scheduled" {
 			// Exact continuation of the reviewed refusal and the two condition
@@ -239,22 +259,57 @@ func run(cmd string) error {
 			fmt.Println("verified-c", token)
 			return nil
 		}
-		if cmd == "conditions" {
+		if cmd == "conditions" || cmd == "marker-review" || cmd == "observe-removal" {
+			audit := cmd == "observe-removal" && len(slots) == 2*(bound.Slots+229)
+			status := 400
+			offset := 51 + 12 + 25
+			if cmd == "observe-removal" {
+				offset = 224
+				if audit {
+					offset = 229
+				}
+				status = 200
+			}
+			if cmd == "marker-review" {
+				offset = 208
+			}
 			input, err := readLabFile(filepath.Join(filepath.Dir(exe), "review.json"), 2048)
 			var review struct {
 				Head, Image, Program string
 				Status               int
 			}
 			if err != nil || !exactFields(input, "Head", "Image", "Program", "Status") || json.Unmarshal(input, &review) != nil ||
-				review.Status != 400 || review.Program != next.Build || len(slots) != 2*(bound.Slots+51+12+25) {
+				review.Status != status || review.Program != next.Build || len(slots) != 2*(bound.Slots+offset) {
 				return candidateDenied
 			}
 			tip, ok := enrollmentHash(review.Head)
 			image, valid := enrollmentHash(review.Image)
-			if !ok || !valid || create(filepath.Join(dir, "conditions.once"), tip[:]) != nil {
+			if audit {
+				cmd = "audit-removal"
+			}
+			if !ok || !valid || create(filepath.Join(dir, cmd+".once"), tip[:]) != nil {
 				return candidateDenied
 			}
 			m.conditional = true
+			if audit {
+				if e := x.AuditRemoval(ctx, tip, image); e != nil {
+					return e
+				}
+				fmt.Println("verified marker absence, retained metadata and scoped tombstone")
+				return nil
+			}
+			if cmd == "observe-removal" {
+				if e := x.ObserveRemoval(ctx, tip, image); e != nil {
+					return e
+				}
+				fmt.Println("removed marker independently observed; no mutation dispatched")
+				return nil
+			}
+			if cmd == "marker-review" {
+				r, e := x.ReviewMarker(ctx, before.Image, reservation.Refusal{Head: tip, Image: image, Status: review.Status})
+				fmt.Printf("final_marker_reserved=%d independent_receipts=%d\n", r.Reserved, r.Verified)
+				return e
+			}
 			r, e := x.Conditions(ctx, before.Image, reservation.Refusal{Head: tip, Image: image, Status: review.Status})
 			fmt.Printf("conditions_reserved=%d independent_receipts=%d charged_file_bytes=%d\n", r.Reserved, r.Verified, r.Payload)
 			return e

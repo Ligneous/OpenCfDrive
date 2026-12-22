@@ -20,6 +20,7 @@ const encoded = "%2Focfd-lab-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 const membership = base + "/files/list?path="
 const info = base + "/files/info?path=" + encoded + "%2Fcheck%2Foriginal"
 const content = "/content" + base + "/files/get?path=" + encoded + "%2Fcheck%2Foriginal"
+const markerContent = "/content" + base + "/files/get?path=" + encoded + "%2Fcheck%2Fmarker"
 const mount = `{"id":"lab","type":"device","origin":"hosted","online":true,"isPrimary":true,"isShared":false,"owner":{"email":"lab@example.invalid","id":"new"},"users":[{"id":"new"}],"groups":[],"permissions":{"OWNER":true,"READ":true,"WRITE":true},"canUpload":true,"canWrite":true,"spaceUsed":0,"spaceTotal":256,"overQuota":false,"almostOverQuota":false}`
 const emptyList = `{"files":[]}`
 
@@ -68,7 +69,7 @@ func simulate(t *testing.T, c Config, count int, account [32]byte, pin string, r
 			w.WriteHeader(400)
 			return
 		}
-		if r.RequestURI != content {
+		if r.RequestURI != content && r.RequestURI != markerContent {
 			w.Header().Set("Content-Type", "application/json")
 		} else {
 			w.Header().Set("Content-Type", "application/octet-stream")
@@ -106,7 +107,7 @@ func simulate(t *testing.T, c Config, count int, account [32]byte, pin string, r
 	}
 	var wantReserved, wantRecorded int64
 	for _, r := range responses {
-		if r.route == content {
+		if r.route == content || r.route == markerContent {
 			wantReserved += 10
 		} else {
 			wantReserved += 16384
@@ -120,6 +121,9 @@ func simulate(t *testing.T, c Config, count int, account [32]byte, pin string, r
 		`{"Folder":true,"Target":"` + lab + `","Payload":""}`,
 		`{"Folder":true,"Target":"` + lab + `/check","Payload":""}`,
 		`{"Folder":false,"Target":"` + lab + `/check/original","Payload":"fixture-a"}`,
+	}
+	if c.scheduled {
+		items[2] = strings.Replace(items[2], "fixture-a", "fixture-c", 1)
 	}
 	if e.Tree != sha256.Sum256([]byte("["+strings.Join(items[:count], ",")+"]")) {
 		t.Fatal("tree mismatch")
