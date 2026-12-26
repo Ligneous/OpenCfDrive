@@ -178,6 +178,14 @@ public sealed class ActivityHistoryForm : Form
         var form = new TableLayoutPanel { AutoSize = true, ColumnCount = 1, Dock = DockStyle.Fill };
         var age = Filter("Keep indefinitely", ["Review after 30 days", "Review after 90 days", "Review after 365 days"]);
         var capacity = Filter("No size reminder", ["Review at 100 MiB", "Review at 500 MiB", "Review at 1 GiB"]);
+        void FitReviewChoices()
+        {
+            foreach (var c in new[] { age, capacity })
+                c.Width = c.Items.Cast<string>().Max(s => TextRenderer.MeasureText(s, c.Font).Width) + c.Font.Height * 2;
+        }
+        dialog.Shown += (_, _) => FitReviewChoices();
+        dialog.DpiChanged += (_, _) => dialog.BeginInvoke(FitReviewChoices);
+        dialog.FontChanged += (_, _) => FitReviewChoices();
         var save = Theme.Button("Save");
         var cancel = Theme.Button("Cancel");
         cancel.DialogResult = DialogResult.Cancel;
