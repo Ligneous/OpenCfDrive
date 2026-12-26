@@ -21,6 +21,43 @@ public sealed partial class SqliteMetadataStore
 
     internal const string ContinuousBackend = "NativeContinuous";
 
+    internal void ObserveSavedLabFile(string scope, string proof, string digest, Func<string> project)
+    {
+        using var db = OpenGuard();
+        using var tx = db.BeginTransaction(deferred: false);
+        using var cmd = db.CreateCommand();
+        cmd.Transaction = tx;
+        if (PendingHold(cmd) is not { State: GuardState.Uncertain, Direction: GuardDirection.Outgoing,
+                Completed: 0 } hold) throw ChangedPlan();
+        cmd.Parameters.Clear();
+        cmd.CommandText = """
+            SELECT q.Id FROM LabQueue q JOIN ActivityEvent a ON a.OperationId=q.Id
+              JOIN SyncGuard g ON g.Id=$id
+              WHERE q.Proof=$proof AND q.Digest=$digest AND a.Scope=$scope AND a.Backend=$backend
+              AND a.Kind='Upload' AND a.State='Unknown' AND a.Path='note.txt'
+              AND a.Related=('plan/'||g.Id||'/'||q.Digest) AND g.Bytes=11 AND g.Overwrites=1
+              AND g.Deletes=0 AND g.Moves=0 AND g.Releases=0 AND (SELECT COUNT(*) FROM LabQueue)=1
+              AND EXISTS(SELECT 1 FROM LabIndex WHERE Path='note.txt');
+            """;
+        cmd.Parameters.AddWithValue("$scope", scope);
+        cmd.Parameters.AddWithValue("$id", hold.Id);
+        cmd.Parameters.AddWithValue("$backend", ContinuousBackend);
+        cmd.Parameters.AddWithValue("$proof", proof);
+        cmd.Parameters.AddWithValue("$digest", digest);
+        var op = cmd.ExecuteScalar() as string ?? throw ChangedPlan();
+        var pair = project();
+        cmd.CommandText = "UPDATE SyncGuard SET State=$done, Finished=1 WHERE Id=$id AND State=$unknown AND Finished=0;";
+        cmd.Parameters.AddWithValue("$done", (int)GuardState.Completed);
+        cmd.Parameters.AddWithValue("$unknown", (int)GuardState.Uncertain);
+        if (cmd.ExecuteNonQuery() != 1) throw ChangedPlan();
+        Append(cmd, op, ActivityKind.Upload, ActivityState.Succeeded, "note.txt",
+            size: 11, transferred: 11, reason: "Replacement independently verified after restart",
+            related: $"plan/{hold.Id}/{digest}", source: ActivitySource.Recovery, backend: ContinuousBackend, scope: scope);
+        SettleContinuous(cmd, new GuardActivity(op, ContinuousBackend, scope, ActivityKind.Upload,
+            "note.txt", null, 11, 11, digest) { LabReceipt = new ContinuousReceipt(pair) });
+        tx.Commit();
+    }
+
     // A refused dispatch is a failed attempt. Preserve the original
     // unknown event, guard row, proof, queue and all charged capacity.
     internal void ObserveUnsentLabCreate(string scope, string proof, string digest)

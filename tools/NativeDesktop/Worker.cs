@@ -138,11 +138,12 @@ internal sealed class NativeWorker : IAsyncDisposable
         if (_resume != null && !_reviewed)
         {
 #if LIVE_LAB
-            if (command is "review-unsent" or "review-created" && _session?.Saved == true)
+            if (command is "review-unsent" or "review-created" or "review-saved" && _session?.Saved == true)
             {
                 _session.Verify(_store);
-                await _lab.Live.ReviewCreate(_resume, command == "review-created", token);
-                return command == "review-created" ? "Reviewed • Created and read back" : "Reviewed • Broker proved no dispatch";
+                var step = command switch { "review-saved" => 6, "review-created" => 5, _ => 4 };
+                await _lab.Live.ReviewNote(_resume, step, token);
+                return step == 4 ? "Reviewed • Broker proved no dispatch" : "Reviewed • Independent readback verified";
             }
 #endif
             if (command != "reconnect") throw new IOException();

@@ -39,7 +39,7 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
     });
     private static void Require(bool ok) { if (!ok) throw new IOException(); }
     private static int Count(int step) => step < 5 ? 3 : step < 7 ? 4 : 5;
-    internal bool HasArrival => _observed is { Step: >= 7 };
+    internal bool HasArrival => store.GetConfig("live-arrival-seal") != "";
 
     private string SessionScope => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
         catalog.Binding + "/" + store.GetConfig("desktop-roots"))));
@@ -47,25 +47,52 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
     // A dedicated review action, never invoked by startup or a file event.
     // Step four cannot be observed while either journal has a reservation
     // for create. The broker cannot send before writing both reservations.
-    internal async Task ReviewCreate(LabRoot.Resume resume, bool sent, CancellationToken token)
+    internal async Task ReviewNote(LabRoot.Resume resume, int step, CancellationToken token)
     {
+        var sent = step != 4;
         Require(store.StillCurrent(resume.Generation) && store.GetConfig("AdoptionActivated") != "" &&
             CloudPlaceholderService.RootIdentity(NativeWorker.LocalPath) == resume.Plan.RootId &&
             SyncRootRegistrar.RegistrationMatches(NativeWorker.LocalPath, resume.Root, resume.Provider));
         using var owner = SqliteMetadataStore.OwnRoot(NativeWorker.LocalPath);
         using var lease = store.AcquireAdoption();
         var observation = await Call(sent ? "read-note22" : "observe22", token);
-        Require(observation.Step == (sent ? 5 : 4));
+        Require(observation.Step == step);
         using var remote = new LocalInventory(NativeWorker.RemotePath, null);
         const string key = "note.txt";
         Require(remote.Children("", token).Count(f => f.Path.Equals(key, StringComparison.OrdinalIgnoreCase)) == (sent ? 1 : 0));
         var path = Path.Combine(NativeWorker.LocalPath, key);
         using var held = LocalInventory.Open(path, false);
         var stamp = LocalInventory.Inspect(held, false);
-        var expected = Bytes(key, 5);
+        var expected = Bytes(key, Math.Max(5, step));
         Require(stamp.Size == expected.Length && File.ReadAllBytes(path).SequenceEqual(expected));
         using var pin = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         Require(LocalInventory.Inspect(pin.SafeFileHandle, false) == stamp && remote.Unchanged());
+        if (step == 6)
+        {
+            Require(observation.Data != null && observation.Data.SequenceEqual(expected));
+            var previous = Bytes(key, 5);
+            var target = Path.Combine(NativeWorker.RemotePath, key);
+            LocalInventory.Stamp old;
+            using (var entry = LocalInventory.Open(target, false)) old = LocalInventory.Inspect(entry, false);
+            var prior = new ContinuousFiles.Node(old, Digest(previous));
+            using var locked = ContinuousFiles.Lock(target, prior, true);
+            await ContinuousFiles.Verify(locked, prior, token);
+            token.ThrowIfCancellationRequested();
+            ContinuousSync.ReviewSave(store, SessionScope, new(stamp, Digest(expected)), prior, () =>
+            {
+                ContinuousFiles.Rename(locked, Path.Combine(NativeWorker.DirectoryPath, "prior-note.saved"));
+                using (var file = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    file.Write(expected);
+                    file.Flush(true);
+                }
+                using var current = LocalInventory.Open(target, false);
+                var result = LocalInventory.Inspect(current, false);
+                Require(result.Size == expected.Length && File.ReadAllBytes(target).SequenceEqual(expected));
+                return new(result, Digest(expected));
+            });
+            return;
+        }
         using var peer = sent ? LocalInventory.Open(Path.Combine(NativeWorker.RemotePath, key), false) : null;
         ContinuousFiles.Node? checkedNode = null;
         if (peer != null)
@@ -127,6 +154,15 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
         Require(!initial || v.Step == 4);
         if (_observed is { } old)
             Require(old.Step == v.Step && old.Times.SequenceEqual(v.Times));
+        if (!initial && v.Step == 7 && !HasArrival)
+        {
+            // An addition made while the client was offline must pass
+            // through the same intake path as one seen during a poll.
+            _observed = v with { Step = 6 };
+            NativeSample.ObservedTime = name => DateTimeOffset.FromUnixTimeMilliseconds(v.Times[Array.IndexOf(Keys, name)]);
+            Invalidate();
+            return;
+        }
         _observed = v;
         NativeSample.ObservedTime = name => DateTimeOffset.FromUnixTimeMilliseconds(v.Times[Array.IndexOf(Keys, name)]);
         _next = Environment.TickCount64 + 600_000;
@@ -227,7 +263,9 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
             plan.Kind == (step == 4 ? MutationKind.CreateFile : MutationKind.ReplaceFile) &&
             Allows(plan.Source, true, plan.BodySha256, plan.Expected?.Hash) && body is MemoryStream stream &&
             stream.ToArray().SequenceEqual(Bytes(plan.Source, step+1)) && plan.BodyLength == stream.Length);
-        var receipt = await Call(step == 4 ? "create22" : "save22", token);
+        token.ThrowIfCancellationRequested();
+        // After dispatch cancellation must not discard a verified receipt.
+        var receipt = await Call(step == 4 ? "create22" : "save22", CancellationToken.None);
         Require(receipt.Step == step + 1);
         _observed = receipt;
         progress?.Report(plan.BodyLength);

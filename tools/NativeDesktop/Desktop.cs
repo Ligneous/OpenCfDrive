@@ -90,7 +90,14 @@ internal sealed class WorkerLink : IAsyncDisposable
     internal async Task<string> Send(string command)
     {
         await _worker.StandardInput.WriteLineAsync(command);
-        return await _worker.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(50)) ?? throw new IOException();
+#if LIVE_LAB
+        // Each independent inventory/readback has its own fixed deadline.
+        // Don't abandon this command pipe while two such checks are in flight.
+        var limit = TimeSpan.FromSeconds(310);
+#else
+        var limit = TimeSpan.FromSeconds(50);
+#endif
+        return await _worker.StandardOutput.ReadLineAsync().WaitAsync(limit) ?? throw new IOException();
     }
 
     public async ValueTask DisposeAsync()

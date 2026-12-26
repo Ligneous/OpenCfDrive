@@ -5,6 +5,14 @@ namespace OpenCfDrive.Core.Storage;
 
 public sealed partial class SqliteMetadataStore
 {
+    internal DateTimeOffset? OldestActivity()
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT MIN(Stamp) FROM ActivityEvent";
+        return cmd.ExecuteScalar() is long ms ? DateTimeOffset.FromUnixTimeMilliseconds(ms) : null;
+    }
+
     private static void InitializeActivity(SqliteConnection db)
     {
         using var cmd = db.CreateCommand();

@@ -32,6 +32,15 @@ internal sealed class ContinuousSync : IDisposable
     }
 
     private readonly SqliteMetadataStore _store;
+    internal static void ReviewSave(SqliteMetadataStore store, string scope, Node local, Node prior, Func<Node> update)
+    {
+        var proof = JsonSerializer.Serialize(new Change("note.txt", true, local, prior));
+        store.ObserveSavedLabFile(scope, proof, Digest(proof), () =>
+        {
+            var projected = update();
+            return projected.SameBytes(local) ? JsonSerializer.Serialize(new Pair(local, projected)) : throw new IOException();
+        });
+    }
     internal static void ReviewCreate(SqliteMetadataStore store, string scope, Node local, Node? observed)
     {
         var proof = JsonSerializer.Serialize(new Change("note.txt", true, local, null));

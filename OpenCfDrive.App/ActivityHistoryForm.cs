@@ -98,7 +98,13 @@ public sealed class ActivityHistoryForm : Form
         Add(dates);
         Add(_grid, true);
         Add(_detail);
+#if NATIVE_DESKTOP
+        var retention = Theme.Button("Retention");
+        retention.Click += (_, _) => Retention();
+        Add(Theme.ButtonRow(_previous, _next, _timeline, _locate, retention));
+#else
         Add(Theme.ButtonRow(_previous, _next, _timeline, _locate));
+#endif
         Add(_status);
         Controls.Add(layout);
 
@@ -160,6 +166,55 @@ public sealed class ActivityHistoryForm : Form
         AutoScaleMode = AutoScaleMode.Dpi;
     }
 
+#if NATIVE_DESKTOP
+    private void Retention()
+    {
+        using var dialog = new Form
+        {
+            Text = "Activity retention", AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimizeBox = false, MaximizeBox = false, FormBorderStyle = FormBorderStyle.FixedDialog,
+            StartPosition = FormStartPosition.CenterParent, BackColor = Theme.Page, Padding = new(16)
+        };
+        var form = new TableLayoutPanel { AutoSize = true, ColumnCount = 1, Dock = DockStyle.Fill };
+        var age = Filter("Keep indefinitely", ["Review after 30 days", "Review after 90 days", "Review after 365 days"]);
+        var capacity = Filter("No size reminder", ["Review at 100 MiB", "Review at 500 MiB", "Review at 1 GiB"]);
+        var save = Theme.Button("Save");
+        var cancel = Theme.Button("Cancel");
+        cancel.DialogResult = DialogResult.Cancel;
+        save.DialogResult = DialogResult.OK;
+        dialog.AcceptButton = save;
+        dialog.CancelButton = cancel;
+        dialog.Controls.Add(form);
+        form.Controls.Add(Theme.Hint("Review thresholds only. Nothing is deleted."));
+        form.Controls.Add(Theme.ButtonRow(age, capacity));
+        var status = Theme.Text();
+        form.Controls.Add(status);
+        form.Controls.Add(Theme.Hint("Pending operations and recovery evidence remain protected."));
+        form.Controls.Add(Theme.ButtonRow(save, cancel));
+        try
+        {
+            if (_store.GetConfig("history-review").Split('/') is [var a, var b] &&
+                int.TryParse(a, out int i) && int.TryParse(b, out int j) && i is >= 0 and < 4 && j is >= 0 and < 4)
+                (age.SelectedIndex, capacity.SelectedIndex) = (i, j);
+            var size = new FileInfo(_store.DbPath).Length;
+            var first = _store.OldestActivity();
+            void RefreshReview()
+            {
+                var days = new[] { 0, 30, 90, 365 }[age.SelectedIndex];
+                var mib = new[] { 0, 100, 500, 1024 }[capacity.SelectedIndex];
+                var over = days > 0 && first < DateTimeOffset.UtcNow.AddDays(-days) ||
+                           mib > 0 && size >= ((long)mib << 20);
+                status.Text = $"Shared database   {MainForm.FormatBytes(size)}" + (over ? "   •   Review due" : "");
+            }
+            age.SelectedIndexChanged += (_, _) => RefreshReview();
+            capacity.SelectedIndexChanged += (_, _) => RefreshReview();
+            RefreshReview();
+            if (dialog.ShowDialog(this) == DialogResult.OK)
+                _store.SetConfig("history-review", $"{age.SelectedIndex}/{capacity.SelectedIndex}");
+        }
+        catch { _status.Text = "History policy unavailable. All records retained."; }
+    }
+#endif
     private static ComboBox Filter(string label, string[] choices)
     {
         var filter = new ComboBox { AccessibleName = label, DropDownStyle = ComboBoxStyle.DropDownList, Width = 145 };
