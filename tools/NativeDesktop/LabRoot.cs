@@ -611,6 +611,27 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
             System.Security.Cryptography.SHA256.HashData(restored).SequenceEqual(expected));
     }
 
+#if LIBRARY_LAB
+    private string? _archived;
+    internal void PrepareArchive(Resume resume)
+    {
+        // No handoff, connection, queue change, success event or guard
+        // clearance. Only retire this ticket's fully resident registration.
+        _id = resume.Root;
+        _provider = resume.Provider;
+        _plan = resume.Plan;
+        _held = LocalInventory.Open(_root, true);
+        _ownership = SqliteMetadataStore.OwnRoot(_root);
+        _lease = store.AcquireAdoption();
+        var job = ContinuousSync.PendingUpload(store);
+        Require(store.GetConfig("restricted-operation") == job.Operation &&
+            store.StillCurrent(resume.Generation) && store.GetAll().All(f =>
+                f.LocalPath == Path.Combine(_root, f.RemotePath) && !_cloud.QueryState(f.LocalPath).Partial));
+        _archived = job.Operation;
+        _registered = true;
+        Verify();
+    }
+#endif
     internal void Close(bool retain = false)
     {
         try
@@ -618,8 +639,15 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
             if (_active) _reader!.Capture().WaitForIdle(default).GetAwaiter().GetResult();
             if (!_registered || _detach || retain) return;
             Verify();
-            Require(store.PendingHold() == null && store.GetConfig(NativeRevision.Pending) == "" &&
-                store.GetPendingChanges().Count == 0);
+#if LIBRARY_LAB
+            if (_archived != null)
+                Require(!_active && ContinuousSync.PendingUpload(store).Operation == _archived &&
+                    store.GetConfig("restricted-operation") == _archived &&
+                    store.PendingHold() is { State: GuardState.Uncertain, Direction: GuardDirection.Outgoing });
+            else
+#endif
+                Require(store.PendingHold() == null);
+            Require(store.GetConfig(NativeRevision.Pending) == "" && store.GetPendingChanges().Count == 0);
             foreach (var (key, _) in NativeSample.Payloads())
                 if (_cloud.QueryState(Path.Combine(_root, key)).Partial)
                     FinishCurrent(key, key == Original ? _expected : OtherSample(key));

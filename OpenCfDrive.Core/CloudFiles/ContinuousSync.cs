@@ -32,6 +32,28 @@ internal sealed class ContinuousSync : IDisposable
     }
 
     private readonly SqliteMetadataStore _store;
+    internal static (string Path, Node Source, Node? Prior, string Operation) PendingUpload(
+        SqliteMetadataStore store)
+    {
+        var queue = store.Continuous(store.GetConfig("desktop-roots"), false).Queue;
+        var (proof, operation) = queue.Single();
+        var change = JsonSerializer.Deserialize<Change>(proof) ?? throw new IOException();
+        if (JsonSerializer.Serialize(change) != proof || !change.Upload || change.To != null ||
+            change.From is not { Directory: false } source || change.Prior?.Directory == true ||
+            !Guid.TryParseExact(operation, "N", out _)) throw new IOException();
+        return (change.Path, source, change.Prior, operation);
+    }
+
+    internal static void SettleUpload(SqliteMetadataStore store, string scope,
+        (string Path, Node Source, Node? Prior, string Operation) pending, Node remote, string snapshot)
+    {
+        if (!pending.Source.SameBytes(remote)) throw new IOException();
+        var proof = JsonSerializer.Serialize(new Change(pending.Path, true, pending.Source, pending.Prior));
+        store.ObserveSavedLabFile(scope, proof, Digest(proof),
+            () => JsonSerializer.Serialize(new Pair(pending.Source, remote)), pending.Path, pending.Source.Size,
+            pending.Operation, pending.Prior != null, snapshot);
+    }
+
     internal static void ReviewSave(SqliteMetadataStore store, string scope, Node local, Node prior, Func<Node> update)
     {
         var proof = JsonSerializer.Serialize(new Change("note.txt", true, local, prior));

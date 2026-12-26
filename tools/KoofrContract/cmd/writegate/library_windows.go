@@ -32,6 +32,7 @@ type libraryEvent struct {
 	Members           probe.Catalog
 	Intent            probe.LibraryRequest
 	Target            probe.Member
+	Restricted        []string `json:",omitempty"`
 }
 type libraryJournal struct {
 	dir   string
@@ -40,11 +41,12 @@ type libraryJournal struct {
 	used  map[string]bool
 }
 type libraryReply struct {
-	State, ID string
-	Members   probe.Catalog
-	Data      []byte
-	Stats     *probe.Metrics
-	Remaining int
+	State, ID  string
+	Members    probe.Catalog
+	Data       []byte
+	Stats      *probe.Metrics
+	Remaining  int
+	Restricted []string `json:",omitempty"`
 }
 
 func (j *libraryJournal) append(next libraryEvent) error {
@@ -207,8 +209,10 @@ func serveLibrary(cmd, dir string, image, parent pin, previous reservation.Exten
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	h := j.head
-	reconcile := r.Kind == "review" && r.ID != "" && r.ID == h.Intent.ID && len(r.Data) == 0 && r.Path == "" && r.Prior == nil && r.SHA256 == ""
-	if !slices.Contains([]string{"bound", "confirmed", "refused", "unsent"}, h.State) && !reconcile {
+	isolate := r.Kind == "retain" && h.Initialized && h.Intent.Kind == "create" && !h.Target.Dir &&
+		(h.State == "answered" || h.State == "restricted")
+	reconcile := (isolate || r.Kind == "review") && r.ID != "" && r.ID == h.Intent.ID && len(r.Data) == 0 && r.Path == "" && r.Prior == nil && r.SHA256 == ""
+	if !slices.Contains([]string{"bound", "confirmed", "refused", "unsent", "restricted"}, h.State) && !reconcile {
 		return errors.New("review-required")
 	}
 	if reconcile && h.State == "reserved" {
@@ -221,7 +225,10 @@ func serveLibrary(cmd, dir string, image, parent pin, previous reservation.Exten
 	if !reconcile && (!r.Validate(h.Members, h.Initialized) || j.used[r.ID]) {
 		return candidateDenied
 	}
-	if reconcile && !pending && h.State != "confirmed" {
+	if !reconcile && slices.Contains(h.Restricted, r.Path) {
+		return candidateDenied
+	}
+	if reconcile && !pending && h.State != "confirmed" && !isolate {
 		return candidateDenied
 	}
 	write := !reconcile && r.Kind != "list" && r.Kind != "get"
@@ -243,12 +250,14 @@ func serveLibrary(cmd, dir string, image, parent pin, previous reservation.Exten
 			_ = m.append(-2)
 		}
 	}()
-	w, err := probe.ConnectLibrary(ctx, previous.Candidate, previous.Empty, since, h.Initialized || pending)
+	cfg := previous.Candidate
+	cfg.Progress = func(sent bool, n int) { fmt.Fprintf(os.Stderr, "bytes %t %d\n", sent, n) }
+	w, err := probe.ConnectLibrary(ctx, cfg, previous.Empty, since, h.Initialized || pending)
 	if err != nil {
 		return err
 	}
 	defer w.Close()
-	reply := libraryReply{State: "observed", ID: r.ID, Stats: w.Stats}
+	reply := libraryReply{State: "observed", ID: r.ID, Stats: w.Stats, Restricted: h.Restricted}
 	if !pending && h.Initialized {
 		rows, e := w.List(ctx, h.Members)
 		if e != nil {
@@ -295,17 +304,42 @@ func serveLibrary(cmd, dir string, image, parent pin, previous reservation.Exten
 	}
 	if pending || write || reconcile {
 		expected := maps.Clone(h.Members)
-		if h.Intent.Kind != "initialize" {
+		if h.Intent.Kind != "initialize" && h.State != "confirmed" && h.State != "restricted" {
 			expected[h.Intent.Path] = h.Target
 		}
 		rows, err := w.List(ctx, expected)
 		if err != nil {
 			return err
 		}
+		if isolate {
+			// Never turn a content denial into a successful upload.
+			// An independent metadata observation and a durable positive POST
+			// receipt permit only permanent exclusion from the working set.
+			if w.Stat(ctx, rows[h.Intent.Path]) != nil {
+				return candidateDenied
+			}
+			if h.State != "restricted" {
+				next := h
+				next.State = "restricted"
+				next.Restricted = append(slices.Clone(h.Restricted), h.Intent.Path)
+				next.Members = rows
+				if j.append(next) != nil {
+					return candidateDenied
+				}
+			}
+			reply.State = "restricted"
+			reply.Restricted = j.head.Restricted
+			reply.Members = rows
+			reply.Remaining = 2048 - m.count
+			return json.NewEncoder(os.Stdout).Encode(reply)
+		}
 		if !h.Target.Dir {
 			current := rows[h.Intent.Path]
 			data, e := w.Read(ctx, current)
-			if e != nil || probe.Hash(data) != h.Intent.SHA256 {
+			if e != nil {
+				return e
+			}
+			if probe.Hash(data) != h.Intent.SHA256 {
 				return errors.New("readback")
 			}
 		}

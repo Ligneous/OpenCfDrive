@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using ActivityKind = OpenCfDrive.Core.Control.ActivityKind;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -22,8 +23,8 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
         internal string? Hash => Dir ? null : "sha256:" + SHA256;
         internal DateTimeOffset Time => DateTimeOffset.FromUnixTimeMilliseconds(Modified);
     }
-    private sealed record Reply(string State, string ID, Dictionary<string, Entry> Members, byte[]? Data, int Remaining);
-    private const string Gate = "A3042218BE7EEEACFAA7C0320A19CE8C6F132207803245818CF7ACE20EB4479A";
+    private sealed record Reply(string State, string ID, Dictionary<string, Entry> Members, byte[]? Data, int Remaining, string[]? Restricted);
+    private const string Gate = "AEECC8B7CBE9E2C2500EAF2ED7518424D9282B8C6EA352DE27BFBA221D91B9D8";
     private static string Digest(byte[] data) => "sha256:" + Convert.ToHexStringLower(SHA256.HashData(data));
     private static void Require(bool ok) { if (!ok) throw new IOException(); }
     private readonly SemaphoreSlim _wire = new(1);
@@ -58,6 +59,74 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
         return selection.OrderByDescending(x => x.Text.Length).ThenBy(x => x.Name, StringComparer.Ordinal).ToArray();
     }
 
+    // A receipt lookup cannot choose a new target or dispatch a mutation.
+    // Keep a denied body in the original queue. The broker permanently
+    // excludes it, even when the temporary registration is later retired.
+    internal async Task Resolve(LabRoot.Resume resume, bool retain, CancellationToken token)
+    {
+        Require(store.StillCurrent(resume.Generation) && store.GetConfig("AdoptionActivated") != "" &&
+            CloudPlaceholderService.RootIdentity(NativeWorker.LocalPath) == resume.Plan.RootId &&
+            SyncRootRegistrar.RegistrationMatches(NativeWorker.LocalPath, resume.Root, resume.Provider) &&
+            store.PendingHold() is { Direction: GuardDirection.Outgoing, State: GuardState.Uncertain, Completed: 0 });
+        using var owner = SqliteMetadataStore.OwnRoot(NativeWorker.LocalPath);
+        using var lease = store.AcquireAdoption();
+        var job = ContinuousSync.PendingUpload(store);
+        Require(Valid(job.Path) && !job.Path.Contains('/') && !Seeds.Any(p => p.Name == job.Path));
+        using var held = ContinuousFiles.Lock(ContinuousFiles.Full(NativeWorker.LocalPath, job.Path), job.Source);
+        await ContinuousFiles.Verify(held, job.Source, token);
+        var before = JsonSerializer.Deserialize<Dictionary<string, Entry>>(store.GetConfig("library-snapshot"))
+            ?? throw new IOException();
+        var reply = await Call(retain ? "retain" : "review", token, id: job.Operation);
+        Require(Matches(before, reply.Members, job.Path) &&
+            reply.Members[job.Path].Hash == job.Source.Hash && reply.Members[job.Path].Size == job.Source.Size &&
+            store.StillCurrent(resume.Generation) && ContinuousSync.PendingUpload(store) == job);
+        await ContinuousFiles.Verify(held, job.Source, token);
+        if (retain)
+        {
+            Require(job.Prior == null && !before.ContainsKey(job.Path) &&
+                reply.Restricted?.Contains(job.Path) == true && store.BindEvidence("restricted-operation", job.Operation));
+            store.RecordActivity("retained/" + job.Operation, "Koofr Native Lab", catalog.Binding,
+                ActivityKind.Review, ActivityState.Blocked, job.Path, reason: "Metadata only. Body unavailable. Keep both copies.");
+            return;
+        }
+        using var pin = new LocalInventory(NativeWorker.RemotePath, null);
+        var target = ContinuousFiles.Full(NativeWorker.RemotePath, job.Path);
+        if (job.Prior != null && File.Exists(target))
+        {
+            using var prior = ContinuousFiles.Lock(target, job.Prior, true);
+            await ContinuousFiles.Verify(prior, job.Prior, token);
+            ContinuousFiles.Rename(prior, Path.Combine(NativeWorker.DirectoryPath, Guid.NewGuid().ToString("N") + ".saved"));
+        }
+        if (!File.Exists(target))
+        {
+            using var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            var bytes = new byte[job.Source.Size];
+            if (RandomAccess.Read(held, bytes, 0) != bytes.Length || Digest(bytes) != job.Source.Hash) throw new IOException();
+            output.Write(bytes);
+            output.Flush(true);
+        }
+        using var peer = File.Open(target, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var stamp = LocalInventory.Inspect(peer.SafeFileHandle, false);
+        await ContinuousFiles.Verify(peer.SafeFileHandle, job.Source, token);
+        ContinuousSync.SettleUpload(store, Scope, job, new(stamp, job.Source.Hash), JsonSerializer.Serialize(reply.Members));
+    }
+
+    private async Task ObserveTransfer(Process process)
+    {
+        var timer = Stopwatch.StartNew();
+        while (await process.StandardError.ReadLineAsync() is string line)
+        {
+            var parts = line.Split(' ');
+            if (parts.Length != 3 || parts[0] != "bytes" || !bool.TryParse(parts[1], out var sent) ||
+                !long.TryParse(parts[2], out var done)) throw new IOException();
+            if (Transfer is not { } view || sent != view.Upload) continue;
+            Require(done >= view.Done && done <= view.Size);
+            Transfer = view with { Done = done, RemainingBytes = view.Size - done,
+                Speed = done * 1000 / Math.Max(1, timer.ElapsedMilliseconds) };
+        }
+    }
+
+    private readonly HashSet<string> _restricted = new(StringComparer.OrdinalIgnoreCase);
     private async Task<Reply> Call(string kind, CancellationToken token, string path = "",
         Entry? prior = null, string id = "", byte[]? data = null)
     {
@@ -71,7 +140,14 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
             using var file = File.Open(exe, FileMode.Open, FileAccess.Read, FileShare.Read);
             Require(Convert.ToHexString(SHA256.HashData(file)) == Gate);
             using var policy = File.Open(Path.Combine(dir, "policy.json"), FileMode.Open, FileAccess.Read, FileShare.Read);
-            Require(store.BindEvidence("sealed-live-policy", Digest(SHA256.HashData(policy))));
+            var seal = Digest(SHA256.HashData(policy));
+            if (!store.BindEvidence("sealed-live-policy", seal))
+            {
+                Require(kind == "retain");
+                using var old = File.OpenRead(Path.Combine(dir, "previous.json"));
+                Require(store.GetConfig("sealed-live-policy") == Digest(SHA256.HashData(old)) &&
+                    store.BindEvidence("retention-policy", seal));
+            }
             var info = new ProcessStartInfo(exe, "library23")
             {
                 WorkingDirectory = dir, UseShellExecute = false, CreateNoWindow = true,
@@ -85,21 +161,28 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
             {
                 long size = data?.Length ?? prior!.Size;
                 Transfer = new(data != null ? "Uploading • Awaiting verification" : "Reading • Checking version",
-                    path, data != null, Size: size, Remaining: 1, RemainingBytes: size, Active: true, TotalFiles: 1, TotalBytes: size);
+                    path, data != null, Size: size, Remaining: 1, RemainingBytes: size, Active: true, TotalFiles: 1, TotalBytes: size, OperationId: id);
             }
             var request = JsonSerializer.Serialize(new { Kind = kind, Path = path, Prior = prior, ID = id, Data = data,
                 SHA256 = data == null ? "" : Digest(data)[7..] });
             token.ThrowIfCancellationRequested();
             using var process = Process.Start(info) ?? throw new IOException();
             var output = process.StandardOutput.ReadToEndAsync();
-            var errors = process.StandardError.ReadToEndAsync();
+            var errors = ObserveTransfer(process);
             await process.StandardInput.WriteAsync(request);
             process.StandardInput.Close();
             await process.WaitForExitAsync();
-            Require(process.ExitCode == 0 && (await errors).Length == 0 && (await output).Length < 6 << 20);
+            await errors;
+            Require(process.ExitCode == 0 && (await output).Length < 6 << 20);
             var result = JsonSerializer.Deserialize<Reply>(await output) ?? throw new IOException();
-            Require(result.State == (id == "" ? "observed" : "confirmed") && result.ID == id &&
+            Require(result.State == (kind == "retain" ? "restricted" : id == "" ? "observed" : "confirmed") && result.ID == id &&
                 result.Members.Count <= 20 && result.Members.All(p => Valid(p.Key) && p.Key == p.Value.Path));
+            foreach (var key in result.Restricted ?? [])
+            {
+                Require(result.Members.ContainsKey(key));
+                _restricted.Add(key);
+                if (kind != "retain") result.Members.Remove(key);
+            }
             return result;
         }
         catch { _blocked = true; throw; }
@@ -268,7 +351,8 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
     public long Maximum => 4 << 20;
     public bool Allows(string path, bool upload, string? hash, string? previous)
     {
-        if (_blocked || !Valid(path) || path == OnlinePath || Seeds.Any(x => x.Name == path)) return false;
+        if (_blocked || _restricted.Contains(path) || !Valid(path) ||
+            path.EndsWith(".bin", StringComparison.OrdinalIgnoreCase) || path == OnlinePath || Seeds.Any(x => x.Name == path)) return false;
         var current = _seen.GetValueOrDefault(path);
         if (!upload) return current != null && hash == current.Hash;
         return current == null ? previous == null : !current.Dir && hash != null && current.Hash == previous;

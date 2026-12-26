@@ -282,6 +282,25 @@ func (w *Workspace) Read(ctx context.Context, m Member) ([]byte, error) {
 	return data, nil
 }
 
+// Count only payload bytes consumed by the transport. Envelope bytes
+// and subsequent independent readback are separate from upload progress.
+type trafficReader struct {
+	r                io.Reader
+	offset, limit, n int
+	send             bool
+	report           func(bool, int)
+}
+
+func (t *trafficReader) Read(b []byte) (int, error) {
+	n, e := t.r.Read(b)
+	previous := t.n
+	t.n += n
+	if n > 0 && t.n > t.offset && previous < t.offset+t.limit {
+		t.report(t.send, min(t.limit, t.n-t.offset))
+	}
+	return n, e
+}
+
 func (w *Workspace) Send(ctx context.Context, req LibraryRequest) (bool, error) {
 	dest := w.rootPath
 	if req.Kind != "initialize" {
@@ -292,6 +311,7 @@ func (w *Workspace) Send(ctx context.Context, req LibraryRequest) (bool, error) 
 	}
 	leaf := path.Base(dest)
 	var buf bytes.Buffer
+	offset := 0
 	media := "application/json"
 	route := w.base + "folder?" + url.Values{"path": {path.Dir(dest)}}.Encode()
 	if req.Target().Dir {
@@ -320,6 +340,7 @@ func (w *Workspace) Send(ctx context.Context, req LibraryRequest) (bool, error) 
 		if e != nil {
 			return false, e
 		}
+		offset = buf.Len()
 		if _, e = part.Write(req.Data); e != nil || form.Close() != nil {
 			return false, invalid
 		}
@@ -330,6 +351,9 @@ func (w *Workspace) Send(ctx context.Context, req LibraryRequest) (bool, error) 
 		return false, invalid
 	}
 	post.GetBody = nil
+	if w.p.Progress != nil && !req.Target().Dir {
+		post.Body = io.NopCloser(&trafficReader{r: post.Body, send: true, offset: offset, limit: len(req.Data), report: w.p.Progress})
+	}
 	post.SetBasicAuth(w.p.Email, w.p.Password)
 	post.Header.Set("Content-Type", media)
 	post.Header.Set("Accept-Encoding", "identity")

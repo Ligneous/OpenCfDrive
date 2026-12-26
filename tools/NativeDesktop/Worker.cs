@@ -137,7 +137,21 @@ internal sealed class NativeWorker : IAsyncDisposable
         }
         if (_resume != null && !_reviewed)
         {
-#if LIVE_LAB && !LIBRARY_LAB
+#if LIBRARY_LAB
+            if (command is "retain-denied" or "review-receipt" && _session?.Saved == true)
+            {
+                _session.Verify(_store);
+                await _lab.Live.Resolve(_resume, command == "retain-denied", token);
+                if (command == "retain-denied")
+                {
+                    _lab.PrepareArchive(_resume);
+                    _session.Revoke(_store);
+                    _ending = true;
+                    return "Retained • Isolated for review";
+                }
+                return "Reviewed • Independently confirmed";
+            }
+#elif LIVE_LAB
             if (command is "review-unsent" or "review-created" or "review-saved" && _session?.Saved == true)
             {
                 _session.Verify(_store);

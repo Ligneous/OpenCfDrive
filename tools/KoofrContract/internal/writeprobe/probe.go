@@ -25,6 +25,7 @@ import (
 type Config struct {
 	libraryRoot                           bool
 	libraryBytes                          int
+	Progress                              func(bool, int)
 	session                               *Inventory
 	auditSince                            int64
 	marker                                *Deletion
@@ -166,7 +167,7 @@ func (p probe) get(ctx context.Context, label, target string, content bool) ([]b
 	}
 	for _, key := range []string{"Link", "Content-Encoding", "Content-Range", "Location", "Trailer"} {
 		if len(resp.Header.Values(key)) != 0 {
-			return fail("header")
+			return fail("header-" + key)
 		}
 	}
 	if resp.Uncompressed || len(resp.Trailer) != 0 || resp.ContentLength >= limit {
@@ -182,7 +183,11 @@ func (p probe) get(ctx context.Context, label, target string, content bool) ([]b
 			return fail("media")
 		}
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	var src io.Reader = resp.Body
+	if label == "library-content" && p.Progress != nil {
+		src = &trafficReader{r: src, limit: p.libraryBytes, report: p.Progress}
+	}
+	b, err := io.ReadAll(io.LimitReader(src, limit))
 	if p.Record(int64(len(b))) != nil {
 		return nil, errors.New("read-journal")
 	}
