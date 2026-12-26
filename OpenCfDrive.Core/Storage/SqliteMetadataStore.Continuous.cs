@@ -174,7 +174,7 @@ public sealed partial class SqliteMetadataStore
         var binding = Evidence(new { scope, row.FileId, row.Size, row.Hash, row.LocalWriteUtc });
         if (arrival)
         {
-            if (row.RemotePath != "arrival.txt" || delivered != 0 || resident || released != 0) throw ChangedPlan();
+            if ((row.RemotePath != "arrival.txt" && row.RemotePath != GetConfig("library-arrival")) || delivered != 0 || resident || released != 0) throw ChangedPlan();
             Append(cmd, Guid.NewGuid().ToString("N"), ActivityKind.RemoteAdd, ActivityState.Succeeded,
                 row.RemotePath, size: row.Size, source: ActivitySource.Remote, reason: "Online only",
                 backend: "native-desktop", scope: scope);

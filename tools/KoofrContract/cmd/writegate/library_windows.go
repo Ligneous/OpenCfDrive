@@ -1,0 +1,329 @@
+//go:build windows && writelab
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"time"
+
+	"example.org/koofrcontract/internal/reservation"
+	"example.org/koofrcontract/internal/strict"
+	probe "example.org/koofrcontract/internal/writeprobe"
+)
+
+type libraryEvent struct {
+	Previous, Traffic [32]byte
+	Requests          int
+	Binding           [32]byte
+	Index, Changes    int
+	State             string
+	Budget            reservation.Budget
+	Initialized       bool
+	Members           probe.Catalog
+	Intent            probe.LibraryRequest
+	Target            probe.Member
+}
+type libraryJournal struct {
+	dir   string
+	meter *meter22
+	head  libraryEvent
+	used  map[string]bool
+}
+type libraryReply struct {
+	State, ID string
+	Members   probe.Catalog
+	Data      []byte
+	Stats     *probe.Metrics
+	Remaining int
+}
+
+func (j *libraryJournal) append(next libraryEvent) error {
+	next.Index = j.head.Index + 1
+	next.Previous = digest(j.head)
+	next.Traffic = j.meter.parent
+	next.Requests = j.meter.count
+	if next.Intent.Data != nil || next.Index > 450 || j.meter.pending != 0 {
+		return candidateDenied
+	}
+	b, err := json.Marshal(next)
+	if err != nil {
+		return candidateDenied
+	}
+	raw, err := seal(b)
+	if err != nil {
+		return candidateDenied
+	}
+	for _, name := range []string{"witness", "journal"} {
+		file := filepath.Join(j.dir, name, fmt.Sprintf("%04d.bin", next.Index))
+		if create(file, raw) != nil {
+			return candidateDenied
+		}
+		got, err := readLabFile(file, 1<<20)
+		if err != nil || !bytes.Equal(raw, got) {
+			return candidateDenied
+		}
+	}
+	j.head = next
+	return nil
+}
+
+func (j *libraryJournal) load() error {
+	j.used = map[string]bool{}
+	a, e := os.ReadDir(filepath.Join(j.dir, "journal"))
+	b, f := os.ReadDir(filepath.Join(j.dir, "witness"))
+	if e != nil || f != nil || len(a) == 0 || len(a) != len(b) || len(a) > 450 {
+		return candidateDenied
+	}
+	for i, entry := range a {
+		name := fmt.Sprintf("%04d.bin", i+1)
+		if entry.Name() != name || b[i].Name() != name {
+			return candidateDenied
+		}
+		x, err := readLabFile(filepath.Join(j.dir, "journal", name), 1<<20)
+		y, other := readLabFile(filepath.Join(j.dir, "witness", name), 1<<20)
+		if err != nil || other != nil || !bytes.Equal(x, y) {
+			return candidateDenied
+		}
+		plain, err := unseal(x)
+		var v libraryEvent
+		if err != nil || json.Unmarshal(plain, &v) != nil || v.Index != i+1 || v.Previous != digest(j.head) || v.Binding != j.head.Binding ||
+			v.Requests > j.meter.count || v.Requests < j.head.Requests || v.Changes < j.head.Changes || v.Changes > 100 {
+			return candidateDenied
+		}
+		if v.State == "reserved" {
+			if j.used[v.Intent.ID] || v.Intent.ID == "" {
+				return candidateDenied
+			}
+			j.used[v.Intent.ID] = true
+		}
+		j.head = v
+	}
+	if j.head.Requests < 1 {
+		return candidateDenied
+	}
+	raw, err := readLabFile(filepath.Join(j.meter.dir, fmt.Sprintf("%04d.json", 2*j.head.Requests-1)), 512)
+	if err != nil || sha256.Sum256(raw) != j.head.Traffic {
+		return candidateDenied
+	}
+	return nil
+}
+func (j *libraryJournal) reserve(r probe.LibraryRequest) error {
+	next := j.head
+	if j.used[r.ID] || next.Changes >= 100 || !r.Validate(next.Members, next.Initialized) || r.Kind == "list" || r.Kind == "get" {
+		return candidateDenied
+	}
+	next.Target = r.Target()
+	next.Changes++
+	if r.Prior == nil {
+		next.Budget.Objects++
+	} else {
+		next.Budget.Bytes -= r.Prior.Size
+		next.Budget.Displaced += r.Prior.Size
+		next.Budget.Headroom -= r.Prior.Size
+	}
+	next.Budget.Uploaded += next.Target.Size
+	next.Budget.Bytes += next.Target.Size
+	if next.Budget.Objects > 20 || next.Budget.Bytes > 16<<20 || next.Budget.Uploaded > 128<<20 || next.Budget.Displaced > 16<<20 || next.Budget.Headroom < 0 {
+		return candidateDenied
+	}
+	r.Data = nil
+	next.Intent = r
+	next.State = "reserved"
+	return j.append(next)
+}
+func (j *libraryJournal) mark(label string) error {
+	next := j.head
+	next.State = label
+	return j.append(next)
+}
+
+func readLibraryRequest(input io.Reader) (probe.LibraryRequest, error) {
+	var r probe.LibraryRequest
+	raw, err := io.ReadAll(io.LimitReader(input, 6<<20))
+	if err != nil || len(raw) >= 6<<20 || !strict.UniqueJSON(raw) {
+		return r, candidateDenied
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&r) != nil {
+		return r, candidateDenied
+	}
+	return r, nil
+}
+
+func serveLibrary(cmd, dir string, image, parent pin, previous reservation.Extension, m *meter22) error {
+	tip, total, since, err := previous.LibraryAnchor()
+	if err != nil || m.pending != 0 || !m.valid() {
+		return candidateDenied
+	}
+	binding := digest([][32]byte{tip, parent.Image, parent.Policy, previous.Binding})
+	j := libraryJournal{dir: filepath.Join(dir, "library23"), meter: m, head: libraryEvent{Binding: binding, Changes: 19, Budget: total, Members: probe.Catalog{}}}
+	grant := digest([][32]byte{binding, image.Image, image.Policy})
+	record := filepath.Join(dir, fmt.Sprintf("library23-%x.dpapi", grant))
+	if cmd == "bind23" {
+		if _, e := os.Lstat(j.dir); os.IsNotExist(e) {
+			for _, p := range []string{j.dir, filepath.Join(j.dir, "witness"), filepath.Join(j.dir, "journal")} {
+				if os.Mkdir(p, 0700) != nil {
+					return candidateDenied
+				}
+			}
+			if j.mark("bound") != nil {
+				return candidateDenied
+			}
+			j.head = libraryEvent{Binding: binding, Changes: 19, Budget: total, Members: probe.Catalog{}}
+		}
+		if j.load() != nil {
+			return candidateDenied
+		}
+		approval, err := seal(grant[:])
+		if err != nil || create(record, approval) != nil {
+			return candidateDenied
+		}
+		fmt.Println("bound-with-existing-budget")
+		return nil
+	}
+	proof, err := readLabFile(record, 4096)
+	if err != nil {
+		return candidateDenied
+	}
+	plain, err := unseal(proof)
+	if err != nil || !bytes.Equal(plain, grant[:]) || j.load() != nil {
+		return candidateDenied
+	}
+	r, err := readLibraryRequest(os.Stdin)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	h := j.head
+	reconcile := r.Kind == "review" && r.ID != "" && r.ID == h.Intent.ID && len(r.Data) == 0 && r.Path == "" && r.Prior == nil && r.SHA256 == ""
+	if !slices.Contains([]string{"bound", "confirmed", "refused", "unsent"}, h.State) && !reconcile {
+		return errors.New("review-required")
+	}
+	if reconcile && h.State == "reserved" {
+		if j.mark("unsent") != nil {
+			return candidateDenied
+		}
+		return json.NewEncoder(os.Stdout).Encode(libraryReply{State: "unsent", ID: r.ID})
+	}
+	pending := reconcile && (h.State == "dispatch" || h.State == "answered")
+	if !reconcile && (!r.Validate(h.Members, h.Initialized) || j.used[r.ID]) {
+		return candidateDenied
+	}
+	if reconcile && !pending && h.State != "confirmed" {
+		return candidateDenied
+	}
+	write := !reconcile && r.Kind != "list" && r.Kind != "get"
+	maxBody := int64(0)
+	if write {
+		maxBody = int64(len(r.Data))
+	} else if pending {
+		maxBody = h.Target.Size
+	} else if r.Kind == "get" {
+		maxBody = r.Prior.Size
+	}
+	if m.count+56 > 2048 || m.total+56*16384+int(maxBody) > 64<<20 || m.content+int(maxBody)+2 > 32<<20 {
+		return errors.New("allowance")
+	}
+	// The original meter conservatively charges a lost response. Never
+	// close a mutation reservation here or retry a failed request.
+	defer func() {
+		if m.pending != 0 {
+			_ = m.append(-2)
+		}
+	}()
+	w, err := probe.ConnectLibrary(ctx, previous.Candidate, previous.Empty, since, h.Initialized || pending)
+	if err != nil {
+		return err
+	}
+	defer w.Close()
+	reply := libraryReply{State: "observed", ID: r.ID, Stats: w.Stats}
+	if !pending && h.Initialized {
+		rows, e := w.List(ctx, h.Members)
+		if e != nil {
+			return e
+		}
+		reply.Members = rows
+		if r.Kind == "get" {
+			reply.Data, err = w.Read(ctx, rows[r.Path])
+			if err != nil {
+				return err
+			}
+		} else if r.Kind == "list" {
+			for _, v := range rows {
+				if !v.Dir && w.Stat(ctx, v) != nil {
+					return errors.New("list-info")
+				}
+			}
+		} else if r.Prior != nil && w.Stat(ctx, *r.Prior) != nil {
+			return errors.New("prior-changed")
+		}
+	}
+	if write {
+		if j.reserve(r) != nil || j.mark("dispatch") != nil {
+			return candidateDenied
+		}
+		accepted, err := w.Send(ctx, r)
+		if err != nil {
+			return err
+		}
+		if !accepted {
+			if !h.Initialized {
+				return errors.New("review-root")
+			}
+			unchanged, e := w.List(ctx, h.Members)
+			if e != nil || !maps.Equal(unchanged, h.Members) || j.mark("refused") != nil {
+				return errors.New("review-refusal")
+			}
+			return json.NewEncoder(os.Stdout).Encode(libraryReply{State: "refused", ID: r.ID})
+		}
+		if j.mark("answered") != nil {
+			return candidateDenied
+		}
+		h = j.head
+	}
+	if pending || write || reconcile {
+		expected := maps.Clone(h.Members)
+		if h.Intent.Kind != "initialize" {
+			expected[h.Intent.Path] = h.Target
+		}
+		rows, err := w.List(ctx, expected)
+		if err != nil {
+			return err
+		}
+		if !h.Target.Dir {
+			current := rows[h.Intent.Path]
+			data, e := w.Read(ctx, current)
+			if e != nil || probe.Hash(data) != h.Intent.SHA256 {
+				return errors.New("readback")
+			}
+		}
+		if h.State == "dispatch" {
+			return errors.New("matches-without-receipt")
+		}
+		if h.State == "answered" {
+			next := h
+			next.State = "confirmed"
+			next.Initialized = true
+			next.Members = rows
+			if j.append(next) != nil {
+				return candidateDenied
+			}
+		}
+		reply.State = "confirmed"
+		reply.Members = rows
+	}
+	reply.Remaining = 2048 - m.count
+	return json.NewEncoder(os.Stdout).Encode(reply)
+}

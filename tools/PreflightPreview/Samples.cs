@@ -176,6 +176,12 @@ internal sealed class KoofrSample : IKoofrMetadata, IRemoteInventory
 // The native backend itself continues to expose observational listings.
 internal sealed class NativeSample : IRemoteInventory, IDisposable
 {
+    internal static string Primary =>
+#if LIBRARY_LAB
+        Payloads()[0].Name;
+#else
+        "original";
+#endif
     internal static Func<string, DateTimeOffset> ObservedTime = _ => KoofrSample.Time;
 #if LIVE_LAB
     internal static Func<string, byte[], CancellationToken, Task<byte[]>>? Download;
@@ -184,7 +190,9 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
     internal string Binding => _backend.Identity.ScopeDigest;
     internal NativeKoofrBackend Backend => _backend;
     internal static (string Name, string Text)[] Payloads() =>
-#if READ_ONLY_VISIT
+#if LIBRARY_LAB
+        OpenCfDrive.App.LiveLibrary.Seeds;
+#elif READ_ONLY_VISIT
         [("empty", ""), ("original", new string('v', 98327)), ("résumé.txt", "example")];
 #else
         [("empty", ""), ("original", new string('x', 65536)), ("résumé.txt", "example")];
@@ -215,7 +223,7 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
 
     internal async Task CheckRangeAsync(CancellationToken token)
     {
-        const string path = "original";
+        var path = Primary;
         var bytes = Encoding.UTF8.GetBytes(Payloads().Single(p => p.Name == path).Text);
         var item = await _backend.StatAsync(path, token);
         if (item.Size != bytes.Length || item.ModifiedTime != ObservedTime(path) ||
@@ -238,7 +246,7 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
         private readonly Dictionary<string, (byte[] Body, string Md5)> _payloads = Payloads().ToDictionary(
             p => p.Name, p =>
             {
-                var bytes = Encoding.UTF8.GetBytes(p.Name == "original" ? replacement ?? p.Text : p.Text);
+                var bytes = Encoding.UTF8.GetBytes(p.Name == Primary ? replacement ?? p.Text : p.Text);
                 return (bytes, Convert.ToHexStringLower(MD5.HashData(bytes)));
             });
 
@@ -262,7 +270,7 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
             var files = _payloads.Select(p => new
             {
                 name = p.Key, path = root + "/" + p.Key, type = "file",
-                modified = (p.Key == "original" ? version ?? ObservedTime(p.Key) : ObservedTime(p.Key)).ToUnixTimeMilliseconds(),
+                modified = (p.Key == Primary ? version ?? ObservedTime(p.Key) : ObservedTime(p.Key)).ToUnixTimeMilliseconds(),
                 size = p.Value.Body.Length,
                 hash = p.Value.Md5
             }).ToArray();

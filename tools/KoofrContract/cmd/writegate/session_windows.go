@@ -114,6 +114,7 @@ func (m *meter22) record(n int64) error {
 }
 
 var commands = map[string][2]int{
+	"bind23": {0, -1}, "library23": {0, -1},
 	"charge-read22": {0, -1},
 	"review22":      {0, -1}, "reconcile22": {0, -1},
 	"extend22": {0, -1}, "observe22": {0, -1}, "prepare22": {1, -1}, "seed22": {2, -1}, "empty22": {3, -1}, "accent22": {4, -1},
@@ -132,6 +133,7 @@ func session(cmd string) error {
 		return candidateDenied
 	}
 	offline := cmd == "charge-read22"
+	library := cmd == "bind23" || cmd == "library23"
 	dir, e := candidateDirectory()
 	if e != nil {
 		return candidateDenied
@@ -162,8 +164,12 @@ func session(cmd string) error {
 		image.Image = sha256.Sum256(binary)
 		c.Root = old.Root
 	} else {
-		loaded, location, err := loadCandidate()
-		if err != nil || location != dir || old.Root != loaded.Root {
+		hours := int64(24)
+		if library {
+			hours = 72
+		}
+		loaded, err := scopedCandidate(exe, dir, time.Now().Unix(), hours)
+		if err != nil || old.Root != loaded.Root {
 			return candidateDenied
 		}
 		c = loaded
@@ -218,8 +224,12 @@ func session(cmd string) error {
 	slots := filepath.Join(dir, "slots22")
 	meter := meter22{dir: slots, parent: digest(grant), valid: func() bool {
 		next, e := readPins()
-		check, d, err := loadCandidate()
-		return e == nil && next == image && b.Expires > time.Now().Unix() && err == nil && d == dir && check.Email == c.Email && check.Root == c.Root && check.Password == c.Password
+		hours := int64(24)
+		if library {
+			hours = 72
+		}
+		check, err := scopedCandidate(exe, dir, time.Now().Unix(), hours)
+		return e == nil && next == image && b.Expires > time.Now().Unix() && err == nil && check.Email == c.Email && check.Root == c.Root && check.Password == c.Password
 	}}
 	c.Reserve = meter.reserve
 	c.Record = meter.record
@@ -252,11 +262,25 @@ func session(cmd string) error {
 	if e = meter.scan(cmd == "review22" || offline); e != nil {
 		return candidateDenied
 	}
-	if image.Image != first.Image || image.Policy != first.Policy {
+	parent := image
+	if library {
+		buf, err := readLabFile(filepath.Join(filepath.Dir(exe), "parent.json"), 4096)
+		var policy enrollmentPolicy
+		if err != nil || json.Unmarshal(buf, &policy) != nil || policy.Candidate != b.Candidate || policy.UserHash != b.UserHash || policy.EmailHash != b.EmailHash || policy.Mount != b.Mount || !policy.Approved {
+			return candidateDenied
+		}
+		d, ok := enrollmentHash(policy.Build)
+		if !ok {
+			return candidateDenied
+		}
+		parent.Image = d
+		parent.Policy = sha256.Sum256(buf)
+	}
+	if parent.Image != first.Image || parent.Policy != first.Policy {
 		// Append a reviewed replacement build to the original scope. Bind the
 		// exact interrupted tip in both journals and charge the entire lost
 		// response allowance. This action performs no network operation.
-		link := filepath.Join(dir, fmt.Sprintf("review22-%x.dpapi", image.Image))
+		link := filepath.Join(dir, fmt.Sprintf("review22-%x.dpapi", parent.Image))
 		type amendment struct {
 			Grant, Image, Policy, Hold, Usage [32]byte
 			Count                             int
@@ -281,7 +305,7 @@ func session(cmd string) error {
 		}
 		src, err := unseal(locked)
 		var review amendment
-		if err != nil || json.Unmarshal(src, &review) != nil || review.Grant != digest(grant) || review.Image != image.Image || review.Policy != image.Policy || review.Count < 0 || review.Count >= meter.count {
+		if err != nil || json.Unmarshal(src, &review) != nil || review.Grant != digest(grant) || review.Image != parent.Image || review.Policy != parent.Policy || review.Count < 0 || review.Count >= meter.count {
 			return candidateDenied
 		}
 		originalHold, err := readLabFile(filepath.Join(slots, fmt.Sprintf("%04d.json", 2*review.Count)), 512)
@@ -292,6 +316,9 @@ func session(cmd string) error {
 	}
 	if offline {
 		return meter.chargeMissingRead(dir, image, reviewer, runner.TerminalReceipt)
+	}
+	if library {
+		return serveLibrary(cmd, dir, image, parent, runner, &meter)
 	}
 	if cmd == "review22" || meter.pending != 0 || meter.count+44 > 2048 || meter.total+900000 > 64<<20 || meter.content+100000 > 32<<20 {
 		return candidateDenied

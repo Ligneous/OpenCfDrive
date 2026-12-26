@@ -7,6 +7,7 @@ param(
     [switch]$NativeDesktop,
     [switch]$CfLab,
     [switch]$LiveLab,
+    [switch]$LibraryLab,
     [switch]$ReadOnlyVisit
 )
 Set-StrictMode -Version Latest
@@ -93,7 +94,7 @@ try {
             $exe = if ($CfLab) { 'OpenCfDriveCfLab.exe' } else { 'OpenCfDriveNativeLab.exe' }
             $out = Join-Path $run 'desktop'
             dotnet publish "$src/OpenCfDrive.App/OpenCfDrive.App.csproj" -c Release -o $out `
-                -p:OpenCfDriveCustom=true -p:AdoptionLab=true -p:NativeDesktopLab=true -p:HostedNative=false "-p:CfLab=$($CfLab.IsPresent)" "-p:LiveLab=$($LiveLab.IsPresent)" "-p:ReadOnlyVisit=$($ReadOnlyVisit.IsPresent)"
+                -p:OpenCfDriveCustom=true -p:AdoptionLab=true -p:NativeDesktopLab=true -p:HostedNative=false "-p:CfLab=$($CfLab.IsPresent)" "-p:LiveLab=$($LiveLab.IsPresent)" "-p:LibraryLab=$($LibraryLab.IsPresent)" "-p:ReadOnlyVisit=$($ReadOnlyVisit.IsPresent)"
             if (!(Test-Path -LiteralPath "$out/$exe") -or
                 @(Get-ChildItem -LiteralPath $out -Recurse -Filter '*.exe').Count -ne 1) {
                 throw 'Unexpected desktop identity.'

@@ -77,6 +77,8 @@ jobs:
       - name: Compile scoped desktop variants without account data
         shell: pwsh
         run: |
+          dotnet build OpenCfDrive.App/OpenCfDrive.App.csproj --artifacts-path "$env:RUNNER_TEMP/library" -p:AdoptionLab=true -p:NativeDesktopLab=true -p:CfLab=true -p:LiveLab=true -p:LibraryLab=true
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           foreach ($readOnly in 'false','true') {
             dotnet build OpenCfDrive.App/OpenCfDrive.App.csproj --artifacts-path "$env:RUNNER_TEMP/live-$readOnly" -p:AdoptionLab=true -p:NativeDesktopLab=true -p:CfLab=true -p:LiveLab=true "-p:ReadOnlyVisit=$readOnly"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }

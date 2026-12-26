@@ -75,6 +75,22 @@ func (x Extension) chain(initialize bool) (broker, int64, error) {
 
 func (x Extension) Initialize() error { _, _, err := x.chain(true); return err }
 
+func (x Extension) LibraryAnchor() (Digest, Budget, int64, error) {
+	d, err := x.TerminalReceipt()
+	if err != nil {
+		return Digest{}, Budget{}, 0, denied
+	}
+	b, since, err := x.chain(false)
+	if err != nil {
+		return Digest{}, Budget{}, 0, denied
+	}
+	tip, n, err := b.head(Digest{})
+	if err != nil || n != 19 || hash(tip) != d {
+		return Digest{}, Budget{}, 0, denied
+	}
+	return d, tip.Total, since, nil
+}
+
 // TerminalReceipt rejects every state in which a write could still be
 // outstanding or the next transition could mutate the library.
 func (x Extension) TerminalReceipt() (Digest, error) {

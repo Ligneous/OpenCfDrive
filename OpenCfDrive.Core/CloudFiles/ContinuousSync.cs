@@ -64,6 +64,11 @@ internal sealed class ContinuousSync : IDisposable
     internal ICloudWriter? EditWriter { get; init; }
     internal interface IBoundSession : ICloudWriter
     {
+        string? OnlinePath => "arrival.txt";
+        long Minimum => 1;
+        long Maximum => 4096;
+        Task MakeFolder(string path, string operation, CancellationToken token) => throw new IOException();
+        Node? OnlineNode => null;
         void CheckProjection(IReadOnlyDictionary<string, Node> remote);
         bool Allows(string path, bool upload, string? hash, string? previous);
     }
@@ -175,8 +180,12 @@ internal sealed class ContinuousSync : IDisposable
         var left = await _files.Snapshot(_files.Local, token);
         var right = await _files.Snapshot(_files.Remote, token);
         Session?.CheckProjection(right);
-        if (Session != null && right.ContainsKey("arrival.txt") &&
-            (!left.ContainsKey("arrival.txt") || _admitted?.Contains("arrival.txt") != true)) throw new IOException();
+        if (Session?.OnlinePath is { } online)
+        {
+            if (Session.OnlineNode is { } node) right.Add(online, node);
+            if (right.ContainsKey(online) && (!left.ContainsKey(online) || _admitted?.Contains(online) != true))
+                throw new IOException();
+        }
         if (EditWriter != null && (_admitted != null || left.Count != 1 || right.Count != 1 ||
             !left.ContainsKey("original") || !right.ContainsKey("original"))) throw new IOException();
         _admitted?.ValidateInitial(left, right);
@@ -198,7 +207,7 @@ internal sealed class ContinuousSync : IDisposable
             var old = baseline.GetValueOrDefault(path);
             if (a?.Hash == Node.Deferred)
             {
-                if (Session != null && path == "arrival.txt" && old == null &&
+                if (path == Session?.OnlinePath && old == null &&
                     _admitted?.Contains(path) == true && b != null && a.Size == b.Size && db.Queue.Count == 0)
                 {
                     matched.Add(path, JsonSerializer.Serialize(new Pair(a, b)));
@@ -362,7 +371,7 @@ internal sealed class ContinuousSync : IDisposable
         }
 
         using var staged = c.From is { Directory: false } && c.To == null
-            ? await _files.Stage(src!, c.From, progress, token) : null;
+            ? await _files.Stage(src!, c.From, Session != null && c.Upload ? _ => { } : progress, token) : null;
         GuardReceipt reserved;
         try
         {
@@ -390,10 +399,16 @@ internal sealed class ContinuousSync : IDisposable
         string? after = null;
         try
         {
-            if (Session != null && c.Upload)
+            if (Session != null && c.Upload && c.From?.Directory == true)
+            {
+                if (_admitted == null || c.Prior != null || c.To != null || EditWriter != null ||
+                    !Session.Allows(c.Path, true, null, null)) throw new IOException();
+                await Session.MakeFolder(c.Path, activity.Operation, token);
+            }
+            else if (Session != null && c.Upload)
             {
                 if (_admitted == null || EditWriter != null || c.To != null || staged == null ||
-                    c.From is not { Size: > 0 and <= 4096, Directory: false } ||
+                    c.From is not { Directory: false } || c.From.Size < Session.Minimum || c.From.Size > Session.Maximum ||
                     !Session.Allows(c.Path, true, c.From.Hash, c.Prior?.Hash)) throw new IOException();
                 var content = new byte[c.From.Size];
                 if (RandomAccess.Read(staged, content, 0) != content.Length) throw new IOException();

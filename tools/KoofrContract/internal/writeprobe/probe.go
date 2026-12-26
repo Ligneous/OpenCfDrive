@@ -23,6 +23,8 @@ import (
 )
 
 type Config struct {
+	libraryRoot                           bool
+	libraryBytes                          int
 	session                               *Inventory
 	auditSince                            int64
 	marker                                *Deletion
@@ -119,17 +121,23 @@ func (p probe) get(ctx context.Context, label, target string, content bool) ([]b
 	}
 	req.Header.Set("Accept-Encoding", "identity")
 	limit := int64(16384)
-	if content && label == "session-content" && p.session != nil {
+	if content && label == "library-content" {
+		limit = int64(p.libraryBytes) + 1
+	} else if content && label == "session-content" && p.session != nil {
 		limit = int64(len(p.session.expected)) + 1
 	} else if content {
 		limit = 10
 	} else {
 		req.Header.Set("Accept", "application/json")
 	}
-	if p.Reserve(limit) != nil {
+	charge := limit
+	if content && charge == 16384 {
+		charge++
+	} // Distinguish a 16,383 byte file from metadata.
+	if p.Reserve(charge) != nil {
 		return nil, errors.New("read-budget")
 	}
-	// Fresh HTTP/1.1 connection per request. No redirect following or retry.
+	// No redirect following. The library transport also rejects implicit retries.
 	resp, err := p.transport.RoundTrip(req)
 	fail := func(reason string) ([]byte, error) { return nil, errors.New(label + "-" + reason) }
 	if err != nil {
@@ -262,7 +270,7 @@ func (p probe) inspect(ctx context.Context, account [32]byte, mount string, coun
 	used := value[int64](detail["spaceUsed"])
 	// Koofr mount capacity is in MiB. Allow rounding of the nine-byte
 	// fixture but reject additional usage or any quota warning.
-	if total < 128 || !eq(detail["spaceUsed"], used) || used < 0 || used > 1 || count < 3 && used != 0 ||
+	if total < 128 || !eq(detail["spaceUsed"], used) || used < 0 || used > 1 && (!p.libraryRoot || used > 17) || count < 3 && used != 0 ||
 		!eq(detail["overQuota"], false) || !eq(detail["almostOverQuota"], false) {
 		return none, errors.New("mount-quota")
 	}
@@ -397,6 +405,17 @@ func (p probe) tree(ctx context.Context, base string, count int) ([32]byte, erro
 			break
 		}
 		rows := value[[]object](members["files"])
+		if i == 1 && p.libraryRoot {
+			if len(rows) != 3 {
+				return zero, invalid
+			}
+			for j, item := range rows {
+				if eq(item["name"], "library23") && eq(item["type"], "dir") && bound(item, p.Root+"/library23") {
+					rows = append(rows[:j], rows[j+1:]...)
+					break
+				}
+			}
+		}
 		if i == 1 && p.session != nil && p.session.Step > 0 {
 			if len(rows) != 2 {
 				return zero, errors.New("lab-directory")
