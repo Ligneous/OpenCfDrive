@@ -23,6 +23,7 @@ internal sealed class NativeActivityPanel : Form
     internal NativeActivityPanel(Action<string> command, Action<ActivityEvent>? inspect = null)
     {
         _command = command;
+        Text = "Native sync panel";
         FormBorderStyle = FormBorderStyle.None;
         BackColor = Theme.Card;
         StartPosition = FormStartPosition.Manual;

@@ -19,6 +19,22 @@ public sealed class ActivityHistoryTests : IDisposable
     public void Dispose() => SqliteMetadataStore.Delete(_path);
 
     [Fact]
+    public void RetentionReviewPreservesUnknownEventsAndReadsUtcTicks()
+    {
+        Assert.Null(_store.OldestActivity());
+        _store.RecordActivity("pending", "sample", "lab", ActivityKind.Upload, ActivityState.Unknown, "note.txt");
+        var pending = Assert.Single(_store.Activities());
+        _store.SetConfig("history-review", "1/2");
+        _store.RecordActivity("retry", "sample", "lab", ActivityKind.Upload, ActivityState.Succeeded, "note.txt",
+            related: "pending");
+        var reopened = new SqliteMetadataStore(_path);
+        Assert.Equal(pending.Time, reopened.OldestActivity());
+        Assert.Equal("1/2", reopened.GetConfig("history-review"));
+        Assert.Equal(2, reopened.Activities().Count);
+        Assert.Equal(pending, Assert.Single(reopened.Activities(reviewOnly: true)));
+    }
+
+    [Fact]
     public void ReviewTracksLatestEvidenceByScopeAndRetainsTheFullTimeline()
     {
         foreach (var state in new[] { ActivityState.Unknown, ActivityState.Succeeded })

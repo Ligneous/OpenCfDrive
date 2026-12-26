@@ -36,6 +36,7 @@ internal sealed class NativeAdmission
     private readonly ICloudBackend _backend;
     private readonly BackendIdentity _identity;
     private readonly Dictionary<string, FileRecord> _rows;
+    private FileRecord? _arrival;
     private readonly string _root, _rootId, _approval;
     private readonly FileStream _lease;
     private readonly EventWaitHandle _ownership;
@@ -63,12 +64,18 @@ internal sealed class NativeAdmission
 
     internal static async Task<NativeAdmission> ReviewAsync(SqliteMetadataStore store, ICloudBackend backend,
         string approval, IAdoptionTarget target, FileStream lease, EventWaitHandle ownership,
-        bool initial, CancellationToken token)
+        bool initial, CancellationToken token, string? arrival = null)
     {
         if (backend is not NativeKoofrBackend || await backend.CheckAsync(token) != ConnectionState.Ready ||
             backend.Identity.ScopeDigest != target.Scope || store.PendingHold() != null ||
             !store.StillCurrent(store.ExpectedGeneration)) throw new IOException();
         var bound = new NativeAdmission(store, backend, approval, lease, ownership, initial);
+        if (arrival != null)
+        {
+            if (initial || arrival != "arrival.txt" || !bound._rows.Remove(arrival, out var row))
+                throw new IOException();
+            bound.AttachArrival(row, false);
+        }
         if (initial) await store.CheckHandoffAsync(bound._root, approval, target, lease, token);
         return bound;
     }
@@ -102,7 +109,28 @@ internal sealed class NativeAdmission
         Initial = false;
     }
 
-    internal bool Contains(string key) => _rows.ContainsKey(key);
+    // The original approval remains sealed. A later, independently
+    // observed placeholder has a separate binding and cannot replace an
+    // adopted member or become an outgoing transfer source.
+    internal void AttachArrival(FileRecord row, bool first)
+    {
+        if (Initial || _arrival != null || row.RemotePath != "arrival.txt" ||
+            _rows.ContainsKey(row.RemotePath) || !row.IsPlaceholder || row.IsDirectory ||
+            !row.InSync || row.Size != 13 || row.FileIdentity != row.RemotePath ||
+            row.LocalPath != Path.Combine(_root, row.RemotePath) || row.Hash == null ||
+            row.FileId == 0 || _store.PendingHold() != null || !_store.StillCurrent(_store.ExpectedGeneration))
+            throw new IOException();
+        using var held = LocalInventory.Open(row.LocalPath, false);
+        CheckIdentity(held, row.FileId, row.RemotePath);
+        var seal = SqliteMetadataStore.Evidence(new { _approval, _rootId, row.FileId, row.Hash,
+            row.LocalWriteUtc, row.Size, row.RemotePath, _store.ExpectedGeneration });
+        const string key = "live-arrival-seal";
+        if (first && !_store.BindEvidence(key, seal) || _store.GetConfig(key) != seal)
+            throw new IOException();
+        _arrival = row;
+    }
+    internal bool Contains(string key) => _rows.ContainsKey(key) || key == _arrival?.RemotePath;
+    private FileRecord Row(string key) => _arrival?.RemotePath == key ? _arrival : _rows[key];
     internal LocalInventory.Stamp InspectRoot(string path, SafeFileHandle handle)
     {
         if (path != _root) throw new IOException();
@@ -131,7 +159,7 @@ internal sealed class NativeAdmission
 
     internal SafeFileHandle LockResident(string key, LocalInventory.Stamp? expected = null)
     {
-        var row = _rows[key];
+        var row = Row(key);
         using var held = LocalInventory.Open(row.LocalPath, false);
         var stamp = LocalInventory.InspectResident(held, row.FileId);
         if (stamp.Size > 128L << 20 || expected != null && stamp != expected ||
@@ -160,7 +188,7 @@ internal sealed class NativeAdmission
 
     internal async Task<Node> ReadResident(string key, CancellationToken token)
     {
-        var row = _rows[key];
+        var row = Row(key);
         // Do not let the scan recall bytes on behalf of the user. This is
         // presence evidence only, never a content match or a transfer source.
         if (!Initial && new CloudPlaceholderService().QueryState(row.LocalPath) is

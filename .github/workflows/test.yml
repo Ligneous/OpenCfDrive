@@ -74,6 +74,13 @@ jobs:
           } finally {
             Unregister-Event -SourceIdentifier NativeLab
           }
+      - name: Compile scoped desktop variants without account data
+        shell: pwsh
+        run: |
+          foreach ($readOnly in 'false','true') {
+            dotnet build OpenCfDrive.App/OpenCfDrive.App.csproj --artifacts-path "$env:RUNNER_TEMP/live-$readOnly" -p:AdoptionLab=true -p:NativeDesktopLab=true -p:CfLab=true -p:LiveLab=true "-p:ReadOnlyVisit=$readOnly"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
       - uses: ./.github/actions/setup
 
       # A dump of the test host if it crashes, as the service's below.

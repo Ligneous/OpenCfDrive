@@ -27,7 +27,13 @@ internal sealed class LabSession : IDisposable
             throw new IOException();
         using var parent = new LocalInventory(local, null);
         LabRoot.Outside(local);
+#if READ_ONLY_VISIT
+        _folder = Path.Combine(local, "OpenCfDrive.Native.View22");
+#elif LIVE_LAB
+        _folder = Path.Combine(local, "OpenCfDrive.Native.Live22");
+#else
         _folder = Path.Combine(local, "OpenCfDrive.Native.CfLab21");
+#endif
         Directory.CreateDirectory(_folder);
         _pin = new LocalInventory(_folder, null);
         try
