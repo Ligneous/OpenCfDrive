@@ -67,6 +67,9 @@ internal sealed class NativeWorker : IAsyncDisposable
         if (_session != null) _session.Verify(_store);
         else LabSession.RequireEphemeral(_store);
         _lab = new LabRoot(_store, _inventory);
+#if LIVE_LAB
+        NativeSample.Download = _lab.Live.Content;
+#endif
 #endif
         _scheduler = new SyncScheduler(Poll, TimeSpan.FromSeconds(15));
     }
@@ -87,6 +90,9 @@ internal sealed class NativeWorker : IAsyncDisposable
 #if PORTABLE_CFAPI
             if (_store.GetConfig(NativeRevision.Pending) != "") return;
             if (_reviewed) _lab.Verify();
+#if LIVE_LAB
+            if (_reviewed) await _lab.Live.Refresh(_lab, token);
+#endif
 #endif
             var backend = _inventory.Backend;
             if (await backend.CheckAsync(token) != ConnectionState.Ready ||
@@ -132,6 +138,9 @@ internal sealed class NativeWorker : IAsyncDisposable
         {
             if (command != "reconnect") throw new IOException();
             _session?.Verify(_store);
+#if LIVE_LAB
+            await _lab.Live.Bind(false, token);
+#endif
             _sync = await _lab.Reconnect(_resume, _scheduler.RequestLocalRun, token);
             _reviewed = _scanned = true;
             await _scheduler.SyncNowAsync();
@@ -191,6 +200,13 @@ internal sealed class NativeWorker : IAsyncDisposable
             finally { _gate.Release(); }
             command = "start";
         }
+#if LIVE_LAB
+        if (command == "remote" && _reviewed)
+        {
+            _lab.Live.Invalidate();
+            command = "start";
+        }
+#endif
         if (command == "start")
         {
             try { await _scheduler.SyncNowAsync(); }
@@ -213,8 +229,10 @@ internal sealed class NativeWorker : IAsyncDisposable
                     return "Paused by you • History and queued files retained";
                 case "local" when _reviewed && _sync?.CanOpen() == true:
                     return "Open local";
+#if !LIVE_LAB
                 case "remote" when _reviewed && _sync?.CanOpen() == true:
                     return "Open remote";
+#endif
                 case "folder" when _pair.CanOpen():
                     return "Open samples";
                 case "queue" when _reviewed:
@@ -223,12 +241,22 @@ internal sealed class NativeWorker : IAsyncDisposable
                     return await _pair.SyncAsync(token);
                 case "start": case "status":
 #if PORTABLE_CFAPI
+#if LIVE_LAB
+                    return _reviewed ? "Watching • Scoped cloud" : "Ready • Dedicated test account";
+#else
                     return _reviewed ? "Watching • Temporary CFAPI root" : "Ready • Synthetic catalog only";
+#endif
                 case "scan" when !_scanned:
+#if LIVE_LAB
+                    await _lab.Live.Bind(true, token);
+#endif
                     var summary = await _lab.Scan(token);
                     _scanned = true;
                     return summary;
                 case "approve" when _scanned && !_reviewed:
+#if LIVE_LAB
+                    await _lab.Live.Bind(true, token);
+#endif
                     _sync = await _lab.Start(_scheduler.RequestLocalRun, token);
                     _reviewed = true;
                     _scheduler.RequestLocalRun();
@@ -241,10 +269,12 @@ internal sealed class NativeWorker : IAsyncDisposable
                     return await _lab.ReleaseSamples(token);
                 case "partial" when _reviewed:
                     return await _lab.Partial(token);
+#if !LIVE_LAB
                 case "revision" when _reviewed:
                     var updated = await _lab.ReviewRemote(token);
                     _scheduler.RequestLocalRun();
                     return updated;
+#endif
 #else
                     if (_pair.Pending)
                         return _reviewed ? "Protected • 1 pending • Sync pair to verify" : "Ready • 1 pending • Review samples first";

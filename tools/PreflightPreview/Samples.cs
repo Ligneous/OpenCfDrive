@@ -176,6 +176,10 @@ internal sealed class KoofrSample : IKoofrMetadata, IRemoteInventory
 // The native backend itself continues to expose observational listings.
 internal sealed class NativeSample : IRemoteInventory, IDisposable
 {
+    internal static Func<string, DateTimeOffset> ObservedTime = _ => KoofrSample.Time;
+#if LIVE_LAB
+    internal static Func<string, byte[], CancellationToken, Task<byte[]>>? Download;
+#endif
     private readonly NativeKoofrBackend _backend;
     internal string Binding => _backend.Identity.ScopeDigest;
     internal NativeKoofrBackend Backend => _backend;
@@ -199,7 +203,7 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
             var data = Encoding.UTF8.GetBytes(text);
             var match = result.Observed.Items.Single(i => i.Path == name);
             if (match.IsDirectory || match.Name != name || match.Size != data.Length ||
-                match.ModifiedTime != KoofrSample.Time ||
+                match.ModifiedTime != ObservedTime(name) ||
                 match.Hash != "md5:" + Convert.ToHexStringLower(MD5.HashData(data))) throw new IOException();
         }
         return new(result.Observed.Items, true);
@@ -210,7 +214,7 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
         const string path = "original";
         var bytes = Encoding.UTF8.GetBytes(Payloads().Single(p => p.Name == path).Text);
         var item = await _backend.StatAsync(path, token);
-        if (item.Size != bytes.Length || item.ModifiedTime != KoofrSample.Time ||
+        if (item.Size != bytes.Length || item.ModifiedTime != ObservedTime(path) ||
             item.Hash != "md5:" + Convert.ToHexStringLower(MD5.HashData(bytes))) throw new IOException();
         var count = _backend.BytesReceived;
         var page = new byte[4096];
@@ -227,32 +231,47 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
 
     private sealed class Offline(string? replacement = null, DateTimeOffset? version = null) : NativeKoofrBackend.OfflineHandler
     {
+        private readonly Dictionary<string, (byte[] Body, string Md5)> _payloads = Payloads().ToDictionary(
+            p => p.Name, p =>
+            {
+                var bytes = Encoding.UTF8.GetBytes(p.Name == "original" ? replacement ?? p.Text : p.Text);
+                return (bytes, Convert.ToHexStringLower(MD5.HashData(bytes)));
+            });
+
+        private static async Task<HttpResponseMessage> Slice(string name, byte[] file, long from, long to,
+            CancellationToken token)
+        {
+#if LIVE_LAB
+            file = await (Download ?? throw new IOException())(name, file, token);
+#else
+            await Task.CompletedTask;
+#endif
+            var block = new ByteArrayContent(file, (int)from, (int)(to - from + 1));
+            block.Headers.ContentRange = new(from, to, file.Length);
+            return new HttpResponseMessage(System.Net.HttpStatusCode.PartialContent) { Content = block };
+        }
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
             const string mount = "/api/v2/mounts/native";
             const string root = "/sample/catalog";
-            var payloads = Payloads();
-            if (replacement != null) payloads[1] = ("original", replacement);
-            var files = payloads.Select(p => new
+            var files = _payloads.Select(p => new
             {
-                name = p.Name, path = root + "/" + p.Name, type = "file",
-                modified = (p.Name == "original" ? version ?? KoofrSample.Time : KoofrSample.Time).ToUnixTimeMilliseconds(),
-                size = Encoding.UTF8.GetByteCount(p.Text),
-                hash = Convert.ToHexStringLower(MD5.HashData(Encoding.UTF8.GetBytes(p.Text)))
+                name = p.Key, path = root + "/" + p.Key, type = "file",
+                modified = (p.Key == "original" ? version ?? ObservedTime(p.Key) : ObservedTime(p.Key)).ToUnixTimeMilliseconds(),
+                size = p.Value.Body.Length,
+                hash = p.Value.Md5
             }).ToArray();
             if (request.Method != HttpMethod.Get) throw new IOException();
             if (request.RequestUri!.PathAndQuery.StartsWith("/content/", StringComparison.Ordinal) &&
                 request.Headers.Range is { Unit: "bytes", Ranges.Count: 1 } range &&
                 range.Ranges.Single() is { From: long from, To: long to } && from >= 0 && from <= to)
             {
-                var payload = payloads.Single(p => request.RequestUri.PathAndQuery ==
-                    "/content" + mount + "/files/get?path=" + Uri.EscapeDataString(root + "/" + p.Name));
-                var file = Encoding.UTF8.GetBytes(payload.Text);
+                var payload = _payloads.Single(p => request.RequestUri.PathAndQuery ==
+                    "/content" + mount + "/files/get?path=" + Uri.EscapeDataString(root + "/" + p.Key));
+                var file = payload.Value.Body;
                 if (to >= file.Length) throw new IOException();
-                var block = new ByteArrayContent(file, (int)from, (int)(to - from + 1));
-                block.Headers.ContentRange = new(from, to, file.Length);
-                return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.PartialContent) { Content = block });
+                return Slice(payload.Key, file, from, to, token);
             }
             object data = request.RequestUri.PathAndQuery switch
             {

@@ -1,0 +1,291 @@
+//go:build windows && writelab
+
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"syscall"
+	"time"
+
+	"example.org/koofrcontract/internal/reservation"
+)
+
+// Separate response grants leave the first 256 slot pairs untouched.
+type allowance struct {
+	Image, Policy, Enrollment, Past                                              [32]byte
+	PreviousRequests, PreviousBytes, PreviousMutations, Requests, Content, Total int
+}
+type usage struct {
+	Previous        [32]byte
+	Limit, Received int
+}
+type meter22 struct {
+	dir                   string
+	valid                 func() bool
+	parent                [32]byte
+	count, content, total int
+	pending               int
+}
+
+func digest(v any) [32]byte { b, _ := json.Marshal(v); return sha256.Sum256(b) }
+func (m *meter22) load() error {
+	return m.scan(false)
+}
+func (m *meter22) scan(allowInterrupted bool) error {
+	files, err := os.ReadDir(m.dir)
+	if err != nil || !allowInterrupted && len(files)%2 != 0 || len(files) > 4096 {
+		return candidateDenied
+	}
+	for i, f := range files {
+		if !f.Type().IsRegular() || f.Name() != fmt.Sprintf("%04d.json", i) {
+			return candidateDenied
+		}
+		raw, e := readLabFile(filepath.Join(m.dir, f.Name()), 512)
+		var row usage
+		if e != nil || json.Unmarshal(raw, &row) != nil || digest(row) != sha256.Sum256(raw) || row.Previous != m.parent {
+			return candidateDenied
+		}
+		if i%2 == 0 {
+			if row.Received != -1 || !m.fits(row.Limit) {
+				return candidateDenied
+			}
+			m.pending = row.Limit
+		} else {
+			charge := row.Received
+			if charge == -2 {
+				charge = row.Limit
+			}
+			if row.Limit != m.pending || !m.consume(charge) {
+				return candidateDenied
+			}
+		}
+		m.parent = digest(row)
+	}
+	return nil
+}
+func (m *meter22) fits(n int) bool {
+	return n >= 1 && n <= 4194305 && m.count < 2048 && m.total+n <= 64<<20 && (n == 16384 || m.content+n <= 32<<20)
+}
+func (m *meter22) consume(n int) bool {
+	if m.pending <= 0 || n < 0 || n > m.pending {
+		return false
+	}
+	if m.pending != 16384 {
+		m.content += n
+	}
+	m.total += n
+	m.count++
+	m.pending = 0
+	return true
+}
+func (m *meter22) append(n int) error {
+	offset := 2 * m.count
+	if n >= 0 || n == -2 {
+		offset++
+	}
+	row := usage{m.parent, m.pending, n}
+	raw, _ := json.Marshal(row)
+	if create(filepath.Join(m.dir, fmt.Sprintf("%04d.json", offset)), raw) != nil {
+		return candidateDenied
+	}
+	m.parent = digest(row)
+	return nil
+}
+func (m *meter22) reserve(limit int64) error {
+	if m.pending != 0 || !m.fits(int(limit)) || !m.valid() {
+		return candidateDenied
+	}
+	m.pending = int(limit)
+	return m.append(-1)
+}
+func (m *meter22) record(n int64) error {
+	if m.pending == 0 || n < 0 || int(n) > m.pending || m.append(int(n)) != nil || !m.consume(int(n)) {
+		return candidateDenied
+	}
+	return nil
+}
+
+var commands = map[string][2]int{
+	"review22": {0, -1}, "reconcile22": {0, -1},
+	"extend22": {0, -1}, "observe22": {0, -1}, "prepare22": {1, -1}, "seed22": {2, -1}, "empty22": {3, -1}, "accent22": {4, -1},
+	"create22": {5, -1}, "save22": {6, -1}, "arrival22": {7, -1}, "revision22": {8, -1}, "conflict22": {9, -1},
+	"read-original22": {0, 0}, "read-accent22": {0, 2}, "read-note22": {0, 3}, "read-arrival22": {0, 4},
+}
+
+func sessionCommand(cmd string) bool { _, ok := commands[cmd]; return ok }
+func session(cmd string) error {
+	op, ok := commands[cmd]
+	if !ok {
+		return candidateDenied
+	}
+	image, e := readPins()
+	if e != nil {
+		return candidateDenied
+	}
+	c, dir, e := loadCandidate()
+	if e != nil {
+		return candidateDenied
+	}
+	original := filepath.Join(dir, "scope.dpapi")
+	cipher, e := readLabFile(original, 16384)
+	if e != nil {
+		return candidateDenied
+	}
+	raw, e := unseal(cipher)
+	var old pin
+	if e != nil || json.Unmarshal(raw, &old) != nil || old.Root != c.Root || old.Slots < 6 || old.Slots > 32 {
+		return candidateDenied
+	}
+	exe, e := os.Executable()
+	if e != nil {
+		return candidateDenied
+	}
+	prior, e := readLabFile(filepath.Join(filepath.Dir(exe), "prior.json"), 4096)
+	active, f := readLabFile(filepath.Join(filepath.Dir(exe), "policy.json"), 4096)
+	var a, b enrollmentPolicy
+	if e != nil || f != nil || sha256.Sum256(prior) != old.Policy || sha256.Sum256(active) != image.Policy || json.Unmarshal(prior, &a) != nil || json.Unmarshal(active, &b) != nil || a.Candidate != b.Candidate || a.UserHash != b.UserHash || a.EmailHash != b.EmailHash || a.Mount != b.Mount || !a.Approved || !b.Approved {
+		return candidateDenied
+	}
+	ptr, e := syscall.UTF16PtrFromString(original)
+	if e != nil {
+		return candidateDenied
+	}
+	// Serialize the new request plan without opening the credential for writing.
+	lock, e := syscall.CreateFile(ptr, syscall.GENERIC_READ, 0, nil, syscall.OPEN_EXISTING, syscall.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if e != nil {
+		return candidateDenied
+	}
+	defer syscall.CloseHandle(lock)
+	previous := filepath.Join(dir, "response-slots")
+	entries, e := os.ReadDir(previous)
+	if e != nil || len(entries) != 512 {
+		return candidateDenied
+	}
+	grant := allowance{Image: image.Image, Policy: image.Policy, Enrollment: sha256.Sum256(raw), PreviousRequests: 256, PreviousMutations: 10, Requests: 2048, Content: 32 << 20, Total: 64 << 20}
+	for i, entry := range entries {
+		suffix := "hold"
+		if i%2 != 0 {
+			suffix = "used"
+		}
+		if !entry.Type().IsRegular() || entry.Name() != fmt.Sprintf("%03d.%s", i/2, suffix) {
+			return candidateDenied
+		}
+		text, e := readLabFile(filepath.Join(previous, entry.Name()), 5)
+		n, f := strconv.Atoi(string(text))
+		if e != nil || f != nil || n < 0 || n > 16384 || i%2 == 0 && n != 16384 {
+			return candidateDenied
+		}
+		if i%2 != 0 {
+			grant.PreviousBytes += n
+		}
+		grant.Past = digest(struct {
+			Previous [32]byte
+			Value    int
+		}{grant.Past, n})
+	}
+	if grant.PreviousBytes <= 0 {
+		return candidateDenied
+	}
+	addition := filepath.Join(dir, "extension22.dpapi")
+	slots := filepath.Join(dir, "slots22")
+	meter := meter22{dir: slots, parent: digest(grant), valid: func() bool {
+		next, e := readPins()
+		check, d, err := loadCandidate()
+		return e == nil && next == image && b.Expires > time.Now().Unix() && err == nil && d == dir && check.Email == c.Email && check.Root == c.Root && check.Password == c.Password
+	}}
+	c.Reserve = meter.reserve
+	c.Record = meter.record
+	runner := reservation.Extension{Initial: reservation.Initial{Directory: filepath.Join(dir, "initial"), Build: old.Image, Binding: grant.Enrollment, Candidate: c, Empty: old.Empty}, Image: image.Image, Policy: image.Policy, Traffic: meter.parent}
+	if cmd == "extend22" {
+		v, _ := json.Marshal(grant)
+		sealed, e := seal(v)
+		if e != nil || create(addition, sealed) != nil || os.Mkdir(slots, 0700) != nil || runner.Initialize() != nil {
+			return candidateDenied
+		}
+		fmt.Println("extension-bound")
+		return nil
+	}
+	sealed, e := readLabFile(addition, 16384)
+	if e != nil {
+		return candidateDenied
+	}
+	v, e := unseal(sealed)
+	var first allowance
+	if e != nil || json.Unmarshal(v, &first) != nil {
+		return candidateDenied
+	}
+	grant.Policy, grant.Image = first.Policy, first.Image
+	if sha256.Sum256(v) != digest(grant) {
+		return candidateDenied
+	}
+	meter.parent = digest(grant)
+	runner.Image, runner.Policy, runner.Traffic = grant.Image, grant.Policy, meter.parent
+	runner.Current = image.Image
+	if e = meter.scan(cmd == "review22"); e != nil {
+		return candidateDenied
+	}
+	if image.Image != first.Image || image.Policy != first.Policy {
+		// Append a reviewed replacement build to the original scope. Bind the
+		// exact interrupted tip in both journals and charge the entire lost
+		// response allowance. This action performs no network operation.
+		link := filepath.Join(dir, fmt.Sprintf("review22-%x.dpapi", image.Image))
+		type amendment struct {
+			Grant, Image, Policy, Hold, Usage [32]byte
+			Count                             int
+		}
+		if cmd == "review22" {
+			head, err := runner.PendingHead()
+			if err != nil || meter.pending != 16384 {
+				return candidateDenied
+			}
+			review := amendment{digest(grant), image.Image, image.Policy, head, meter.parent, meter.count}
+			src, _ := json.Marshal(review)
+			locked, err := seal(src)
+			if err != nil || create(link, locked) != nil || meter.append(-2) != nil {
+				return candidateDenied
+			}
+			fmt.Println("extension-bound")
+			return nil
+		}
+		locked, err := readLabFile(link, 4096)
+		if err != nil {
+			return candidateDenied
+		}
+		src, err := unseal(locked)
+		var review amendment
+		if err != nil || json.Unmarshal(src, &review) != nil || review.Grant != digest(grant) || review.Image != image.Image || review.Policy != image.Policy || review.Count < 0 || review.Count >= meter.count {
+			return candidateDenied
+		}
+		originalHold, err := readLabFile(filepath.Join(slots, fmt.Sprintf("%04d.json", 2*review.Count)), 512)
+		if err != nil || sha256.Sum256(originalHold) != review.Usage {
+			return candidateDenied
+		}
+		runner.Review = review.Hold
+	}
+	if cmd == "review22" || meter.pending != 0 || meter.count+44 > 2048 || meter.total+900000 > 64<<20 || meter.content+100000 > 32<<20 {
+		return candidateDenied
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+	defer cancel()
+	var report reservation.Report
+	if cmd == "reconcile22" {
+		report, e = runner.Reconcile(ctx)
+	} else {
+		report, e = runner.Run(ctx, op[0], op[1])
+	}
+	if e != nil {
+		if regexp.MustCompile(`^[a-z0-9-]{1,56}$`).MatchString(e.Error()) {
+			return e
+		}
+		return candidateDenied
+	}
+	// No account values, path or diagnostic response text cross the pipe.
+	return json.NewEncoder(os.Stdout).Encode(report)
+}

@@ -56,6 +56,12 @@
   <ItemGroup Condition="'$(CfLab)' == 'true' and '$(NativeDesktopLab)' == 'true'">
     <Compile Include="../tools/NativeDesktop/LabRoot.cs;../tools/NativeDesktop/HostedVerifier.cs;../tools/NativeDesktop/LabSession.cs" />
   </ItemGroup>
+  <PropertyGroup Condition="'$(LiveLab)' == 'true' and '$(CfLab)' == 'true'">
+    <DefineConstants>$(DefineConstants);LIVE_LAB</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(LiveLab)' == 'true' and '$(CfLab)' == 'true'">
+    <Compile Include="../tools/NativeDesktop/LiveLibrary.cs" />
+  </ItemGroup>
   <Target Name="CheckCfLab" BeforeTargets="PrepareForBuild" Condition="'$(CfLab)' == 'true'">
     <Error Condition="'$(NativeDesktopLab)' != 'true' or '$(HostedNative)' == 'true' or '$(ScopedRecall)' == 'true'" Text="Incompatible lab targets." />
   </Target>

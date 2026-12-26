@@ -45,6 +45,12 @@ internal sealed class ContinuousSync : IDisposable
     // The opt-in scheduler probe may publish exactly one change through a
     // separate broker. Ordinary desktops have no such capability.
     internal ICloudWriter? EditWriter { get; init; }
+    internal interface IBoundSession : ICloudWriter
+    {
+        void CheckProjection(IReadOnlyDictionary<string, Node> remote);
+        bool Allows(string path, bool upload, string? hash, string? previous);
+    }
+    internal IBoundSession? Session { get; set; }
 
     private readonly NativeAdmission? _admitted;
     internal ContinuousSync(SqliteMetadataStore store, string scope, Action request, NativeAdmission? admitted = null)
@@ -151,6 +157,7 @@ internal sealed class ContinuousSync : IDisposable
             _admitted.RequireAll(baseline.ToDictionary(x => x.Key, x => x.Value.Local, StringComparer.Ordinal));
         var left = await _files.Snapshot(_files.Local, token);
         var right = await _files.Snapshot(_files.Remote, token);
+        Session?.CheckProjection(right);
         if (EditWriter != null && (_admitted != null || left.Count != 1 || right.Count != 1 ||
             !left.ContainsKey("original") || !right.ContainsKey("original"))) throw new IOException();
         _admitted?.ValidateInitial(left, right);
@@ -190,6 +197,13 @@ internal sealed class ContinuousSync : IDisposable
                 continue;
             }
             var upload = b == old?.Remote;
+            if (Session != null && (!Session.Allows(path, upload, (upload ? a : b)?.Hash,
+                    (upload ? b : a)?.Hash) || (upload ? a : b) == null))
+            {
+                conflicts.Add(new(Digest(JsonSerializer.Serialize(new { path, a, b, old })), Backend,
+                    _scope, ActivityKind.Conflict, path, null, null, null, "outside approved transitions"));
+                continue;
+            }
             if (_admitted?.Contains(path) == true && (!upload || a == null || b == null))
             {
                 // Never replace or remove an adopted object in response to
@@ -351,6 +365,25 @@ internal sealed class ContinuousSync : IDisposable
         string? after = null;
         try
         {
+            if (Session != null && c.Upload)
+            {
+                if (_admitted == null || EditWriter != null || c.To != null || staged == null ||
+                    c.From is not { Size: > 0 and <= 4096, Directory: false } ||
+                    !Session.Allows(c.Path, true, c.From.Hash, c.Prior?.Hash)) throw new IOException();
+                var content = new byte[c.From.Size];
+                if (RandomAccess.Read(staged, content, 0) != content.Length) throw new IOException();
+                var priorItem = c.Prior == null ? null :
+                    new CloudItem { Path = c.Path, Name = c.Path, Size = c.Prior.Size, Hash = c.Prior.Hash };
+                var mutation = new Mutation(new(Provider.KoofrNative, _scope, true),
+                    priorItem == null ? MutationKind.CreateFile : MutationKind.ReplaceFile,
+                    c.Path, c.Path, priorItem, content.Length, c.From.Hash, activity.Operation);
+                var receipt = await Session.ExecuteAsync(mutation, new MemoryStream(content, false), null, token);
+                if (receipt is not { Dispatch: DispatchState.Answered, Outcome: Disposition.Confirmed,
+                        Fault: RemoteFault.None, Actual: { IsDirectory: false } saved } ||
+                    saved.Path != c.Path || saved.Name != c.Path || saved.Hash != c.From.Hash ||
+                    saved.Size != c.From.Size || !_store.StillCurrent(_store.ExpectedGeneration))
+                    throw new IOException();
+            }
             if (EditWriter != null)
             {
                 if (!c.Upload || c.Path != "original" || c.To != null || staged == null ||

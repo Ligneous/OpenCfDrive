@@ -16,6 +16,9 @@ namespace OpenCfDrive.App;
 // directory, account, endpoint or provider selection on this channel.
 internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
 {
+#if LIVE_LAB
+    internal LiveLibrary Live { get; } = new(store, catalog);
+#endif
     private Guid _id = Guid.NewGuid(), _provider = Guid.NewGuid();
     private readonly CloudPlaceholderService _cloud = new();
     private readonly string _root = NativeWorker.LocalPath;
@@ -27,7 +30,11 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
     private NativeEpoch? _reader;
     private bool _registered;
     private bool _detach;
+#if LIVE_LAB
+    private static readonly byte[] Purpose = "OpenCfDrive.LiveTemporaryRoot/22"u8.ToArray();
+#else
     private static readonly byte[] Purpose = "OpenCfDrive.TemporaryRoot/20"u8.ToArray();
+#endif
     internal sealed record Resume(string Workspace, string Generation, Guid Root, Guid Provider, AdoptionPlan Plan);
 
     internal string Ticket(bool detach)
@@ -89,6 +96,9 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         _connection = new SyncRootConnection(store, _reader) { NativeRangeAccepted = Accepted };
         Require(_connection.Connect(_root));
         var sync = CloudSyncEngine.OpenNativeLab(store, catalog.Backend, notify, proof);
+#if LIVE_LAB
+        sync.Session = Live;
+#endif
         _registered = true;
         _active = true;
         return sync;
@@ -187,6 +197,9 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         var proof = await NativeAdmission.ReviewAsync(store, catalog.Backend, plan.Approval,
             target, _lease, _ownership, true, token);
         var sync = CloudSyncEngine.OpenNativeLab(store, catalog.Backend, notify, proof);
+#if LIVE_LAB
+        sync.Session = Live;
+#endif
         try
         {
             await sync.Run(token);
@@ -274,17 +287,23 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
     }
     private sealed class RecallWindow(LabRoot owner, IRangeSource source, byte[] original) : IRangeSource
     {
+        private readonly string _pin = "md5:" + Convert.ToHexStringLower(System.Security.Cryptography.MD5.HashData(original));
         public async Task<Stream> OpenRangeAsync(string path, long offset, long length, CancellationToken token = default)
         {
             var expected = path == Original ? original : OtherSample(path);
             Require(offset >= 0 && length > 0 && length <= expected.Length - offset);
-            owner.CheckRead(path, expected);
+            owner.CheckRead(path, expected, path == Original ? _pin : null);
+#if LIVE_LAB
+            // Complete the broker's independent multi-request verification
+            // before starting the per-range local adapter deadline.
+            await owner.Live.Content(path, expected, token);
+#endif
             var reader = path == Original ? source : await owner.OtherSource(path, token);
             await using var range = await reader.OpenRangeAsync(path, offset, length, token);
             var buffer = new byte[(int)length];
             await range.ReadExactlyAsync(buffer, token);
             Require(range.ReadByte() == -1 && expected.AsSpan((int)offset, (int)length).SequenceEqual(buffer));
-            owner.CheckRead(path, expected);
+            owner.CheckRead(path, expected, path == Original ? _pin : null);
             return new MemoryStream(buffer, writable: false);
         }
     }
@@ -298,7 +317,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         return await catalog.Backend.BindVersionAsync(pin, token);
     }
 
-    private void CheckRead(string key, byte[] expected)
+    private void CheckRead(string key, byte[] expected, string? pinned = null)
     {
         Verify();
         var row = store.GetByRemotePath(key) ?? throw new IOException();
@@ -306,7 +325,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
             (_switching || store.GetConfig(NativeRevision.Pending) == "") &&
             row.LocalPath == Path.Combine(_root, key) && row.FileIdentity == key && row.InSync &&
             row.Size == expected.Length && row.Hash ==
-                "md5:" + Convert.ToHexStringLower(System.Security.Cryptography.MD5.HashData(expected)));
+                (pinned ?? "md5:" + Convert.ToHexStringLower(System.Security.Cryptography.MD5.HashData(expected))));
     }
 
     private void Accepted(string key, long delivered, bool resident)

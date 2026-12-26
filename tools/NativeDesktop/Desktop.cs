@@ -163,9 +163,16 @@ internal sealed class NativeSettings : Form
             grid.Controls.Add(c, 0, row);
         }
 #if PORTABLE_CFAPI
+#if LIVE_LAB
+        Text = "OpenCfDrive   /   Dedicated cloud lab";
+        _remote.Text = "Check cloud";
+        Add(Theme.Heading("Koofr Native   /   Live test account", _title));
+        Add(Theme.Hint("Closed sample library. Only the two approved note.txt edits can upload. Keep personal files out."));
+#else
         Text = "OpenCfDrive Native CFAPI Lab    /    Settings";
         Add(Theme.Heading("Koofr Native   /   Temporary CFAPI Lab", _title));
         Add(Theme.Hint("Synthetic files only. Keep on exit lets this lab resume on the same PC. Keep personal files out."));
+#endif
         Add(Theme.ButtonRow(_scan, _review, _local, _remote, _free));
 #else
         Add(Theme.Heading("Koofr Native   /   Synthetic Lab", _title));
@@ -267,16 +274,20 @@ internal sealed class NativeSettings : Form
         history.Click += (_, _) => History();
         hide.Click += (_, _) => Hide();
         void Diagnostic(string label, string command) => _tools.Items.Add(label, null, (_, _) => Run(command));
+#if !LIVE_LAB
         Diagnostic("Read 4 KiB", "range");
+#endif
 #if PORTABLE_CFAPI
         Diagnostic("Release and recall original", "recall");
         Diagnostic("Restart worker on this root", "restart");
+#if !LIVE_LAB
         _tools.Items.Add("Review mirror change to original", null, (_, _) =>
         {
             if (MessageBox.Show(this, "Apply the current synthetic mirror version of original? Only unchanged resident content can be replaced. The previous bytes are retained in the lab vault.",
                 "Review remote change", MessageBoxButtons.OKCancel, MessageBoxIcon.Question,
                 MessageBoxDefaultButton.Button2) == DialogResult.OK) Run("revision");
         });
+#endif
 #else
         Diagnostic("Run scratch cycle", "exercise");
         Diagnostic("Queue local edit", "queue");
@@ -662,7 +673,11 @@ internal sealed class NativePlan : Form
         body.Controls.Add(Theme.Heading("Start the isolated lab", _heading));
 #if PORTABLE_CFAPI
         body.Controls.Add(Theme.Text("Register a temporary Windows sync root and convert these three generated files in place. A normal exit ends the session unless you select Keep on exit. Files stay on disk."));
+#if LIVE_LAB
+        body.Controls.Add(Theme.Text("Connect the dedicated test account. The broker only accepts note.txt containing first-sync and then second-sync. No other writes."));
+#else
         body.Controls.Add(Theme.Text("Changes in LabLocal and LabRemote on this PC can affect both folders. Only use synthetic files."));
+#endif
 #else
         body.Controls.Add(Theme.Text("Recheck these samples without uploading or downloading them. This rehearsal does not convert files or register a drive."));
         body.Controls.Add(Theme.Text("Changes in LabLocal and LabRemote on this PC can affect both folders. Only use synthetic files. Approval ends when the worker stops."));
