@@ -125,6 +125,7 @@ internal sealed class NativeWorker : IAsyncDisposable
     {
 #if PORTABLE_CFAPI
         if (_ending) throw new IOException();
+        if (command == "fetches" && _reviewed) return _lab.Fetches();
         if (_reviewed && command != "progress") _session?.Verify(_store);
         if (command == "session" && _session != null) return _session.Saved ? "Restore" : "New";
         if (command == "workspace") return Path.GetFileName(DirectoryPath)["ocfd-native20-".Length..];

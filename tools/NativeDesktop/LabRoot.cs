@@ -53,6 +53,12 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
     private SyncRootConnection? _connection;
     private NativeEpoch? _reader;
     private bool _registered;
+    private readonly System.Collections.Concurrent.ConcurrentQueue<long[]> _fetches = new();
+    private void Measure(long start, long size, long delivered, long read, long record)
+    {
+        if (_fetches.Count < 4096) _fetches.Enqueue([start, size, delivered, read, record]);
+    }
+    internal string Fetches() => System.Text.Json.JsonSerializer.Serialize(_fetches.ToArray());
     private bool _detach;
 #if LIVE_LAB
     private static readonly byte[] Purpose = "OpenCfDrive.LiveTemporaryRoot/22"u8.ToArray();
@@ -121,7 +127,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         }
         var source = await (_revision ?? catalog.Backend).BindVersionAsync(pin, token);
         _reader = new NativeEpoch(new RecallWindow(this, source, _expected));
-        _connection = new SyncRootConnection(store, _reader) { NativeRangeAccepted = Accepted };
+        _connection = new SyncRootConnection(store, _reader) { NativeRangeAccepted = Accepted, MeasureFetch = Measure };
         Require(_connection.Connect(_root));
         var sync = CloudSyncEngine.OpenNativeLab(store, catalog.Backend, notify, proof);
 #if LIVE_LAB
@@ -215,7 +221,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         var pin = await catalog.Backend.StatAsync(Original, token);
         var source = await catalog.Backend.BindVersionAsync(pin, token);
         _reader = new NativeEpoch(new RecallWindow(this, source, _expected));
-        _connection = new SyncRootConnection(store, _reader) { NativeRangeAccepted = Accepted };
+        _connection = new SyncRootConnection(store, _reader) { NativeRangeAccepted = Accepted, MeasureFetch = Measure };
         Require(_connection.Connect(_root));
         var target = new HostedVerifier(_root, store.DbPath, _cloud, catalog, plan, () => { })
             { Scope = catalog.Binding, VerifyTemporaryOwner = Verify };
@@ -303,6 +309,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
                 ActivityState.Succeeded, Original, size: next.Length, transferred: candidate.BytesReceived);
             store.SetConfig(NativeRevision.Pending, "");
             _connection.NativeRangeAccepted = Accepted;
+            _connection.MeasureFetch = Measure;
             _switching = false;
             return $"Updated • Verified {next.Length:N0} bytes";
         }
