@@ -13,6 +13,8 @@ namespace OpenCfDrive.Core.CloudFiles;
 // Never follow a reparse point, hydrate a placeholder or copy a hard link.
 internal sealed class ContinuousFiles : IDisposable
 {
+    internal sealed class PlaceholderReplacedException : IOException { }
+
     internal const int MaxEntries = 2048;
     private const long MiB = 1024 * 1024;
     internal const long MaxBytes = 256 * MiB;
@@ -91,7 +93,9 @@ internal sealed class ContinuousFiles : IDisposable
             {
                 if (_admitted != null && root == Local && _admitted.Contains(entry.Path))
                 {
-                    if (entry.Directory || entry.Snapshot != null || all.Count >= MaxEntries ||
+                    if (!entry.Directory && entry.Snapshot != null)
+                        throw new PlaceholderReplacedException();
+                    if (entry.Directory || all.Count >= MaxEntries ||
                         !forms.Add(entry.Path.Normalize())) throw new IOException();
                     var resident = await _admitted.ReadResident(entry.Path, token);
                     if (resident.Size > 128 * MiB || (bytes += resident.Size) > MaxBytes) throw new IOException();

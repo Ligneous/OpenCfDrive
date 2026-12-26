@@ -161,6 +161,28 @@ try {
     Assert-LabMessage session New
     if ((Invoke-LabMessage workspace) -ceq $savedKey) { throw 'Revoked session reopened' }
     Stop-LabWorker
+    # An editor can replace a hydrated placeholder with an ordinary file.
+    # Its old admission must never authorize releasing the local replacement.
+    $worker = Start-LabWorker ''
+    $fresh = Invoke-LabMessage workspace
+    if ($fresh -cnotmatch '^[0-9a-f]{32}$' -or $fresh -in @($key, $savedKey)) { throw 'Expected a new lab' }
+    $different = Join-Path $testTemp.FullName "ocfd-native20-$fresh"
+    $localEdit = "$different/LabLocal/original"
+    $peerEdit = "$different/LabRemote/original"
+    Assert-LabMessage start Ready
+    Assert-LabMessage scan 'Matched 3'
+    Assert-LabMessage approve 'Verified 3'
+    Assert-LabMessage pause Paused
+    [IO.File]::WriteAllText("$different/LabLocal/save.tmp", 'local replacement')
+    [IO.File]::Move("$different/LabLocal/save.tmp", $localEdit, $true)
+    [IO.File]::WriteAllText($peerEdit, 'peer edit')
+    Assert-LabMessage resume 'Paused • Placeholder replaced'
+    Assert-LabMessage release 'Paused • Placeholder replaced'
+    $progress = Invoke-LabMessage progress | ConvertFrom-Json
+    if (!$progress.Blocked -or !$progress.Status.StartsWith('Paused • Placeholder replaced')) { throw 'Missing review' }
+    Stop-LabWorker
+    if ([IO.File]::ReadAllText($localEdit) -cne 'local replacement' -or
+        [IO.File]::ReadAllText($peerEdit) -cne 'peer edit') { throw 'Replacement lost' }
     if ([IO.File]::ReadAllText($edit) -cne 'unsent' -or [IO.File]::ReadAllText($source) -cne ('x' * 65536) -or
         ((Get-Item -LiteralPath $source).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Session retention failure' }
     Invoke-LabInstaller /x '0.0.2'

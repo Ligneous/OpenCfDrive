@@ -37,6 +37,8 @@ internal sealed class NativeWorker : IAsyncDisposable
     private bool _reviewed;
     private bool _scanned;
     private volatile bool _healthy;
+    private const string Replaced = "Paused • Placeholder replaced. Keep both copies and review history.";
+    private volatile bool _replaced;
     private readonly SemaphoreSlim _gate = new(1);
     private string Scope => _inventory.Binding;
     private const string Label = "Koofr Native Lab";
@@ -91,9 +93,20 @@ internal sealed class NativeWorker : IAsyncDisposable
                 !(await _inventory.ListAsync("", token)).Complete) throw new IOException();
             _healthy = true;
             if (_reviewed && _sync != null) await _sync.Run(token);
+            _replaced = false;
+        }
+        catch (ContinuousFiles.PlaceholderReplacedException)
+        {
+            _healthy = false;
+            if (!_replaced)
+                _store.RecordActivity(Guid.NewGuid().ToString("N"), Label, Scope, ActivityKind.Pause,
+                    ActivityState.Blocked, "catalog", reason: Replaced);
+            _replaced = true;
+            throw;
         }
         catch
         {
+            _replaced = false;
             _healthy = false;
             _store.RecordActivity(Guid.NewGuid().ToString("N"), Label, Scope, ActivityKind.Pause,
                 ActivityState.Blocked, "catalog", reason: "Native verification stopped");
@@ -157,6 +170,7 @@ internal sealed class NativeWorker : IAsyncDisposable
         if (command == "progress")
         {
             var snapshot = _paused ? new DesktopProgress("Paused by you", Paused: true)
+                : _replaced ? new DesktopProgress(Replaced, Blocked: true)
                 : !_healthy ? new DesktopProgress("Checking • Review required if this persists", Blocked: true)
                 : _sync?.Progress ?? new DesktopProgress("Ready • Review samples first");
             return System.Text.Json.JsonSerializer.Serialize(snapshot);
@@ -177,14 +191,18 @@ internal sealed class NativeWorker : IAsyncDisposable
             finally { _gate.Release(); }
             command = "start";
         }
-        if (command == "start") await _scheduler.SyncNowAsync();
+        if (command == "start")
+        {
+            try { await _scheduler.SyncNowAsync(); }
+            catch (ContinuousFiles.PlaceholderReplacedException) { return Replaced; }
+        }
         await _gate.WaitAsync(token);
         try
         {
             if (!_store.StillCurrent(_store.ExpectedGeneration) || _store.PendingHold() != null)
                 return "Paused • Independent review required";
             if (_pair.Paused) return "Paused by you • History and queued files retained";
-            if (!_healthy) return "Paused • Independent review required";
+            if (!_healthy) return _replaced ? Replaced : "Paused • Independent review required";
             switch (command)
             {
                 case "pause":
