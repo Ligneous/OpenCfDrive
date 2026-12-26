@@ -36,6 +36,36 @@ public sealed class ContinuousTests : IDisposable
     }
 
     [Fact]
+    public void PartialRangeIsNotAFinishedDownloadAndSurvivesReopen()
+    {
+        var store = Open();
+        const string key = "original";
+        var path = Path.Combine(Local, key);
+        var stamp = DateTimeOffset.UtcNow;
+        store.UpsertFile(key, path, key, 42, true, false, 65536, stamp, true, 65536, stamp.UtcDateTime, "digest");
+        var scope = store.GetBinding();
+        var row = store.GetByRemotePath(key)!;
+        store.ObserveLabResidency(row, scope, 0, false, 61440);
+        store.ObserveLabResidency(row, scope, 4096, false);
+        Assert.False(store.GetByRemotePath(key)!.IsHydrated);
+        Assert.Equal(61440, Assert.Single(store.Activities(kind: ActivityKind.Release)).Released);
+        Assert.Equal(ActivityState.Running, Assert.Single(store.Activities(kind: ActivityKind.Download)).State);
+        var reopened = Open();
+        Assert.Throws<InvalidOperationException>(() => reopened.ObserveLabResidency(row, "other", 61440, true));
+        Assert.False(reopened.GetByRemotePath(key)!.IsHydrated);
+        reopened.ObserveLabResidency(row, scope, 61440, true);
+        Assert.True(reopened.GetByRemotePath(key)!.IsHydrated);
+        var completed = Assert.Single(reopened.Activities(kind: ActivityKind.Download, latestOnly: true));
+        Assert.Equal(ActivityState.Succeeded, completed.State);
+        Assert.Equal(65536, completed.Transferred);
+        Assert.Equal(2, reopened.Activities(operation: completed).Count);
+        reopened.ObserveLabResidency(row, scope, 0, false, 0);
+        Assert.Null(reopened.Activities(kind: ActivityKind.Release).First().Released);
+        reopened.ObserveLabResidency(row, scope, 65536, true);
+        Assert.Equal(2, reopened.Activities(kind: ActivityKind.Download, latestOnly: true).Count);
+    }
+
+    [Fact]
     public async Task WorkerWatchesBothSidesOnlyAfterReviewAndHonorsDurablePause()
     {
         async Task Approve(NativeWorker worker)

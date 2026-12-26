@@ -170,6 +170,18 @@ internal sealed class ContinuousSync : IDisposable
             var a = left.GetValueOrDefault(path);
             var b = right.GetValueOrDefault(path);
             var old = baseline.GetValueOrDefault(path);
+            if (a?.Hash == Node.Deferred)
+            {
+                // Do not accept new baseline bytes, settle a queued change
+                // or treat the released file as missing. Other files can run.
+                if (_admitted?.Contains(path) != true || old == null ||
+                    db.Queue.Keys.Any(proof => JsonSerializer.Deserialize<Change>(proof) is not { } queued ||
+                        queued.Path == path || queued.To == path)) throw new IOException();
+                if (b != old.Remote)
+                    conflicts.Add(new(Digest(JsonSerializer.Serialize(new { path, a, b, old })), Backend,
+                        _scope, ActivityKind.Conflict, path, null, null, 0, "adopted"));
+                continue;
+            }
             if (a == old?.Local && b == old?.Remote) continue;
             if (a == null && b == null) { matched.Add(path, null); continue; }
             if (a != null && b != null && a.SameBytes(b))

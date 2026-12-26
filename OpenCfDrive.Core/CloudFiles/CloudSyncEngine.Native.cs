@@ -138,12 +138,7 @@ internal sealed class NativeAdmission
             new CloudPlaceholderService().QueryState(row.LocalPath) is not
                 { Exists: true, IsPlaceholder: true, Partial: false } state || state.FileId != row.FileId ||
             (Initial && !state.InSync)) throw new IOException();
-        var identity = CloudPlaceholderService.BuildFileIdentity(key);
-        var info = new byte[8192];
-        if (CfGetPlaceholderInfo(held, 0, info, (uint)info.Length, out var count) < 0 ||
-            count < 28 + identity.Length || BitConverter.ToInt64(info, 8) != row.FileId ||
-            BitConverter.ToInt32(info, 24) != identity.Length ||
-            !info.AsSpan(28, identity.Length).SequenceEqual(identity)) throw new IOException();
+        CheckIdentity(held, row.FileId, key);
         var file = File.OpenHandle(row.LocalPath, FileMode.Open, FileAccess.Read, FileShare.Read);
         try
         {
@@ -153,10 +148,33 @@ internal sealed class NativeAdmission
         catch { file.Dispose(); throw; }
     }
 
+    internal static void CheckIdentity(SafeFileHandle held, long fileId, string key)
+    {
+        var identity = CloudPlaceholderService.BuildFileIdentity(key);
+        var info = new byte[8192];
+        if (CfGetPlaceholderInfo(held, 0, info, (uint)info.Length, out var count) < 0 ||
+            count < 28 + identity.Length || BitConverter.ToInt64(info, 8) != fileId ||
+            BitConverter.ToInt32(info, 24) != identity.Length ||
+            !info.AsSpan(28, identity.Length).SequenceEqual(identity)) throw new IOException();
+    }
+
     internal async Task<Node> ReadResident(string key, CancellationToken token)
     {
-        using var handle = LockResident(key);
         var row = _rows[key];
+        // Do not let the scan recall bytes on behalf of the user. This is
+        // presence evidence only, never a content match or a transfer source.
+        if (!Initial && new CloudPlaceholderService().QueryState(row.LocalPath) is
+            { IsPlaceholder: true, Partial: true, InSync: true } state && state.FileId == row.FileId)
+        {
+            using var held = LocalInventory.Open(row.LocalPath, false);
+            CheckIdentity(held, row.FileId, key);
+            var metadata = LocalInventory.InspectOffline(held, row.FileId);
+            var current = _store.GetByRemotePath(key);
+            if (current == null || current.FileId != row.FileId || current.Size != metadata.Size ||
+                current.LocalWriteUtc?.ToFileTimeUtc() != metadata.WriteTime) throw new IOException();
+            return new Node(metadata, Node.Deferred);
+        }
+        using var handle = LockResident(key);
         var stamp = LocalInventory.InspectResident(handle, row.FileId);
         using var file = new FileStream(handle, FileAccess.Read);
         var hash = "sha256:" + Convert.ToHexStringLower(await SHA256.HashDataAsync(file, token));

@@ -44,6 +44,30 @@ public sealed class NativeEpochTests
     }
 
     [Fact]
+    public async Task IdleIncludesReceiptAndResetsForTheNextLease()
+    {
+        using var epoch = new NativeEpoch(new Delayed());
+        var binding = epoch.Capture();
+        for (var i = 0; i < 2; ++i)
+        {
+            using var callback = binding.Enter();
+            var receipt = false;
+            var idle = binding.WaitForIdle(default);
+            using (binding.Enter()) Assert.False(idle.IsCompleted);
+            Assert.False(idle.IsCompleted);
+            using var cancelled = new CancellationTokenSource();
+            cancelled.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => binding.WaitForIdle(cancelled.Token));
+            binding.Deliver(() => receipt = true);
+            callback.Dispose();
+            await idle;
+            Assert.True(receipt);
+        }
+        await epoch.DrainAsync(default);
+        Assert.Throws<IOException>(() => { _ = binding.WaitForIdle(default); });
+    }
+
+    [Fact]
     public async Task DrainingWaitsForEveryCallbackAndRetiredGenerationsStayClosed()
     {
         using var epoch = new NativeEpoch(new Delayed());
