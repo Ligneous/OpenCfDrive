@@ -32,10 +32,13 @@ internal sealed class ContinuousSync : IDisposable
     }
 
     private readonly SqliteMetadataStore _store;
-    internal static void ReviewUnsentCreate(SqliteMetadataStore store, string scope, Node local)
+    internal static void ReviewCreate(SqliteMetadataStore store, string scope, Node local, Node? observed)
     {
         var proof = JsonSerializer.Serialize(new Change("note.txt", true, local, null));
-        store.ObserveUnsentLabCreate(scope, proof, Digest(proof));
+        if (observed == null) store.ObserveUnsentLabCreate(scope, proof, Digest(proof));
+        else if (observed.SameBytes(local)) store.ObserveCreatedLabFile(scope, proof, Digest(proof),
+            JsonSerializer.Serialize(new Pair(local, observed)));
+        else throw new IOException();
     }
     private readonly string _scope;
     private readonly ContinuousFiles _files;

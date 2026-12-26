@@ -47,17 +47,18 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
     // A dedicated review action, never invoked by startup or a file event.
     // Step four cannot be observed while either journal has a reservation
     // for create. The broker cannot send before writing both reservations.
-    internal async Task ReviewBeforeDispatch(LabRoot.Resume resume, CancellationToken token)
+    internal async Task ReviewCreate(LabRoot.Resume resume, bool sent, CancellationToken token)
     {
         Require(store.StillCurrent(resume.Generation) && store.GetConfig("AdoptionActivated") != "" &&
             CloudPlaceholderService.RootIdentity(NativeWorker.LocalPath) == resume.Plan.RootId &&
             SyncRootRegistrar.RegistrationMatches(NativeWorker.LocalPath, resume.Root, resume.Provider));
         using var owner = SqliteMetadataStore.OwnRoot(NativeWorker.LocalPath);
         using var lease = store.AcquireAdoption();
-        await Bind(true, token);
+        var observation = await Call(sent ? "read-note22" : "observe22", token);
+        Require(observation.Step == (sent ? 5 : 4));
         using var remote = new LocalInventory(NativeWorker.RemotePath, null);
         const string key = "note.txt";
-        Require(!remote.Children("", token).Any(f => f.Path.Equals(key, StringComparison.OrdinalIgnoreCase)));
+        Require(remote.Children("", token).Count(f => f.Path.Equals(key, StringComparison.OrdinalIgnoreCase)) == (sent ? 1 : 0));
         var path = Path.Combine(NativeWorker.LocalPath, key);
         using var held = LocalInventory.Open(path, false);
         var stamp = LocalInventory.Inspect(held, false);
@@ -65,7 +66,17 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
         Require(stamp.Size == expected.Length && File.ReadAllBytes(path).SequenceEqual(expected));
         using var pin = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         Require(LocalInventory.Inspect(pin.SafeFileHandle, false) == stamp && remote.Unchanged());
-        ContinuousSync.ReviewUnsentCreate(store, SessionScope, new(stamp, Digest(expected)));
+        using var peer = sent ? LocalInventory.Open(Path.Combine(NativeWorker.RemotePath, key), false) : null;
+        ContinuousFiles.Node? checkedNode = null;
+        if (peer != null)
+        {
+            var other = LocalInventory.Inspect(peer, false);
+            Require(other.Size == expected.Length && observation.Data != null && observation.Data.SequenceEqual(expected) &&
+                File.ReadAllBytes(Path.Combine(NativeWorker.RemotePath, key)).SequenceEqual(expected));
+            checkedNode = new(other, Digest(expected));
+        }
+        token.ThrowIfCancellationRequested();
+        ContinuousSync.ReviewCreate(store, SessionScope, new(stamp, Digest(expected)), checkedNode);
     }
 
     private async Task<Evidence> Call(string command, CancellationToken token)
