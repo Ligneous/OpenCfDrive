@@ -32,6 +32,11 @@ internal sealed class ContinuousSync : IDisposable
     }
 
     private readonly SqliteMetadataStore _store;
+    internal static void ReviewUnsentCreate(SqliteMetadataStore store, string scope, Node local)
+    {
+        var proof = JsonSerializer.Serialize(new Change("note.txt", true, local, null));
+        store.ObserveUnsentLabCreate(scope, proof, Digest(proof));
+    }
     private readonly string _scope;
     private readonly ContinuousFiles _files;
     private readonly List<FileSystemWatcher> _watch = [];
@@ -158,6 +163,8 @@ internal sealed class ContinuousSync : IDisposable
         var left = await _files.Snapshot(_files.Local, token);
         var right = await _files.Snapshot(_files.Remote, token);
         Session?.CheckProjection(right);
+        if (Session != null && right.ContainsKey("arrival.txt") &&
+            (!left.ContainsKey("arrival.txt") || _admitted?.Contains("arrival.txt") != true)) throw new IOException();
         if (EditWriter != null && (_admitted != null || left.Count != 1 || right.Count != 1 ||
             !left.ContainsKey("original") || !right.ContainsKey("original"))) throw new IOException();
         _admitted?.ValidateInitial(left, right);
@@ -179,6 +186,12 @@ internal sealed class ContinuousSync : IDisposable
             var old = baseline.GetValueOrDefault(path);
             if (a?.Hash == Node.Deferred)
             {
+                if (Session != null && path == "arrival.txt" && old == null &&
+                    _admitted?.Contains(path) == true && b != null && a.Size == b.Size && db.Queue.Count == 0)
+                {
+                    matched.Add(path, JsonSerializer.Serialize(new Pair(a, b)));
+                    continue;
+                }
                 // Do not accept new baseline bytes, settle a queued change
                 // or treat the released file as missing. Other files can run.
                 if (_admitted?.Contains(path) != true || old == null ||

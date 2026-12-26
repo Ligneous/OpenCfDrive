@@ -136,6 +136,14 @@ internal sealed class NativeWorker : IAsyncDisposable
         }
         if (_resume != null && !_reviewed)
         {
+#if LIVE_LAB
+            if (command == "review-unsent" && _session?.Saved == true)
+            {
+                _session.Verify(_store);
+                await _lab.Live.ReviewBeforeDispatch(_resume, token);
+                return "Reviewed • Broker proved no dispatch";
+            }
+#endif
             if (command != "reconnect") throw new IOException();
             _session?.Verify(_store);
 #if LIVE_LAB

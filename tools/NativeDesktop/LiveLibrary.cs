@@ -39,6 +39,34 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
     });
     private static void Require(bool ok) { if (!ok) throw new IOException(); }
     private static int Count(int step) => step < 5 ? 3 : step < 7 ? 4 : 5;
+    internal bool HasArrival => _observed is { Step: >= 7 };
+
+    private string SessionScope => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+        catalog.Binding + "/" + store.GetConfig("desktop-roots"))));
+
+    // A dedicated review action, never invoked by startup or a file event.
+    // Step four cannot be observed while either journal has a reservation
+    // for create. The broker cannot send before writing both reservations.
+    internal async Task ReviewBeforeDispatch(LabRoot.Resume resume, CancellationToken token)
+    {
+        Require(store.StillCurrent(resume.Generation) && store.GetConfig("AdoptionActivated") != "" &&
+            CloudPlaceholderService.RootIdentity(NativeWorker.LocalPath) == resume.Plan.RootId &&
+            SyncRootRegistrar.RegistrationMatches(NativeWorker.LocalPath, resume.Root, resume.Provider));
+        using var owner = SqliteMetadataStore.OwnRoot(NativeWorker.LocalPath);
+        using var lease = store.AcquireAdoption();
+        await Bind(true, token);
+        using var remote = new LocalInventory(NativeWorker.RemotePath, null);
+        const string key = "note.txt";
+        Require(!remote.Children("", token).Any(f => f.Path.Equals(key, StringComparison.OrdinalIgnoreCase)));
+        var path = Path.Combine(NativeWorker.LocalPath, key);
+        using var held = LocalInventory.Open(path, false);
+        var stamp = LocalInventory.Inspect(held, false);
+        var expected = Bytes(key, 5);
+        Require(stamp.Size == expected.Length && File.ReadAllBytes(path).SequenceEqual(expected));
+        using var pin = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        Require(LocalInventory.Inspect(pin.SafeFileHandle, false) == stamp && remote.Unchanged());
+        ContinuousSync.ReviewUnsentCreate(store, SessionScope, new(stamp, Digest(expected)));
+    }
 
     private async Task<Evidence> Call(string command, CancellationToken token)
     {
@@ -106,7 +134,9 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
         {
             Require(view.Step == prior.Step + 1 && view.Step >= 7);
             var key = view.Step switch { 7 => "arrival.txt", 8 => "original", _ => "note.txt" };
-            var bytes = await Fetch(key, view, token);
+            // The shadow index for an online-only arrival uses the closed
+            // fixture's known fingerprint. Only FETCH_DATA receives bytes.
+            var bytes = view.Step == 7 ? Bytes(key, 7) : await Fetch(key, view, token);
             using var directory = new LocalInventory(NativeWorker.RemotePath, null);
             var path = Path.Combine(NativeWorker.RemotePath, key);
             if (view.Step != 7)
@@ -128,6 +158,8 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
                     DateTimeOffset.FromUnixTimeMilliseconds(view.Times[Array.IndexOf(Keys,key)]).UtcDateTime);
             }
             _observed = view;
+            if (key == "arrival.txt")
+                root.AcceptArrival(bytes, DateTimeOffset.FromUnixTimeMilliseconds(view.Times[4]));
             if (key == "original")
                 Require((await root.ReviewRemote(token)).StartsWith("Updated", StringComparison.Ordinal));
         }
@@ -179,7 +211,8 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
     public async Task<MutationReceipt> ExecuteAsync(Mutation plan, Stream? body, IProgress<long>? progress, CancellationToken token)
     {
         var step = _observed?.Step ?? 0;
-        Require(plan.Identity == catalog.Backend.Identity && plan.Source == plan.Target &&
+        Require(plan.Identity == (catalog.Backend.Identity with { ScopeDigest = SessionScope }) &&
+            plan.Identity.VerifiedAccount && plan.Source == plan.Target &&
             plan.Kind == (step == 4 ? MutationKind.CreateFile : MutationKind.ReplaceFile) &&
             Allows(plan.Source, true, plan.BodySha256, plan.Expected?.Hash) && body is MemoryStream stream &&
             stream.ToArray().SequenceEqual(Bytes(plan.Source, step+1)) && plan.BodyLength == stream.Length);
