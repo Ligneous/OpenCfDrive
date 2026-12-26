@@ -58,6 +58,7 @@
   </ItemGroup>
   <PropertyGroup Condition="'$(LiveLab)' == 'true' and '$(CfLab)' == 'true'">
     <DefineConstants>$(DefineConstants);LIVE_LAB</DefineConstants>
+    <DefineConstants Condition="'$(ReadOnlyVisit)' == 'true'">$(DefineConstants);READ_ONLY_VISIT</DefineConstants>
   </PropertyGroup>
   <ItemGroup Condition="'$(LiveLab)' == 'true' and '$(CfLab)' == 'true'">
     <Compile Include="../tools/NativeDesktop/LiveLibrary.cs" />

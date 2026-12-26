@@ -60,7 +60,9 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
     }
     internal string Fetches() => System.Text.Json.JsonSerializer.Serialize(_fetches.ToArray());
     private bool _detach;
-#if LIVE_LAB
+#if READ_ONLY_VISIT
+    private static readonly byte[] Purpose = "OpenCfDrive.LiveReader/22"u8.ToArray();
+#elif LIVE_LAB
     private static readonly byte[] Purpose = "OpenCfDrive.LiveTemporaryRoot/22"u8.ToArray();
 #else
     private static readonly byte[] Purpose = "OpenCfDrive.TemporaryRoot/20"u8.ToArray();
@@ -164,7 +166,11 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
             }
         }
         var (plan, report) = await store.PreviewAdoptionAsync(_root, catalog.Binding, catalog, token);
+#if READ_ONLY_VISIT
+        Require(plan.Excluded == 0 && report.MatchedFiles == 3 && report.ReusableBytes == 98334);
+#else
         Require(plan.Excluded == 0 && report.MatchedFiles == 3 && report.ReusableBytes == 65543);
+#endif
         _plan = plan;
         return $"Matched {report.MatchedFiles} • Excluded 0 • {report.ReusableBytes:N0} bytes";
     }
@@ -536,8 +542,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         using (var data = File.OpenRead(path))
         {
             Require(data.Length == stamp.Size && System.Security.Cryptography.SHA256.HashData(data).SequenceEqual(expected));
-            var initial = key == Original ? _expected : Encoding.UTF8.GetBytes(
-                NativeSample.Payloads().Single(item => item.Name == key).Text);
+            var initial = key == Original ? _expected : OtherSample(key);
             if (data.Length != catalogSize || !_cloud.QueryState(path).InSync ||
                 !System.Security.Cryptography.SHA256.HashData(initial).SequenceEqual(expected))
             {

@@ -10,7 +10,7 @@ public sealed partial class SqliteMetadataStore
         using var db = Open();
         using var cmd = db.CreateCommand();
         cmd.CommandText = "SELECT MIN(Stamp) FROM ActivityEvent";
-        return cmd.ExecuteScalar() is long ms ? DateTimeOffset.FromUnixTimeMilliseconds(ms) : null;
+        return cmd.ExecuteScalar() is long ticks ? new DateTimeOffset(ticks, TimeSpan.Zero) : null;
     }
 
     private static void InitializeActivity(SqliteConnection db)

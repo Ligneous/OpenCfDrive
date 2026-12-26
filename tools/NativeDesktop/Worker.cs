@@ -190,8 +190,15 @@ internal sealed class NativeWorker : IAsyncDisposable
         {
             var snapshot = _paused ? new DesktopProgress("Paused by you", Paused: true)
                 : _replaced ? new DesktopProgress(Replaced, Blocked: true)
+#if LIVE_LAB
+                : _lab.Live.Transfer is { } live ? live
+#endif
                 : !_healthy ? new DesktopProgress("Checking • Review required if this persists", Blocked: true)
                 : _sync?.Progress ?? new DesktopProgress("Ready • Review samples first");
+#if LIVE_LAB
+            if (snapshot.Status == "Watching both lab folders")
+                snapshot = snapshot with { Status = "Watching • Dedicated Koofr lab" };
+#endif
             return System.Text.Json.JsonSerializer.Serialize(snapshot);
         }
         if (command is "pause" or "cancel") _sync?.Cancel();

@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using OpenCfDrive.Core.Backends;
 using OpenCfDrive.Core.CloudFiles;
+using OpenCfDrive.Core.Control;
 using OpenCfDrive.Core.Migration;
 using OpenCfDrive.Core.Models;
 using OpenCfDrive.Core.Storage;
@@ -21,6 +22,7 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
     private readonly SemaphoreSlim _wire = new(1);
     private volatile Evidence? _observed;
     private volatile bool _blocked;
+    internal volatile DesktopProgress? Transfer;
     private long _next;
     private readonly Dictionary<string, byte[]> _cache = new();
     private const string Gate = "C217C9B48E2434BD21EF84A6983F70206DC4545C2F233D2E3168CB4925DB39E6";
@@ -108,6 +110,9 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
 
     private async Task<Evidence> Call(string command, CancellationToken token)
     {
+#if READ_ONLY_VISIT
+        Require(command is "observe22" or "read-original22" or "read-accent22");
+#endif
         await _wire.WaitAsync(token);
         try
         {
@@ -131,6 +136,16 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
             info.Environment.Clear();
             foreach (var k in new[] {"SystemRoot","USERPROFILE","LOCALAPPDATA","ProgramFiles","TEMP","TMP","WINDIR","APPDATA","SystemDrive"})
                 if (Environment.GetEnvironmentVariable(k) is string s) info.Environment[k] = s;
+            var upload = command is "create22" or "save22";
+            if (upload || command.StartsWith("read-", StringComparison.Ordinal))
+            {
+                var name = command switch { "read-original22" => "original", "read-accent22" => "résumé.txt",
+                    "read-arrival22" => "arrival.txt", _ => "note.txt" };
+                var size = Bytes(name, upload ? command == "save22" ? 6 : 5 : _observed?.Step ?? 6).Length;
+                Transfer = new(upload ? "Uploading • Awaiting cloud verification" : "Downloading • Checking cloud version",
+                    name, upload, Size: size, Remaining: 1, RemainingBytes: size, Active: true,
+                    TotalFiles: 1, TotalBytes: size);
+            }
             using var process = Process.Start(info) ?? throw new IOException();
             // A cancelled caller must not kill a dispatched write. The broker
             // has its own deadline and keeps an interrupted reservation.
@@ -145,13 +160,17 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
             return view;
         }
         catch { _blocked = true; throw; }
-        finally { _wire.Release(); }
+        finally { Transfer = null; _wire.Release(); }
     }
 
     internal async Task Bind(bool initial, CancellationToken token)
     {
         var v = await Call("observe22", token);
+#if READ_ONLY_VISIT
+        Require(v.Step == 9);
+#else
         Require(!initial || v.Step == 4);
+#endif
         if (_observed is { } old)
             Require(old.Step == v.Step && old.Times.SequenceEqual(v.Times));
         if (!initial && v.Step == 7 && !HasArrival)
@@ -242,17 +261,25 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
     public void CheckProjection(IReadOnlyDictionary<string, ContinuousFiles.Node> remote)
     {
         var v = _observed ?? throw new IOException();
+#if READ_ONLY_VISIT
+        Require(!_blocked && v.Step == 9 && remote.Count == 3);
+#else
         Require(!_blocked && remote.Count == Count(v.Step));
+#endif
         foreach (var key in Keys.Take(remote.Count))
             Require(remote[key].Hash == Digest(Bytes(key, v.Step)));
     }
 
     public bool Allows(string path, bool upload, string? hash, string? previous)
     {
+#if READ_ONLY_VISIT
+        return false;
+#else
         var step = _observed?.Step ?? 0;
         if (!upload) return path == "arrival.txt" && previous == null && step >= 7 && hash == Digest(Bytes(path, step));
         return path == "note.txt" && step is 4 or 5 && hash == Digest(Bytes(path, step+1)) &&
             previous == (step == 4 ? null : Digest(Bytes(path, step)));
+#endif
     }
 
     public async Task<MutationReceipt> ExecuteAsync(Mutation plan, Stream? body, IProgress<long>? progress, CancellationToken token)

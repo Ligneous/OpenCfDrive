@@ -174,7 +174,11 @@ internal sealed class NativeSettings : Form
         Text = "OpenCfDrive   /   Dedicated cloud lab";
         _remote.Text = "Check cloud";
         Add(Theme.Heading("Koofr Native   /   Live test account", _title));
+#if READ_ONLY_VISIT
+        Add(Theme.Hint("Read-only cloud • Three selected samples. Local edits stay on this PC."));
+#else
         Add(Theme.Hint("Closed sample library. Only the two approved note.txt edits can upload. Keep personal files out."));
+#endif
 #else
         Text = "OpenCfDrive Native CFAPI Lab    /    Settings";
         Add(Theme.Heading("Koofr Native   /   Temporary CFAPI Lab", _title));
@@ -221,7 +225,8 @@ internal sealed class NativeSettings : Form
         var bar = new TableLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, ColumnCount = 2, Margin = Padding.Empty,
             ColumnStyles = { new ColumnStyle(SizeType.Percent, 100), new ColumnStyle(SizeType.AutoSize) } };
         bar.Controls.Add(Theme.Heading("Recent activity", _heading));
-        bar.Controls.Add(Theme.ButtonRow(history, hide));
+        var panel = Theme.Button("Sync panel");
+        bar.Controls.Add(Theme.ButtonRow(panel, history, hide));
         Add(bar);
         _recent.MinimumSize = new Size(0, Font.Height * 6);
         _recent.BorderStyle = BorderStyle.None;
@@ -244,6 +249,7 @@ internal sealed class NativeSettings : Form
             else if (op == "review") History(review: true);
             else Run(op);
         }, entry => History(entry));
+        panel.Click += (_, _) => _panel.Toggle(Cursor.Position);
         _tray = new NotifyIcon { Text = "OpenCfDrive Native Lab", Icon = _icons.For(DriveIndicator.Paused),
             ContextMenuStrip = new ContextMenuStrip(), Visible = startWorker };
         _tray.MouseClick += (_, e) =>
@@ -400,7 +406,11 @@ internal sealed class NativeSettings : Form
             blocked ? "Keep both copies. Use Review issues in the tray menu before continuing." :
             !on ? "Start the worker to review the sample catalog." :
             IsPaused ? "Pending items are retained. Resume to continue." :
+#if LIVE_LAB
+            _reviewed ? "Local changes are monitored. Check cloud for a fresh, budgeted inventory." :
+#else
             _reviewed ? "Changes in the two lab folders are monitored automatically." :
+#endif
             _scanned ? "Review the matched originals before starting the lab." : "Scan the generated catalog to begin.";
         _panel.Display(message, _rows, on, _busy, p, _reviewed);
     }
@@ -681,7 +691,11 @@ internal sealed class NativePlan : Form
 #if PORTABLE_CFAPI
         body.Controls.Add(Theme.Text("Register a temporary Windows sync root and convert these three generated files in place. A normal exit ends the session unless you select Keep on exit. Files stay on disk."));
 #if LIVE_LAB
+#if READ_ONLY_VISIT
+        body.Controls.Add(Theme.Text("Read-only visit. Two remote items are outside this selection. Changes stay local. Keep personal data outside the lab."));
+#else
         body.Controls.Add(Theme.Text("Connect the dedicated test account. The broker only accepts note.txt containing first-sync and then second-sync. No other writes."));
+#endif
 #else
         body.Controls.Add(Theme.Text("Changes in LabLocal and LabRemote on this PC can affect both folders. Only use synthetic files."));
 #endif

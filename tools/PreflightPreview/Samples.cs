@@ -184,7 +184,11 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
     internal string Binding => _backend.Identity.ScopeDigest;
     internal NativeKoofrBackend Backend => _backend;
     internal static (string Name, string Text)[] Payloads() =>
+#if READ_ONLY_VISIT
+        [("empty", ""), ("original", new string('v', 98327)), ("résumé.txt", "example")];
+#else
         [("empty", ""), ("original", new string('x', 65536)), ("résumé.txt", "example")];
+#endif
 
     internal NativeSample(NativeKoofrBackend? backend = null) =>
         _backend = backend ?? new(new Offline(), new Uri("https://127.0.0.1/"),
