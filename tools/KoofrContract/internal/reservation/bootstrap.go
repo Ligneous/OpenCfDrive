@@ -11,7 +11,7 @@ import (
 
 // These first three steps are deliberately separate from the conditional
 // mutation API. No caller chooses a destination or supplies an upload stream.
-// Only a test binary supplies a transport.
+// The dedicated writelab build supplies a fixed transport after admission.
 type bootstrapGrant struct {
 	Scope                 scope
 	Previous, Nonce, Body Digest
