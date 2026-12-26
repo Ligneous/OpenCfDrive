@@ -33,6 +33,8 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
     private readonly Dictionary<Entry, byte[]> _cache = [];
     private long _next;
     private int _interval = 90;
+    private Reply? _startup;
+    private long _startupUntil;
     private volatile bool _blocked;
     internal volatile DesktopProgress? Transfer;
     private string Scope => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
@@ -53,9 +55,9 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
             Require(LocalInventory.Inspect(stream.SafeFileHandle, false) == item.Snapshot);
             var data = new byte[stream.Length];
             stream.ReadExactly(data);
-            selection.Add((item.Path, new UTF8Encoding(false, true).GetString(data)));
+            selection.Add((item.Path, Convert.ToBase64String(data)));
         }
-        Require(selection.Count > 0 && inventory.Unchanged());
+        Require(selection.Count > 0 && inventory.Unchanged() && selection.Sum(s => (long)s.Text.Length) <= 24 << 20);
         return selection.OrderByDescending(x => x.Text.Length).ThenBy(x => x.Name, StringComparer.Ordinal).ToArray();
     }
 
@@ -201,18 +203,33 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
         _interval = idle ? Math.Min(1800, _interval * 2) : 90;
         _next = r.Remaining < 140 ? long.MaxValue : Environment.TickCount64 + 1000L * _interval;
     }
-    internal void Invalidate() => _next = 0;
+    internal void Invalidate()
+    {
+        _startup = null;
+        _next = 0;
+    }
     internal async Task Bind(bool initial, CancellationToken token)
     {
         var result = await Call("list", token);
         var members = result.Members;
         foreach (var (name, text) in Seeds)
-            Require(members[name].Hash == Digest(Encoding.UTF8.GetBytes(text)));
+            Require(members[name].Hash == Digest(NativeSample.Body(text)));
         Require(_seen.Count == 0 || Matches(_seen, members));
+        NativeSample.Selection = Seeds.Select(seed =>
+        {
+            var observed = members[seed.Name];
+            return new CloudItem { Path = observed.Path, Name = observed.Path, Size = observed.Size,
+                ModifiedTime = observed.Time, Hash = "md5:" + observed.MD5 };
+        }).ToArray();
         _seen = members;
         NativeSample.ObservedTime = name => members[name].Time;
         Schedule(result, false);
-        if (initial && members.Count > Seeds.Length || !initial) Invalidate();
+        if (members.Count > Seeds.Length || !initial)
+        {
+            _next = 0;
+            _startupUntil = Environment.TickCount64 + 5000;
+            _startup = result;
+        }
     }
 
     public string? OnlinePath => store.GetConfig("library-arrival") is { Length: > 0 } path ? path : null;
@@ -281,7 +298,10 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
         var previous = store.GetConfig("library-snapshot");
         var before = previous == "" ? Seeds.ToDictionary(x => x.Name, x => _seen[x.Name]) :
             JsonSerializer.Deserialize<Dictionary<string, Entry>>(previous) ?? throw new IOException();
-        var result = await Call("list", token);
+        // Reuse the just-completed connection inventory once for discovery.
+        // Mutations still perform a fresh independent precondition check.
+        var first = Interlocked.Exchange(ref _startup, null);
+        var result = first != null && Environment.TickCount64 <= _startupUntil ? first : await Call("list", token);
         var rows = result.Members;
         Require(before.Keys.All(rows.ContainsKey));
         if (Matches(rows, before))
@@ -355,6 +375,9 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
             path.EndsWith(".bin", StringComparison.OrdinalIgnoreCase) || path == OnlinePath || Seeds.Any(x => x.Name == path)) return false;
         var current = _seen.GetValueOrDefault(path);
         if (!upload) return current != null && hash == current.Hash;
+        // Legacy objects and the workspace itself consume eleven slots.
+        // The gate independently enforces every cumulative counter.
+        if (current == null && _seen.Count + _restricted.Count >= 9) return false;
         return current == null ? previous == null : !current.Dir && hash != null && current.Hash == previous;
     }
 

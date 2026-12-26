@@ -13,6 +13,43 @@ import (
 
 type libraryTransport func(*http.Request) (*http.Response, error)
 
+func TestBodyMeterAndSnapshot(t *testing.T) {
+	var last int
+	r := &trafficReader{r: strings.NewReader("headPAYLOADtail"), send: true, offset: 4, limit: 7, report: func(sent bool, n int) {
+		if !sent || n <= last || n > 7 {
+			t.Fatal("counted envelope or duplicate")
+		}
+		last = n
+	}}
+	for buf := make([]byte, 3); ; {
+		_, err := r.Read(buf)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if last != 7 {
+		t.Fatal("short")
+	}
+	data := []byte{0, 255, 132}
+	q := LibraryRequest{ID: strings.Repeat("e", 32), Kind: "create", Path: "test/a/item", SHA256: Hash(data), Data: data}
+	catalog := Catalog{"test": {Dir: true}, "test/a": {Dir: true}}
+	if !q.Validate(catalog, true) {
+		t.Fatal("nested upload")
+	}
+	q.Data[0]++
+	if q.Validate(catalog, true) {
+		t.Fatal("changed snapshot")
+	}
+	q.Data[0]--
+	catalog["test/a/item"] = q.Target()
+	if q.Validate(catalog, true) {
+		t.Fatal("create collision")
+	}
+}
+
 func (f libraryTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestLibraryPathsAndConditions(t *testing.T) {

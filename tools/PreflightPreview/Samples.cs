@@ -176,6 +176,13 @@ internal sealed class KoofrSample : IKoofrMetadata, IRemoteInventory
 // The native backend itself continues to expose observational listings.
 internal sealed class NativeSample : IRemoteInventory, IDisposable
 {
+    internal static byte[] Body(string text) =>
+#if LIBRARY_LAB
+        Convert.FromBase64String(text);
+    internal static CloudItem[]? Selection;
+#else
+        Encoding.UTF8.GetBytes(text);
+#endif
     internal static string Primary =>
 #if LIBRARY_LAB
         Payloads()[0].Name;
@@ -205,6 +212,14 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
     public async Task<InventoryListing> ListAsync(string directory, CancellationToken token)
     {
         if (directory != "") throw new IOException();
+#if LIBRARY_LAB
+        if (Selection is { } bound)
+        {
+            token.ThrowIfCancellationRequested();
+            // Complete only for the explicitly reviewed, closed subset.
+            return new(bound, true);
+        }
+#endif
         var expected = Payloads();
         var keys = expected.Select(p => p.Name).ToArray();
         var result = await _backend.ProbeAsync("", keys, token);
@@ -212,7 +227,7 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
             throw new IOException();
         foreach (var (name, text) in expected)
         {
-            var data = Encoding.UTF8.GetBytes(text);
+            var data = Body(text);
             var match = result.Observed.Items.Single(i => i.Path == name);
             if (match.IsDirectory || match.Name != name || match.Size != data.Length ||
                 match.ModifiedTime != ObservedTime(name) ||
@@ -224,7 +239,7 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
     internal async Task CheckRangeAsync(CancellationToken token)
     {
         var path = Primary;
-        var bytes = Encoding.UTF8.GetBytes(Payloads().Single(p => p.Name == path).Text);
+        var bytes = Body(Payloads().Single(p => p.Name == path).Text);
         var item = await _backend.StatAsync(path, token);
         if (item.Size != bytes.Length || item.ModifiedTime != ObservedTime(path) ||
             item.Hash != "md5:" + Convert.ToHexStringLower(MD5.HashData(bytes))) throw new IOException();
@@ -246,7 +261,7 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
         private readonly Dictionary<string, (byte[] Body, string Md5)> _payloads = Payloads().ToDictionary(
             p => p.Name, p =>
             {
-                var bytes = Encoding.UTF8.GetBytes(p.Name == Primary ? replacement ?? p.Text : p.Text);
+                var bytes = p.Name == Primary && replacement != null ? Encoding.UTF8.GetBytes(replacement) : Body(p.Text);
                 return (bytes, Convert.ToHexStringLower(MD5.HashData(bytes)));
             });
 

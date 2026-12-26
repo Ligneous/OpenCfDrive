@@ -175,7 +175,7 @@ internal sealed class NativeSettings : Form
         _remote.Text = "Check cloud";
         Add(Theme.Heading("Koofr Native   /   Live test account", _title));
 #if LIBRARY_LAB
-        Add(Theme.Hint("Test files only • New files and edits upload automatically. Deletes and moves require review."));
+        Add(Theme.Hint("Test data only • New documents and edits upload automatically. Keep private files out."));
 #elif READ_ONLY_VISIT
         Add(Theme.Hint("Read-only cloud • Three selected samples. Local edits stay on this PC."));
 #else
@@ -208,7 +208,7 @@ internal sealed class NativeSettings : Form
 #if PORTABLE_CFAPI
         Add(Theme.ButtonRow(_pause, _cancel, _power, _session, _diagnostics));
         _release.Items.Add("Free space on " + PreflightPreview.NativeSample.Primary, null, (_, _) => Run("release"));
-        _release.Items.Add("Free space on both samples", null, (_, _) => Run("free-samples"));
+        _release.Items.Add("Free space on matched files", null, (_, _) => Run("free-samples"));
         _free.Click += (_, _) => _release.Show(_free, new Point(0, _free.Height));
         _session.Click += (_, _) =>
         {
@@ -682,7 +682,7 @@ internal sealed class NativePlan : Form
         foreach (var row in PreflightPreview.NativeSample.Payloads())
         {
             files.Controls.Add(Theme.Text(row.Name));
-            var bytes = Theme.Text($"{Encoding.UTF8.GetByteCount(row.Text):N0} B");
+            var bytes = Theme.Text($"{PreflightPreview.NativeSample.Body(row.Text).Length:N0} B");
             bytes.Margin = new(20, 3, 20, 3);
             bytes.TextAlign = ContentAlignment.MiddleRight;
             files.Controls.Add(bytes);

@@ -4,6 +4,8 @@ The fork retains general cloud support. Work proceeds in order of data risk. See
 
 ## Baseline
 
+The [bounded Native library](docs/custom/native.md#bounded-library) uses the shared worker, adoption journal and CFAPI callbacks for an enrolled test tree. Local document changes and nested creates, independently observed remote updates, online arrivals and operation history are under integration. Next prioritize multi-object placeholder revision changes, incremental receipt recovery and a user-selected adoption scope. Keep production activation, unverified deletion and remote moves closed. History retention and rewind evidence remain separate.
+
 The v0.7.0 build and guarded test entry point are documented. The fork's [initialization PR](https://github.com/Ligneous/OpenCfDrive/actions/runs/49129402439) and [merged main](https://github.com/Ligneous/OpenCfDrive/actions/runs/49142481927) passed the 17-job matrix. Keep the known high-DPI failures and intermittent theme-switching failures visible in local regression results.
 
 | Priority | Planned work | Acceptance criteria |

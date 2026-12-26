@@ -175,13 +175,13 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
             foreach (var (key, text) in NativeSample.Payloads())
             {
                 using var file = new FileStream(Path.Combine(side, key), FileMode.CreateNew, FileAccess.Write);
-                file.Write(Encoding.UTF8.GetBytes(text));
+                file.Write(NativeSample.Body(text));
             }
         }
         var (plan, report) = await store.PreviewAdoptionAsync(_root, catalog.Binding, catalog, token);
 #if LIBRARY_LAB
         Require(plan.Excluded == 0 && report.MatchedFiles == NativeSample.Payloads().Length &&
-            report.ReusableBytes == NativeSample.Payloads().Sum(p => Encoding.UTF8.GetByteCount(p.Text)));
+            report.ReusableBytes == NativeSample.Payloads().Sum(p => NativeSample.Body(p.Text).Length));
 #elif READ_ONLY_VISIT
         Require(plan.Excluded == 0 && report.MatchedFiles == 3 && report.ReusableBytes == 98334);
 #else
@@ -272,7 +272,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
     private volatile bool _switching;
     private volatile string? _releasing;
     private NativeKoofrBackend? _revision;
-    private byte[] _expected = Encoding.UTF8.GetBytes(NativeSample.Payloads().Single(x => x.Name == Original).Text);
+    private byte[] _expected = NativeSample.Body(NativeSample.Payloads().Single(x => x.Name == Original).Text);
 
     internal async Task<string> ReviewRemote(CancellationToken token)
     {
@@ -390,7 +390,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
 #elif LIVE_LAB
         key == Arrival ? "cloud-created"u8.ToArray() :
 #endif
-        Encoding.UTF8.GetBytes(NativeSample.Payloads().Single(item => item.Name == key && key != Original).Text);
+        NativeSample.Body(NativeSample.Payloads().Single(item => item.Name == key && key != Original).Text);
 
     private async Task<IRangeSource> OtherSource(string key, CancellationToken token)
     {
