@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"example.org/koofrcontract/internal/reservation"
+	"example.org/koofrcontract/internal/writeprobe"
 )
 
 // Separate response grants leave the first 256 slot pairs untouched.
@@ -113,7 +114,8 @@ func (m *meter22) record(n int64) error {
 }
 
 var commands = map[string][2]int{
-	"review22": {0, -1}, "reconcile22": {0, -1},
+	"charge-read22": {0, -1},
+	"review22":      {0, -1}, "reconcile22": {0, -1},
 	"extend22": {0, -1}, "observe22": {0, -1}, "prepare22": {1, -1}, "seed22": {2, -1}, "empty22": {3, -1}, "accent22": {4, -1},
 	"create22": {5, -1}, "save22": {6, -1}, "arrival22": {7, -1}, "revision22": {8, -1}, "conflict22": {9, -1},
 	"read-original22": {0, 0}, "read-accent22": {0, 2}, "read-note22": {0, 3}, "read-arrival22": {0, 4},
@@ -129,7 +131,8 @@ func session(cmd string) error {
 	if e != nil {
 		return candidateDenied
 	}
-	c, dir, e := loadCandidate()
+	offline := cmd == "charge-read22"
+	dir, e := candidateDirectory()
 	if e != nil {
 		return candidateDenied
 	}
@@ -140,12 +143,30 @@ func session(cmd string) error {
 	}
 	raw, e := unseal(cipher)
 	var old pin
-	if e != nil || json.Unmarshal(raw, &old) != nil || old.Root != c.Root || old.Slots < 6 || old.Slots > 32 {
+	if e != nil || json.Unmarshal(raw, &old) != nil || old.Slots < 6 || old.Slots > 32 {
 		return candidateDenied
 	}
 	exe, e := os.Executable()
 	if e != nil {
 		return candidateDenied
+	}
+	reviewer := image.Image
+	var c writeprobe.Config
+	if offline {
+		// This maintenance binary does not open the app password. Check
+		// the enrolled sibling's digest against the sealed amendment below.
+		binary, err := readLabFile(filepath.Join(filepath.Dir(exe), "gate.exe"), 128<<20)
+		if err != nil {
+			return candidateDenied
+		}
+		image.Image = sha256.Sum256(binary)
+		c.Root = old.Root
+	} else {
+		loaded, location, err := loadCandidate()
+		if err != nil || location != dir || old.Root != loaded.Root {
+			return candidateDenied
+		}
+		c = loaded
 	}
 	prior, e := readLabFile(filepath.Join(filepath.Dir(exe), "prior.json"), 4096)
 	active, f := readLabFile(filepath.Join(filepath.Dir(exe), "policy.json"), 4096)
@@ -228,7 +249,7 @@ func session(cmd string) error {
 	meter.parent = digest(grant)
 	runner.Image, runner.Policy, runner.Traffic = grant.Image, grant.Policy, meter.parent
 	runner.Current = image.Image
-	if e = meter.scan(cmd == "review22"); e != nil {
+	if e = meter.scan(cmd == "review22" || offline); e != nil {
 		return candidateDenied
 	}
 	if image.Image != first.Image || image.Policy != first.Policy {
@@ -269,6 +290,9 @@ func session(cmd string) error {
 		}
 		runner.Review = review.Hold
 	}
+	if offline {
+		return meter.chargeMissingRead(dir, image, reviewer, runner.TerminalReceipt)
+	}
 	if cmd == "review22" || meter.pending != 0 || meter.count+44 > 2048 || meter.total+900000 > 64<<20 || meter.content+100000 > 32<<20 {
 		return candidateDenied
 	}
@@ -288,4 +312,42 @@ func session(cmd string) error {
 	}
 	// No account values, path or diagnostic response text cross the pipe.
 	return json.NewEncoder(os.Stdout).Encode(report)
+}
+
+// Append a full charge, never a fabricated receipt. No request is made and
+// no write is settled. A new observation must start with identity checks.
+func (m *meter22) chargeMissingRead(dir string, gate pin, reviewer [32]byte, terminal func() (reservation.Digest, error)) error {
+	if m.pending == 0 || m.parent == [32]byte{} || !m.fits(m.pending) {
+		return candidateDenied
+	}
+	tip, err := terminal()
+	if err != nil || tip == (reservation.Digest{}) {
+		return candidateDenied
+	}
+	note := struct {
+		Gate, Policy, Reviewer, Hold [32]byte
+		Terminal                     reservation.Digest
+		Index, Maximum               int
+	}{gate.Image, gate.Policy, reviewer, m.parent, tip, m.count, m.pending}
+	plain, err := json.Marshal(note)
+	if err != nil {
+		return candidateDenied
+	}
+	file := filepath.Join(dir, fmt.Sprintf("missing-read22-%04d.dpapi", m.count))
+	if prior, err := readLabFile(file, 4096); err == nil {
+		raw, err := unseal(prior)
+		if err != nil || sha256.Sum256(raw) != sha256.Sum256(plain) {
+			return candidateDenied
+		}
+	} else {
+		raw, err := seal(plain)
+		if err != nil || create(file, raw) != nil {
+			return candidateDenied
+		}
+	}
+	if m.append(-2) != nil || !m.consume(m.pending) {
+		return candidateDenied
+	}
+	fmt.Println("unobserved-read-charged")
+	return nil
 }

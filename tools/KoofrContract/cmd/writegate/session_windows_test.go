@@ -2,7 +2,48 @@
 
 package main
 
-import "testing"
+import (
+	"errors"
+	"testing"
+
+	"example.org/koofrcontract/internal/reservation"
+)
+
+func TestUnobservedReadRequiresTerminalReceipt(t *testing.T) {
+	dir := t.TempDir()
+	slots := t.TempDir()
+	fresh := func() *meter22 {
+		return &meter22{dir: slots, parent: digest("bound"), valid: func() bool { return true }}
+	}
+	check := func(m *meter22, final bool) error {
+		return m.chargeMissingRead(dir, pin{Image: digest("gate"), Policy: digest("policy")}, digest("reviewer"), func() (reservation.Digest, error) {
+			if !final {
+				return reservation.Digest{}, errors.New("not terminal")
+			}
+			return digest("complete"), nil
+		})
+	}
+	m := fresh()
+	for _, size := range []int64{16384, 65537} {
+		if m.reserve(size) != nil || fresh().load() == nil {
+			t.Fatal("lost interruption")
+		}
+		m = fresh()
+		if m.scan(true) != nil || check(m, false) == nil || fresh().load() == nil {
+			t.Fatal("unsafe settlement")
+		}
+		if check(m, true) != nil || check(m, true) == nil {
+			t.Fatal("one charge required")
+		}
+		m = fresh()
+		if m.load() != nil {
+			t.Fatal("reopen")
+		}
+	}
+	if m.total != 81921 || m.content != 65537 || m.count != 2 || m.pending != 0 {
+		t.Fatal("incorrect cost")
+	}
+}
 
 func TestAppendedResponseBudget(t *testing.T) {
 	root := t.TempDir()

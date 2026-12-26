@@ -8,6 +8,8 @@ A separate process owns credentials and the fixed TLS routes. The worker sends a
 
 The original allowance remains sealed. A new allowance anchors the previous journal tip and response usage. The new holds precede network I/O and count against the lifetime mutation limits. An interrupted response can consume the full hold without inventing a measured size. Partial journals block further dispatch. Independent readback can settle a known creation only with exact prior evidence and matching bytes. The reviewed recovery branch is specific to the original interrupted transition. Dual local journals cannot detect coordinated rollback.
 
+After the last settled write only, a reviewed maintenance build can account for an interrupted read offline. It checks the enrolled sibling binary, both journal chains and the open response reservation, seals the reason for the charge and appends the full maximum as unknown. This cannot settle a write, assert network success, replenish capacity, or trigger a retry. A subsequent visit still requires fresh account and scope checks.
+
 ## Desktop
 
 A closed set of generated local controls and a checked shadow index feed the existing preflight and scheduler. A remote observation authorizes only its selected known members. The metadata adapter projects verified sample values and observed timestamps. An omitted name cannot authorize deletion. Writes require the queue proof, a managed operation and independent broker readback. Arrival placeholders have a separate activation seal. Small object reads fetch and verify the complete sample before serving a partial range. Cache hits provide the pinned edition, with no promise of instantaneous server freshness. Do not extrapolate this to random access on arbitrary large objects.

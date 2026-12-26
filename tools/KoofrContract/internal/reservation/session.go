@@ -75,6 +75,21 @@ func (x Extension) chain(initialize bool) (broker, int64, error) {
 
 func (x Extension) Initialize() error { _, _, err := x.chain(true); return err }
 
+// TerminalReceipt rejects every state in which a write could still be
+// outstanding or the next transition could mutate the library.
+func (x Extension) TerminalReceipt() (Digest, error) {
+	b, _, err := x.chain(false)
+	if err != nil {
+		return Digest{}, denied
+	}
+	tip, count, err := b.head(Digest{})
+	if err != nil || count != 19 || tip.Pending != (Plan{}) || tip.Settled == (Digest{}) ||
+		!strings.HasPrefix(tip.Outcome, "observed:") {
+		return Digest{}, denied
+	}
+	return hash(tip), nil
+}
+
 func (x Extension) PendingHead() (Digest, error) {
 	b, _, e := x.chain(false)
 	if e != nil {
