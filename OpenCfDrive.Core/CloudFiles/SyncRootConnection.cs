@@ -91,6 +91,9 @@ public sealed class SyncRootConnection : IDisposable
 
     internal long ProgressReports => Interlocked.Read(ref _progressReports);
     internal Action<string, long, bool>? NativeRangeAccepted { get; set; }
+#if ADOPTION_FIXTURE
+    internal Action<long, long, long, long, long>? MeasureFetch { get; set; }
+#endif
 
     /// <summary>A local delete or move out of the drive, reported on the callback thread.</summary>
     /// <param name="remotePath">The item's server path; folders end in '/'.</param>
@@ -351,6 +354,9 @@ public sealed class SyncRootConnection : IDisposable
             }
             _hydratingPaths.AddOrUpdate(guardKey, 1, (_, active) => active + 1);
             DownloadStarted?.Invoke(guardKey);
+#if ADOPTION_FIXTURE
+            long took = 0;
+#endif
 
             try
             {
@@ -361,7 +367,13 @@ public sealed class SyncRootConnection : IDisposable
                     _log?.Invoke($"  optional range {fetch.OptionalFileOffset}+{fetch.OptionalLength} deferred.");
                 }
 
+#if ADOPTION_FIXTURE
+                var start = Stopwatch.GetTimestamp();
+#endif
                 TransferRange(info, remotePath, guardKey, fetch.RequiredFileOffset, fetch.RequiredLength, ref delivered, download?.Hold);
+#if ADOPTION_FIXTURE
+                took = Stopwatch.GetElapsedTime(start).Ticks;
+#endif
             }
             catch (Exception ex)
             {
@@ -377,11 +389,18 @@ public sealed class SyncRootConnection : IDisposable
             if (generation == null) _store.MarkHydrated(remotePath);
             else generation.Deliver(() =>
             {
+#if ADOPTION_FIXTURE
+                var commit = Stopwatch.GetTimestamp();
+#endif
                 // Delivery of a single range does not prove full residency.
                 var state = _placeholders.QueryState(guardKey);
                 if (!state.IsPlaceholder || state.FileId != info.FileId) throw new IOException();
                 if (NativeRangeAccepted is { } accepted) accepted(remotePath, delivered, !state.Partial);
                 else if (!state.Partial) _store.MarkHydrated(remotePath);
+#if ADOPTION_FIXTURE
+                MeasureFetch?.Invoke(fetch.RequiredFileOffset, fetch.RequiredLength, delivered,
+                    took, Stopwatch.GetElapsedTime(commit).Ticks);
+#endif
             });
         }
         catch (Exception ex)

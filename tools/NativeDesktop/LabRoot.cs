@@ -16,6 +16,33 @@ namespace OpenCfDrive.App;
 // directory, account, endpoint or provider selection on this channel.
 internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
 {
+#if LIVE_LAB
+    internal LiveLibrary Live { get; } = new(store, catalog);
+    private NativeAdmission? _admission;
+    private const string Arrival = "arrival.txt";
+    internal void AcceptArrival(byte[] bytes, DateTimeOffset modified)
+    {
+        Verify();
+        Require(_active && _admission != null && bytes.AsSpan().SequenceEqual("cloud-created"u8) &&
+            store.PendingHold() == null && store.GetByRemotePath(Arrival) == null);
+        var path = Path.Combine(_root, Arrival);
+        ContinuousFiles.Absent(path);
+        var created = _cloud.CreatePlaceholders(_root, [new(Arrival, Arrival, bytes.Length, modified, false)]);
+        Require(created.Created == 1 && created.Failed == 0);
+        using var handle = LocalInventory.Open(path, false);
+        var state = _cloud.QueryState(path);
+        Require(state.IsPlaceholder && state.InSync && state.Partial);
+        NativeAdmission.CheckIdentity(handle, state.FileId, Arrival);
+        var stamp = LocalInventory.InspectOffline(handle, state.FileId);
+        Require(stamp.Size == bytes.Length && stamp.WriteTime == modified.UtcDateTime.ToFileTimeUtc());
+        store.UpsertFile(Arrival, path, Arrival, state.FileId, true, false, bytes.Length,
+            modified, true, bytes.Length, modified.UtcDateTime,
+            "md5:" + Convert.ToHexStringLower(System.Security.Cryptography.MD5.HashData(bytes)));
+        var row = store.GetByRemotePath(Arrival) ?? throw new IOException();
+        _admission!.AttachArrival(row, true);
+        store.ObserveLabResidency(row, catalog.Binding, 0, false, 0, arrival: true);
+    }
+#endif
     private Guid _id = Guid.NewGuid(), _provider = Guid.NewGuid();
     private readonly CloudPlaceholderService _cloud = new();
     private readonly string _root = NativeWorker.LocalPath;
@@ -26,8 +53,20 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
     private SyncRootConnection? _connection;
     private NativeEpoch? _reader;
     private bool _registered;
+    private readonly System.Collections.Concurrent.ConcurrentQueue<long[]> _fetches = new();
+    private void Measure(long start, long size, long delivered, long read, long record)
+    {
+        if (_fetches.Count < 4096) _fetches.Enqueue([start, size, delivered, read, record]);
+    }
+    internal string Fetches() => System.Text.Json.JsonSerializer.Serialize(_fetches.ToArray());
     private bool _detach;
+#if READ_ONLY_VISIT
+    private static readonly byte[] Purpose = "OpenCfDrive.LiveReader/22"u8.ToArray();
+#elif LIVE_LAB
+    private static readonly byte[] Purpose = "OpenCfDrive.LiveTemporaryRoot/22"u8.ToArray();
+#else
     private static readonly byte[] Purpose = "OpenCfDrive.TemporaryRoot/20"u8.ToArray();
+#endif
     internal sealed record Resume(string Workspace, string Generation, Guid Root, Guid Provider, AdoptionPlan Plan);
 
     internal string Ticket(bool detach)
@@ -66,8 +105,12 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         _lease = store.AcquireAdoption();
         var target = new HostedVerifier(_root, store.DbPath, _cloud, catalog, _plan, () => { })
             { Scope = catalog.Binding, VerifyTemporaryOwner = Verify };
+        string? arrival = null;
+#if LIVE_LAB
+        if (Live.HasArrival) arrival = Arrival;
+#endif
         var proof = await NativeAdmission.ReviewAsync(store, catalog.Backend, _plan.Approval,
-            target, _lease, _ownership, false, token);
+            target, _lease, _ownership, false, token, arrival);
         var pin = await catalog.Backend.StatAsync(Original, token);
         var row = store.GetByRemotePath(Original) ?? throw new IOException();
         if (row.Hash != pin.Hash)
@@ -86,9 +129,13 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         }
         var source = await (_revision ?? catalog.Backend).BindVersionAsync(pin, token);
         _reader = new NativeEpoch(new RecallWindow(this, source, _expected));
-        _connection = new SyncRootConnection(store, _reader) { NativeRangeAccepted = Accepted };
+        _connection = new SyncRootConnection(store, _reader) { NativeRangeAccepted = Accepted, MeasureFetch = Measure };
         Require(_connection.Connect(_root));
         var sync = CloudSyncEngine.OpenNativeLab(store, catalog.Backend, notify, proof);
+#if LIVE_LAB
+        sync.Session = Live;
+        _admission = proof;
+#endif
         _registered = true;
         _active = true;
         return sync;
@@ -119,7 +166,11 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
             }
         }
         var (plan, report) = await store.PreviewAdoptionAsync(_root, catalog.Binding, catalog, token);
+#if READ_ONLY_VISIT
+        Require(plan.Excluded == 0 && report.MatchedFiles == 3 && report.ReusableBytes == 98334);
+#else
         Require(plan.Excluded == 0 && report.MatchedFiles == 3 && report.ReusableBytes == 65543);
+#endif
         _plan = plan;
         return $"Matched {report.MatchedFiles} • Excluded 0 • {report.ReusableBytes:N0} bytes";
     }
@@ -176,7 +227,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         var pin = await catalog.Backend.StatAsync(Original, token);
         var source = await catalog.Backend.BindVersionAsync(pin, token);
         _reader = new NativeEpoch(new RecallWindow(this, source, _expected));
-        _connection = new SyncRootConnection(store, _reader) { NativeRangeAccepted = Accepted };
+        _connection = new SyncRootConnection(store, _reader) { NativeRangeAccepted = Accepted, MeasureFetch = Measure };
         Require(_connection.Connect(_root));
         var target = new HostedVerifier(_root, store.DbPath, _cloud, catalog, plan, () => { })
             { Scope = catalog.Binding, VerifyTemporaryOwner = Verify };
@@ -187,6 +238,10 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         var proof = await NativeAdmission.ReviewAsync(store, catalog.Backend, plan.Approval,
             target, _lease, _ownership, true, token);
         var sync = CloudSyncEngine.OpenNativeLab(store, catalog.Backend, notify, proof);
+#if LIVE_LAB
+        sync.Session = Live;
+        _admission = proof;
+#endif
         try
         {
             await sync.Run(token);
@@ -260,6 +315,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
                 ActivityState.Succeeded, Original, size: next.Length, transferred: candidate.BytesReceived);
             store.SetConfig(NativeRevision.Pending, "");
             _connection.NativeRangeAccepted = Accepted;
+            _connection.MeasureFetch = Measure;
             _switching = false;
             return $"Updated • Verified {next.Length:N0} bytes";
         }
@@ -274,22 +330,39 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
     }
     private sealed class RecallWindow(LabRoot owner, IRangeSource source, byte[] original) : IRangeSource
     {
+        private readonly string _pin = "md5:" + Convert.ToHexStringLower(System.Security.Cryptography.MD5.HashData(original));
         public async Task<Stream> OpenRangeAsync(string path, long offset, long length, CancellationToken token = default)
         {
             var expected = path == Original ? original : OtherSample(path);
             Require(offset >= 0 && length > 0 && length <= expected.Length - offset);
-            owner.CheckRead(path, expected);
+            owner.CheckRead(path, expected, path == Original ? _pin : null);
+#if LIVE_LAB
+            // Complete the broker's independent multi-request verification
+            // before starting the per-range local adapter deadline.
+            await owner.Live.Content(path, expected, token);
+#endif
+#if LIVE_LAB
+            if (path == Arrival)
+            {
+                var payload = await owner.Live.Content(path, expected, token);
+                owner.CheckRead(path, expected);
+                return new MemoryStream(payload, (int)offset, (int)length, writable: false);
+            }
+#endif
             var reader = path == Original ? source : await owner.OtherSource(path, token);
             await using var range = await reader.OpenRangeAsync(path, offset, length, token);
             var buffer = new byte[(int)length];
             await range.ReadExactlyAsync(buffer, token);
             Require(range.ReadByte() == -1 && expected.AsSpan((int)offset, (int)length).SequenceEqual(buffer));
-            owner.CheckRead(path, expected);
+            owner.CheckRead(path, expected, path == Original ? _pin : null);
             return new MemoryStream(buffer, writable: false);
         }
     }
 
     private static byte[] OtherSample(string key) =>
+#if LIVE_LAB
+        key == Arrival ? "cloud-created"u8.ToArray() :
+#endif
         Encoding.UTF8.GetBytes(NativeSample.Payloads().Single(item => item.Name == key && key != Original).Text);
 
     private async Task<IRangeSource> OtherSource(string key, CancellationToken token)
@@ -298,7 +371,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         return await catalog.Backend.BindVersionAsync(pin, token);
     }
 
-    private void CheckRead(string key, byte[] expected)
+    private void CheckRead(string key, byte[] expected, string? pinned = null)
     {
         Verify();
         var row = store.GetByRemotePath(key) ?? throw new IOException();
@@ -306,7 +379,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
             (_switching || store.GetConfig(NativeRevision.Pending) == "") &&
             row.LocalPath == Path.Combine(_root, key) && row.FileIdentity == key && row.InSync &&
             row.Size == expected.Length && row.Hash ==
-                "md5:" + Convert.ToHexStringLower(System.Security.Cryptography.MD5.HashData(expected)));
+                (pinned ?? "md5:" + Convert.ToHexStringLower(System.Security.Cryptography.MD5.HashData(expected))));
     }
 
     private void Accepted(string key, long delivered, bool resident)
@@ -469,8 +542,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         using (var data = File.OpenRead(path))
         {
             Require(data.Length == stamp.Size && System.Security.Cryptography.SHA256.HashData(data).SequenceEqual(expected));
-            var initial = key == Original ? _expected : Encoding.UTF8.GetBytes(
-                NativeSample.Payloads().Single(item => item.Name == key).Text);
+            var initial = key == Original ? _expected : OtherSample(key);
             if (data.Length != catalogSize || !_cloud.QueryState(path).InSync ||
                 !System.Security.Cryptography.SHA256.HashData(initial).SequenceEqual(expected))
             {
@@ -522,6 +594,10 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
                 if (_cloud.QueryState(Path.Combine(_root, key)).Partial)
                     FinishCurrent(key, key == Original ? _expected : OtherSample(key));
             var rows = store.GetAll().ToDictionary(x => x.RemotePath, StringComparer.Ordinal);
+#if LIVE_LAB
+            if (rows.ContainsKey(Arrival) && _cloud.QueryState(Path.Combine(_root, Arrival)).Partial)
+                FinishCurrent(Arrival, OtherSample(Arrival));
+#endif
             var checkedFiles = new Dictionary<string, byte[]>();
             int inspected = 0;
             void CheckOrdinaryFolder(string directory, int depth)

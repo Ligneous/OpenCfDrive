@@ -20,9 +20,13 @@ The v0.7.0 build and guarded test entry point are documented. The fork's [initia
 
 P0.2 has an accepted [independent risk assessment](docs/custom/sync-risk.md). Use operation-specific reconciliation, settlement, safe replanning or a hold. Enable review limits only with a usable recovery path. See [Koofr capability tests](docs/custom/koofr.md). Live validation needs separate permission.
 
+### Native integration under review
+
+The [scoped desktop candidate](docs/custom/live-library.md) connects a closed disposable library to the shared worker, adoption, callbacks and history. Prioritize durable dispatch receipts, safe removal of retained samples and efficient remote observation before widening the scope. Retention settings are reminders only. No production migration or unrestricted cloud writes.
+
 P0.2 combines the original execution, reconciliation and omission drafts. Troubleshooting can inspect a held plan and settle a narrow set of local bookkeeping outcomes. Numeric policies and live recovery writes remain disabled. Recheck service startup, registration and settings bindings when integrating upstream Explorer naming changes.
 
-The [isolated synthetic prototype](https://github.com/Ligneous/OpenCfDrive/pull/13) passed the [merged main matrix](https://github.com/Ligneous/OpenCfDrive/actions/runs/49415529951). Production adoption requires verified conversion, recovery and backend identity. No production entry, automatic release or sync on conversion. Prioritize reversible filename mapping in the [native Koofr backend](docs/custom/native.md). Defer a separate rclone fork. Keep existing rclone drives on the compatibility path and use one synchronization engine. Native adoption and reads are synthetic experiments only. Desktop labs remain separate, with a VM optional for stronger isolation. [AeroFTP](https://github.com/axpdev-lab/aeroftp/blob/main/src-tauri/src/providers/koofr.rs) is a research reference for future recovery work.
+The [isolated synthetic prototype](https://github.com/Ligneous/OpenCfDrive/pull/13) passed the [merged main matrix](https://github.com/Ligneous/OpenCfDrive/actions/runs/49415529951). Production adoption requires verified conversion, recovery and backend identity. No production entry, automatic release or sync on conversion. Prioritize reversible filename mapping in the [native Koofr backend](docs/custom/native.md). Defer a separate rclone fork. Keep existing rclone drives on the compatibility path and use one synchronization engine. Native adoption and reads remain limited to synthetic samples. Desktop labs remain separate, with a VM optional for stronger isolation. [AeroFTP](https://github.com/axpdev-lab/aeroftp/blob/main/src-tauri/src/providers/koofr.rs) is a research reference for future recovery work.
 
 ## Current integration candidate
 

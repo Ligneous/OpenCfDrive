@@ -47,7 +47,13 @@ public sealed partial class SyncWorker
         while (await Console.In.ReadLineAsync(stoppingToken) is { } command && command != "stop")
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+#if LIVE_LAB
+            // The separate gate caps each observation at 150 seconds.
+            // A refresh can need an inventory and a separate content proof.
+            deadline.CancelAfter(TimeSpan.FromSeconds(300));
+#else
             deadline.CancelAfter(TimeSpan.FromSeconds(40));
+#endif
             string result;
             try
             {

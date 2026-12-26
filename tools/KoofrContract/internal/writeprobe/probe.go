@@ -23,6 +23,7 @@ import (
 )
 
 type Config struct {
+	session                               *Inventory
 	auditSince                            int64
 	marker                                *Deletion
 	scheduled                             bool
@@ -118,7 +119,9 @@ func (p probe) get(ctx context.Context, label, target string, content bool) ([]b
 	}
 	req.Header.Set("Accept-Encoding", "identity")
 	limit := int64(16384)
-	if content {
+	if content && label == "session-content" && p.session != nil {
+		limit = int64(len(p.session.expected)) + 1
+	} else if content {
 		limit = 10
 	} else {
 		req.Header.Set("Accept", "application/json")
@@ -162,7 +165,7 @@ func (p probe) get(ctx context.Context, label, target string, content bool) ([]b
 		return fail("envelope")
 	}
 	if content {
-		if resp.ContentLength != 9 || len(resp.TransferEncoding) != 0 || resp.Header.Get("Content-Length") != "9" {
+		if resp.ContentLength != limit-1 || len(resp.TransferEncoding) != 0 || resp.Header.Get("Content-Length") != fmt.Sprint(limit-1) {
 			return fail("length")
 		}
 	} else {
@@ -394,6 +397,18 @@ func (p probe) tree(ctx context.Context, base string, count int) ([32]byte, erro
 			break
 		}
 		rows := value[[]object](members["files"])
+		if i == 1 && p.session != nil && p.session.Step > 0 {
+			if len(rows) != 2 {
+				return zero, errors.New("lab-directory")
+			}
+			if eq(rows[0]["name"], "native22") {
+				rows[0], rows[1] = rows[1], rows[0]
+			}
+			if !eq(rows[1]["name"], "native22") || !eq(rows[1]["type"], "dir") || !bound(rows[1], p.Root+"/native22") {
+				return zero, invalid
+			}
+			rows = rows[:1]
+		}
 		if i == 2 && p.marker != nil {
 			rows, err = p.observeMarker(ctx, base, rows)
 			if err != nil {

@@ -125,6 +125,9 @@ func readPins() (pin, error) {
 }
 
 func run(cmd string) error {
+	if sessionCommand(cmd) && os.Getenv("CI") == "" && os.Getenv("GITHUB_ACTIONS") == "" {
+		return session(cmd)
+	}
 	if (cmd != "inspect" && cmd != "provision" && cmd != "challenge" && cmd != "conditions" && cmd != "scheduled" && cmd != "history" && cmd != "marker" && cmd != "marker-review" && cmd != "observe-removal") || os.Getenv("CI") != "" || os.Getenv("GITHUB_ACTIONS") != "" {
 		return candidateDenied
 	}
