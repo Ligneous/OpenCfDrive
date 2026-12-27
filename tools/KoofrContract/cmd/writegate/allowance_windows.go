@@ -37,7 +37,7 @@ type prefixLocks struct {
 }
 
 func (l *prefixLocks) commit(m *meter22) {
-	l.tip = prefixTip{digest(m.extension), l.tip.origin, m.parent, m.count, m.content, m.total, m.dir}
+	l.tip = prefixTip{m.limitsDigest(), l.tip.origin, m.parent, m.count, m.content, m.total, m.dir}
 	l.ready = true
 }
 func (l *prefixLocks) close() {
@@ -49,18 +49,27 @@ func (l *prefixLocks) close() {
 
 func (m *meter22) maxRequests() int {
 	if m.extension != nil {
+		if m.increment != nil {
+			return 10240
+		}
 		return 6144
 	}
 	return 2048
 }
 func (m *meter22) maxTotal() int {
 	if m.extension != nil {
+		if m.increment != nil {
+			return m.extension.Total + (512 << 20)
+		}
 		return m.extension.Total + (256 << 20)
 	}
 	return 64 << 20
 }
 func (m *meter22) maxContent() int {
 	if m.extension != nil {
+		if m.increment != nil {
+			return m.extension.Content + (256 << 20)
+		}
 		return m.extension.Content + (128 << 20)
 	}
 	return 32 << 20
@@ -148,7 +157,7 @@ func bindBuild24(j *libraryJournal, cmd string, dir string, grant [32]byte) erro
 	}
 	// Enroll the client and core together with the broker digest and private
 	// policy. A new build cannot rebase the existing traffic high-water mark.
-	hashes := [][32]byte{grant, digest(m.extension)}
+	hashes := [][32]byte{grant, m.limitsDigest()}
 	for _, name := range []string{"OpenCfDriveCfLab.exe", "OpenCfDriveCfLab.dll", "OpenCfDrive.Core.dll"} {
 		data, e := readLabFile(filepath.Join(filepath.Dir(filepath.Dir(exe)), name), 128<<20)
 		if e != nil {

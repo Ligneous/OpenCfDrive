@@ -231,7 +231,33 @@ func (w *Workspace) row(f object, m Member) (Member, error) {
 // Enumerate actual server rows. Only independently registered objects
 // may be read. A missing, unexpected or duplicate row stops the command.
 func (w *Workspace) List(ctx context.Context, expected Catalog) (Catalog, error) {
-	dirs := []string{""}
+	return w.subtree(ctx, expected, "", true)
+}
+
+// File reads have no authority to publish a replacement inventory. Check
+// every immediate sibling, then independently stat before and after get.
+func (w *Workspace) Parent(ctx context.Context, expected Catalog, key string) (Catalog, error) {
+	if !SafeRelative(key) || expected[key].Path != key || expected[key].Dir {
+		return nil, invalid
+	}
+	parent := path.Dir(key)
+	if parent != "." && !expected[parent].Dir {
+		return nil, invalid
+	}
+	subset := Catalog{}
+	for k, v := range expected {
+		if path.Dir(k) == parent {
+			subset[k] = v
+		}
+	}
+	if parent == "." {
+		parent = ""
+	}
+	return w.subtree(ctx, subset, parent, false)
+}
+
+func (w *Workspace) subtree(ctx context.Context, expected Catalog, start string, recursive bool) (Catalog, error) {
+	dirs := []string{start}
 	got := Catalog{}
 	for len(dirs) > 0 {
 		dir := dirs[0]
@@ -257,7 +283,7 @@ func (w *Workspace) List(ctx context.Context, expected Catalog) (Catalog, error)
 				return nil, errors.New("list-version")
 			}
 			got[key] = member
-			if member.Dir {
+			if recursive && member.Dir {
 				dirs = append(dirs, key)
 			}
 		}

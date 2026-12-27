@@ -112,12 +112,18 @@ func (j *libraryJournal) load() error {
 			}
 			j.used[v.Intent.ID] = true
 		}
+		if a := j.meter.increment; a != nil && v.Index == a.Index && digest(v) != a.Journal {
+			return candidateDenied
+		}
 		if a := j.meter.extension; a != nil && v.Index == a.Index && digest(v) != a.Journal {
 			return candidateDenied
 		}
 		j.head = v
 	}
 	if a := j.meter.extension; a != nil && j.head.Index < a.Index {
+		return candidateDenied
+	}
+	if a := j.meter.increment; a != nil && j.head.Index < a.Index {
 		return candidateDenied
 	}
 	if j.head.Requests < 1 {
@@ -186,6 +192,9 @@ func serveLibrary(cmd, dir string, image, parent pin, previous reservation.Exten
 	j := libraryJournal{dir: filepath.Join(dir, "library23"), meter: m, head: libraryEvent{Binding: binding, Changes: 19, Budget: total, Members: probe.Catalog{}}}
 	grant := digest([][32]byte{binding, image.Image, image.Policy})
 	record := filepath.Join(dir, fmt.Sprintf("library23-%x.dpapi", grant))
+	if cmd == "extend26" {
+		return j.extend(dir)
+	}
 	if cmd == "bind23" {
 		if _, e := os.Lstat(j.dir); os.IsNotExist(e) {
 			for _, p := range []string{j.dir, filepath.Join(j.dir, "witness"), filepath.Join(j.dir, "journal")} {
@@ -293,13 +302,23 @@ func serveLibrary(cmd, dir string, image, parent pin, previous reservation.Exten
 		reply.Expires = m.extension.Until
 	}
 	if !pending && h.Initialized {
-		rows, e := w.List(ctx, h.Members)
+		var rows probe.Catalog
+		var e error
+		if r.Kind == "get" && m.increment != nil {
+			rows, e = w.Parent(ctx, h.Members, r.Path)
+			reply.Restricted = nil
+		} else {
+			rows, e = w.List(ctx, h.Members)
+		}
 		if e != nil {
 			return e
 		}
 		reply.Members = rows
 		if r.Kind == "get" {
 			reply.Data, err = w.Read(ctx, rows[r.Path])
+			if m.increment != nil {
+				reply.Members = probe.Catalog{r.Path: rows[r.Path]}
+			}
 			if err != nil {
 				return err
 			}
