@@ -87,6 +87,7 @@ internal sealed class ContinuousSync : IDisposable
     internal interface IBoundSession : ICloudWriter
     {
         IEnumerable<string> OnlinePaths => ["arrival.txt"];
+        bool AdmitsResidentSave(string path) => false;
         long Minimum => 1;
         long Maximum => 4096;
         Task MakeFolder(string path, string operation, CancellationToken token) => throw new IOException();
@@ -199,7 +200,10 @@ internal sealed class ContinuousSync : IDisposable
             JsonSerializer.Deserialize<Pair>(x.Value) ?? throw new IOException(), StringComparer.OrdinalIgnoreCase);
         if (_admitted is { Initial: false })
             _admitted.RequireAll(baseline.ToDictionary(x => x.Key, x => x.Value.Local, StringComparer.Ordinal), baseline: true);
-        var left = await _files.Snapshot(_files.Local, token);
+        var left = await _files.Snapshot(_files.Local, token, (path, stamp) =>
+            Session?.AdmitsResidentSave(path) == true &&
+            baseline.TryGetValue(path, out var old) && old.Local.Hash != Node.Deferred &&
+            old.Local.Stamp.Id == stamp.Id && _admitted?.SameAdoptedFile(path, stamp) == true);
         var right = await _files.Snapshot(_files.Remote, token);
         Session?.CheckProjection(right);
         if (Session != null) foreach (var online in Session.OnlinePaths)
@@ -383,7 +387,10 @@ internal sealed class ContinuousSync : IDisposable
         var output = ContinuousFiles.Full(into, current);
         var adopted = _admitted?.Contains(current) == true;
         if (adopted && (!c.Upload || c.To != null || c.From == null || c.Prior == null)) throw new IOException();
-        using var src = c.From == null ? null : adopted
+        var plainSave = adopted && Session?.AdmitsResidentSave(current) == true &&
+            _admitted!.SameAdoptedFile(current, c.From!.Stamp) &&
+            !new CloudPlaceholderService().QueryState(input).IsPlaceholder;
+        using var src = c.From == null ? null : adopted && !plainSave
             ? _admitted!.LockResident(current, c.From.Stamp) : ContinuousFiles.Lock(input, c.From);
         using var previous = c.Prior == null ? null : ContinuousFiles.Lock(prior, c.Prior, true);
         if (previous != null)

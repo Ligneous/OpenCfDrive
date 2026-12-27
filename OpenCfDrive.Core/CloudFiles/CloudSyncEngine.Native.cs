@@ -152,6 +152,16 @@ internal sealed class NativeAdmission
             throw new IOException();
         _arrivals.Add(row.RemotePath, row);
     }
+    // A truncate-in-place save can strip the placeholder tag without
+    // replacing the NTFS object. A replacement needs separate review.
+    internal bool SameAdoptedFile(string path, LocalInventory.Stamp stamp)
+    {
+        if (Initial || !_rows.TryGetValue(path, out var original) ||
+            unchecked((long)stamp.Id) != original.FileId) return false;
+        var prior = _store.AdoptedFileStamp(path);
+        return prior.Id == stamp.Id && prior.Created == stamp.Created && prior.Volume == stamp.Volume;
+    }
+
     internal bool Contains(string key) => _rows.ContainsKey(key) || _arrivals.ContainsKey(key);
     private FileRecord Row(string key) => _arrivals.TryGetValue(key, out var row) ? row : _rows[key];
     internal LocalInventory.Stamp InspectRoot(string path, SafeFileHandle handle)

@@ -179,6 +179,18 @@ public sealed partial class SqliteMetadataStore
         }
     }
 
+#if ADOPTION_FIXTURE
+    internal LocalInventory.Stamp AdoptedFileStamp(string key)
+    {
+        using var db = OpenGuard();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT Data FROM EvidenceRow WHERE Path=$p AND Folder=0";
+        cmd.Parameters.AddWithValue("$p", key);
+        var entry = JsonSerializer.Deserialize<AdoptionEntry>((string?)cmd.ExecuteScalar() ?? throw ChangedPlan());
+        return entry is { Directory: false } && entry.Path == key ? entry.Stamp : throw ChangedPlan();
+    }
+#endif
+
     internal AdoptionEntry FolderEvidence(string relative)
     {
         using var db = Open();

@@ -448,6 +448,9 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
             store.SetConfig("library-snapshot", JsonSerializer.Serialize(_seen));
     }
 
+    public bool AdmitsResidentSave(string path) => !_blocked && Seeds.Any(x => x.Name == path) &&
+        _seen.TryGetValue(path, out var prior) && !prior.Dir && !_restricted.Contains(path);
+
     public long Minimum => 0;
     public long Maximum => 32 << 20;
     public bool Allows(string path, bool upload, string? hash, string? previous)
