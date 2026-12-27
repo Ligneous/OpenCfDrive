@@ -9,6 +9,27 @@ namespace OpenCfDrive.Tests;
 public sealed class ContinuousTests : IDisposable
 {
     private readonly DirectoryInfo _lab = Directory.CreateTempSubdirectory("continuous-contract-");
+    [Theory]
+    [InlineData("Register", false, false, "Register")]
+    [InlineData("Register", true, false, "Convert")]
+    [InlineData("Convert", true, false, "Convert")]
+    [InlineData("Convert", true, true, "Attach")]
+    [InlineData("Attached", true, true, "Attach")]
+    [InlineData("Attached", false, true, "Hold")]
+    [InlineData("Recall", true, true, "Recall")]
+    [InlineData("Retire", true, true, "Retire")]
+    [InlineData("Retire", false, true, "Hold")]
+    [InlineData("Unregister", false, true, "VerifyOutside")]
+    [InlineData("Unregister", true, true, "Retire")]
+    [InlineData("Unknown", true, true, "Hold")]
+    public void DurableRecoveryNeedsContinuousOwnership(string phase, bool registered, bool activated, string expected)
+    {
+        Assert.Equal(expected, NativeLifecycle.Decide(phase, registered, !registered, activated, true, false).ToString());
+        Assert.Equal(NativeRecovery.Hold, NativeLifecycle.Decide(phase, registered, !registered, activated, false, false));
+        Assert.Equal(NativeRecovery.Hold, NativeLifecycle.Decide(phase, registered, !registered, activated, true, true));
+        Assert.Equal(NativeRecovery.Hold, NativeLifecycle.Decide(phase, false, false, activated, true, false));
+    }
+
     private string History => Path.Combine(_lab.FullName, "history.db");
     private string Local => Path.Combine(_lab.FullName, "LabLocal");
     private string Remote => Path.Combine(_lab.FullName, "LabRemote");

@@ -29,7 +29,11 @@ internal sealed class NativeWorker : IAsyncDisposable
     internal static void Attach(string key)
     {
         if (!Guid.TryParseExact(key, "N", out var id)) throw new IOException();
-        DirectoryPath = Path.Combine(Path.GetTempPath(), "ocfd-native20-" + id.ToString("N"));
+        DirectoryPath = Path.Combine(
+#if LIBRARY_LAB
+            Direct ? Path.Combine(AppContext.BaseDirectory, "Management") :
+#endif
+            Path.GetTempPath(), "ocfd-native20-" + id.ToString("N"));
     }
 #else
     private AdoptionSession? _session;
@@ -47,7 +51,21 @@ internal sealed class NativeWorker : IAsyncDisposable
     internal static string DirectoryPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OpenCfDrive.Native.Synthetic.19");
 #endif
-    internal static string LocalPath => Path.Combine(DirectoryPath, "LabLocal");
+#if LIBRARY_LAB
+    internal static readonly string Selection = Environment.GetEnvironmentVariable("OCFD_ALPHA_LOCAL") ?? "";
+    internal static bool Direct => Selection.Length > 0;
+    private static string Selected()
+    {
+        if (!MigrationPreflight.ValidName(Selection) || Selection.Length > 80 || Selection.Contains('/') ||
+            Selection.Contains('\\') || LiveLibrary.Prefix == "") throw new IOException();
+        return Path.Combine(AppContext.BaseDirectory, "Existing", Selection);
+    }
+#endif
+    internal static string LocalPath =>
+#if LIBRARY_LAB
+        Direct ? Selected() :
+#endif
+        Path.Combine(DirectoryPath, "LabLocal");
     internal static string RemotePath => Path.Combine(DirectoryPath, "LabRemote");
     internal static string SamplesPath => Path.Combine(DirectoryPath, "Samples");
     internal static string History => Path.Combine(DirectoryPath, "activity.db");
@@ -67,6 +85,15 @@ internal sealed class NativeWorker : IAsyncDisposable
         if (_session != null) _session.Verify(_store);
         else LabSession.RequireEphemeral(_store);
         _lab = new LabRoot(_store, _inventory);
+#if LIBRARY_LAB
+        if (Direct)
+        {
+            _lab.Session = _session ?? throw new IOException();
+            var selection = SqliteMetadataStore.Evidence(new { LocalPath, LiveLibrary.Prefix });
+            if (_resume == null ? !_store.BindEvidence("AlphaSelection", selection) :
+                _store.GetConfig("AlphaSelection") != selection) throw new IOException();
+        }
+#endif
 #if LIVE_LAB
         NativeSample.Download = _lab.Live.Content;
 #endif
@@ -150,6 +177,7 @@ internal sealed class NativeWorker : IAsyncDisposable
             if (command is "retain-denied" or "review-receipt" && _session?.Saved == true)
             {
                 _session.Verify(_store);
+                if (Direct && command == "retain-denied") throw new IOException();
                 await _lab.Live.Resolve(_resume, command == "retain-denied", token);
                 if (command == "retain-denied")
                 {
@@ -172,9 +200,42 @@ internal sealed class NativeWorker : IAsyncDisposable
             if (command != "reconnect") throw new IOException();
             _session?.Verify(_store);
 #if LIVE_LAB
+#if LIBRARY_LAB
+            if (Direct && _resume.Directory != LocalPath) throw new IOException();
+            var phase = _store.GetConfig("AlphaPhase");
+            if (Direct)
+            {
+                var owned = SyncRootRegistrar.RegistrationMatches(LocalPath, _resume.Root, _resume.Provider);
+                if (!owned) LabRoot.Outside(LocalPath);
+                var action = NativeLifecycle.Decide(phase, owned, !owned,
+                    _store.GetConfig("AdoptionActivated") != "", _store.StillCurrent(_resume.Generation) &&
+                    CloudPlaceholderService.RootIdentity(LocalPath) == _resume.Plan.RootId, _store.PendingHold() != null);
+                if (action == NativeRecovery.Hold) throw new IOException();
+                if (action == NativeRecovery.Attach && phase == "Convert")
+                {
+                    phase = "Attached";
+                    _store.SetConfig("AlphaPhase", phase);
+                }
+            }
+            if (Direct && phase is ("Retire" or "Unregister"))
+            {
+                _lab.ResumeRetirement(_resume);
+                _ending = true;
+                return "Disconnecting";
+            }
+            await _lab.Live.Bind(Direct && _store.GetConfig("AlphaPhase") is ("Register" or "Convert"), token);
+#else
             await _lab.Live.Bind(false, token);
 #endif
+#endif
             _sync = await _lab.Reconnect(_resume, _scheduler.RequestLocalRun, token);
+#if LIBRARY_LAB
+            if (Direct && phase == "Recall")
+            {
+                _ending = true;
+                return "Disconnecting";
+            }
+#endif
             _reviewed = _scanned = true;
             await _scheduler.SyncNowAsync();
             return "Reconnected";
@@ -193,6 +254,14 @@ internal sealed class NativeWorker : IAsyncDisposable
                 if (_pair.Pending || _store.GetPendingChanges().Count != 0 ||
                     _store.Continuous(_store.GetConfig("desktop-roots"), false).Queue.Count != 0)
                     return "Blocked • Resolve pending work before ending the session";
+#if LIBRARY_LAB
+                if (Direct)
+                {
+                    if (!_healthy || _paused) return "Blocked • Resume and review before disconnecting";
+                    _store.SetConfig("AlphaPhase", "Recall");
+                }
+                else
+#endif
                 _session.Revoke(_store);
                 _ending = true;
                 return "Revoked";
@@ -295,7 +364,7 @@ internal sealed class NativeWorker : IAsyncDisposable
                     await _lab.Live.Bind(true, token);
 #endif
                     var summary = await _lab.Scan(token);
-                    _scanned = true;
+                    _scanned = summary.StartsWith("Matched ", StringComparison.Ordinal);
                     return summary;
                 case "approve" when _scanned && !_reviewed:
 #if LIVE_LAB
@@ -396,6 +465,19 @@ internal sealed class NativeWorker : IAsyncDisposable
         Attach(_resume?.Workspace ?? Guid.NewGuid().ToString("N"));
 #endif
         if (!Path.IsPathFullyQualified(DirectoryPath)) return 2;
+#if LIBRARY_LAB
+        if (Direct && (!persistent || reconnect)) throw new IOException();
+        using var anchor = Direct ? new LocalInventory(Path.GetDirectoryName(LocalPath)!, null) : null;
+        if (Direct)
+        {
+            LabRoot.Outside(Path.GetDirectoryName(LocalPath)!);
+            if (_resume == null)
+            {
+                using var existing = new LocalInventory(LocalPath, null);
+                LabRoot.Outside(LocalPath);
+            }
+        }
+#endif
         using var parent = new LocalInventory(Path.GetDirectoryName(DirectoryPath)!, null);
 #if PORTABLE_CFAPI
         LabRoot.Outside(Path.GetDirectoryName(DirectoryPath)!);
@@ -407,6 +489,9 @@ internal sealed class NativeWorker : IAsyncDisposable
             using var lab = new LocalInventory(DirectoryPath, null);
             var ticket = _resume!;
             return CloudPlaceholderService.RootIdentity(LocalPath) != ticket.Plan.RootId ||
+#if LIBRARY_LAB
+                !Direct &&
+#endif
                 !SyncRootRegistrar.RegistrationMatches(LocalPath, ticket.Root, ticket.Provider) ||
                 lab.Children("", default).Any(x => x.Path != "LabLocal" && x.Snapshot == null);
         }
@@ -433,6 +518,9 @@ internal sealed class NativeWorker : IAsyncDisposable
         _sync?.Dispose();
 #if PORTABLE_CFAPI
         _lab.Close(retain: _session?.Saved == true && !_ending);
+#if LIBRARY_LAB
+        if (_ending && Direct) _session!.Revoke(_store);
+#endif
         if (_ending) _session!.Closed();
 #else
         _session?.Dispose();

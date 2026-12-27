@@ -59,6 +59,7 @@ internal static class NativeDesktop
     private static bool SelectWorkspace()
     {
         Environment.SetEnvironmentVariable("OCFD_TEST_SUBTREE", null);
+        Environment.SetEnvironmentVariable("OCFD_ALPHA_LOCAL", null);
         var root = Path.Combine(AppContext.BaseDirectory, "pairs");
         if (!Directory.Exists(root)) return true;
         using var dialog = new Form { Text = "OpenCfDrive   /   Test workspace", StartPosition = FormStartPosition.CenterScreen,
@@ -85,6 +86,26 @@ internal static class NativeDesktop
         choice.SelectedIndex = choice.Items.Count > 1 ? 1 : 0;
         var stack = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, AutoScroll = true, Padding = new(16) };
         stack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        var existing = Path.Combine(AppContext.BaseDirectory, "Existing");
+        using var source = new ComboBox { Dock = DockStyle.Top, DropDownStyle = ComboBoxStyle.DropDownList,
+            AccessibleName = "Existing local test root" };
+        var direct = Directory.Exists(existing);
+        if (direct)
+        {
+            dialog.ClientSize = new Size(590, 385);
+            using var parent = new OpenCfDrive.Core.Migration.LocalInventory(existing, null);
+            LabRoot.Outside(existing);
+            foreach (var entry in parent.Children("", default))
+                if (entry.Directory && OpenCfDrive.Core.Migration.MigrationPreflight.ValidName(entry.Path))
+                    source.Items.Add(entry.Path);
+            if (source.Items.Count == 0 || choice.Items.Count < 2) throw new IOException();
+            source.SelectedIndex = 0;
+            stack.Controls.Add(Theme.Text("Existing test folder   /   Convert in place"));
+            stack.Controls.Add(Theme.Hint(existing));
+            stack.Controls.Add(source);
+            choice.Items.RemoveAt(0);
+            choice.SelectedIndex = 0;
+        }
         stack.Controls.Add(Theme.Text("Choose a paired test folder"));
         stack.Controls.Add(Theme.Hint("Matches the same relative folder in the dedicated cloud lab. Reopen a saved session with its original selection."));
         stack.Controls.Add(choice);
@@ -94,7 +115,9 @@ internal static class NativeDesktop
         dialog.Controls.Add(stack);
         dialog.AcceptButton = open;
         if (dialog.ShowDialog() != DialogResult.OK) return false;
-        if (choice.SelectedIndex > 0)
+        if (direct)
+            Environment.SetEnvironmentVariable("OCFD_ALPHA_LOCAL", (string)source.SelectedItem!);
+        if (direct || choice.SelectedIndex > 0)
             Environment.SetEnvironmentVariable("OCFD_TEST_SUBTREE", (string)choice.SelectedItem!);
         return true;
     }
@@ -229,7 +252,10 @@ internal sealed class NativeSettings : Form
         Add(Theme.Heading("Koofr Native   /   Live test account", _title));
 #if LIBRARY_LAB
         _scan.Text = "Scan folder";
-        Add(Theme.Hint("Test data only • Files and edits upload automatically. Keep private files out."));
+        Add(Theme.Hint(NativeWorker.Direct
+            ? "Alpha • In-place sync. Edits upload to the test account. Exit keeps the root registered. Online files need the worker."
+            : "Test data only • Files and edits upload automatically. Keep private files out."));
+        if (NativeWorker.Direct) Add(Theme.Text("Local   /   " + NativeWorker.LocalPath));
         Add(Theme.Text("Paired folder   /   " + (Environment.GetEnvironmentVariable("OCFD_TEST_SUBTREE") ?? "Workspace root")));
 #elif READ_ONLY_VISIT
         Add(Theme.Hint("Read-only cloud • Three selected samples. Local edits stay on this PC."));
@@ -327,7 +353,13 @@ internal sealed class NativeSettings : Form
             pauseItem.Text = _pause.Text;
         };
         menu.Add("Settings", null, (_, _) => Restore());
-        menu.Add("Exit lab", null, (_, _) => Close());
+        menu.Add("Exit lab", null, (_, _) =>
+        {
+#if LIBRARY_LAB
+            _quit = true;
+#endif
+            Close();
+        });
         _power.Click += (_, _) => Run(_link == null ? "start" : "stop");
         _pause.Click += (_, _) => Run(IsPaused ? "resume" : "pause");
         _cancel.Click += (_, _) => Run("cancel");
@@ -342,6 +374,14 @@ internal sealed class NativeSettings : Form
         _local.Click += (_, _) => Run("local");
         _remote.Click += (_, _) => Run("remote");
         history.Click += (_, _) => History();
+#if LIBRARY_LAB
+        if (NativeWorker.Direct)
+        {
+            hide.Text = "Exit lab";
+            hide.Click += (_, _) => { _quit = true; Close(); };
+        }
+        else
+#endif
         hide.Click += (_, _) => Hide();
         void Diagnostic(string label, string command) => _tools.Items.Add(label, null, (_, _) => Run(command));
 #if !LIVE_LAB
@@ -615,7 +655,19 @@ internal sealed class NativeSettings : Form
                 _saved = session == "Restore";
                 if (_saved)
                 {
-                    if (await _link.Send("reconnect") != "Reconnected") throw new IOException();
+                    var resumed = await _link.Send("reconnect");
+#if LIBRARY_LAB
+                    if (resumed == "Disconnecting")
+                    {
+                        var retiring = _link;
+                        _link = null;
+                        await retiring.DisposeAsync();
+                        _saved = false;
+                        _status.Text = "Recovery complete • Files retained. Root disconnected.";
+                        return;
+                    }
+#endif
+                    if (resumed != "Reconnected") throw new IOException();
                     _reviewed = true;
                 }
                 NativeWorker.Attach(await _link.Send("workspace"));
@@ -637,11 +689,24 @@ internal sealed class NativeSettings : Form
                 _reviewed = false;
                 _scanned = result.StartsWith($"Matched {PreflightPreview.NativeSample.Payloads().Length} • Excluded 0 • ", StringComparison.Ordinal);
                 _scanSummary = result;
+#if LIBRARY_LAB
+                if (NativeWorker.Direct && !_scanned && result.StartsWith("Review required", StringComparison.Ordinal))
+                {
+                    var text = File.ReadAllText(Path.Combine(NativeWorker.DirectoryPath, "Review.txt"));
+                    using var review = new Form { Text = result, Size = new Size(700, 430), StartPosition = FormStartPosition.CenterParent };
+                    review.Controls.Add(new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true,
+                        ScrollBars = ScrollBars.Both, Text = text, ForeColor = ForeColor, BackColor = Theme.Card });
+                    review.ShowDialog(this);
+                }
+#endif
             }
             if (command == "approve")
             {
                 _scanned = false;
                 _reviewed = result.StartsWith($"Verified {PreflightPreview.NativeSample.Payloads().Length}", StringComparison.Ordinal);
+#if LIBRARY_LAB
+                if (NativeWorker.Direct && _reviewed) _saved = true;
+#endif
             }
             var folder = (command, result) switch
             {
@@ -691,9 +756,20 @@ internal sealed class NativeSettings : Form
         base.Dispose(disposing);
     }
 
+#if LIBRARY_LAB
+    private bool _quit;
+#endif
     protected override async void OnFormClosing(FormClosingEventArgs e)
     {
         base.OnFormClosing(e);
+#if LIBRARY_LAB
+        if (NativeWorker.Direct && !_quit && !_exiting && e.CloseReason == CloseReason.UserClosing)
+        {
+            e.Cancel = true;
+            Hide();
+            return;
+        }
+#endif
         if (_exiting) { e.Cancel = _link != null; return; }
         e.Cancel = true;
         _exiting = true;
@@ -746,10 +822,15 @@ internal sealed class NativePlan : Form
         body.Controls.Add(files);
         body.Controls.Add(Theme.Heading("Start the isolated lab", _heading));
 #if PORTABLE_CFAPI
+#if LIBRARY_LAB
+        if (NativeWorker.Direct)
+            body.Controls.Add(Theme.Text("Register the selected folder in place. Exit preserves registration. End session recalls offline files and disconnects after verification."));
+        else
+#endif
         body.Controls.Add(Theme.Text("Register a temporary Windows sync root and convert the matched files in place. A normal exit ends the session unless you select Keep on exit. Files stay on disk."));
 #if LIVE_LAB
 #if LIBRARY_LAB
-        body.Controls.Add(Theme.Text("Real test account • Working copies are converted in the lab root. Source samples are preserved. New files and edits upload automatically."));
+        body.Controls.Add(Theme.Text(NativeWorker.Direct ? "Real test account • Files here can upload automatically. Confirm the selected location before continuing. " + NativeWorker.LocalPath : "Real test account • Working copies are converted in the lab root. Source samples are preserved. New files and edits upload automatically."));
 #elif READ_ONLY_VISIT
         body.Controls.Add(Theme.Text("Read-only visit. Two remote items are outside this selection. Changes stay local. Keep personal data outside the lab."));
 #else

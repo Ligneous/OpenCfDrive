@@ -30,6 +30,29 @@ public sealed partial class CloudSyncEngine
 
 // A bounded resident-only continuation of a complete synthetic handoff.
 // Incoming replacements of adopted items still require independent review.
+internal enum NativeRecovery { Hold, Register, Convert, Attach, Recall, Retire, VerifyOutside }
+
+// A saved ticket is necessary but insufficient. Never infer ownership
+// from the presence of a registration or from a matching path alone.
+internal static class NativeLifecycle
+{
+    internal static NativeRecovery Decide(string phase, bool registered, bool outside,
+        bool activated, bool continuous, bool uncertain)
+    {
+        if (uncertain || !continuous || registered == outside) return NativeRecovery.Hold;
+        return phase switch
+        {
+            "Register" when !activated => registered ? NativeRecovery.Convert : NativeRecovery.Register,
+            "Convert" when registered => activated ? NativeRecovery.Attach : NativeRecovery.Convert,
+            "Attached" when registered && activated => NativeRecovery.Attach,
+            "Recall" when registered && activated => NativeRecovery.Recall,
+            "Retire" when registered && activated => NativeRecovery.Retire,
+            "Unregister" when activated => registered ? NativeRecovery.Retire : NativeRecovery.VerifyOutside,
+            _ => NativeRecovery.Hold
+        };
+    }
+}
+
 internal sealed class NativeAdmission
 {
     private readonly SqliteMetadataStore _store;
@@ -47,13 +70,15 @@ internal sealed class NativeAdmission
     private string? _binding;
     internal bool Initial { get; private set; }
 
+    internal string Root => _root;
+
     private NativeAdmission(SqliteMetadataStore store, ICloudBackend backend, string approval,
-        FileStream lease, EventWaitHandle ownership, bool initial)
+        FileStream lease, EventWaitHandle ownership, bool initial, string? selectedRoot)
     {
         _store = store;
         _backend = backend;
         _identity = backend.Identity;
-        _root = Path.Combine(Path.GetDirectoryName(store.DbPath)!, "LabLocal");
+        _root = selectedRoot ?? Path.Combine(Path.GetDirectoryName(store.DbPath)!, "LabLocal");
         _approval = approval;
         _rootId = CloudPlaceholderService.RootIdentity(_root) ?? throw new IOException();
         _lease = lease;
@@ -77,12 +102,12 @@ internal sealed class NativeAdmission
 
     internal static async Task<NativeAdmission> ReviewAsync(SqliteMetadataStore store, ICloudBackend backend,
         string approval, IAdoptionTarget target, FileStream lease, EventWaitHandle ownership,
-        bool initial, CancellationToken token, string? arrival = null)
+        bool initial, CancellationToken token, string? arrival = null, string? selectedRoot = null)
     {
         if (backend is not NativeKoofrBackend || await backend.CheckAsync(token) != ConnectionState.Ready ||
             backend.Identity.ScopeDigest != target.Scope || store.PendingHold() != null ||
             !store.StillCurrent(store.ExpectedGeneration)) throw new IOException();
-        var bound = new NativeAdmission(store, backend, approval, lease, ownership, initial);
+        var bound = new NativeAdmission(store, backend, approval, lease, ownership, initial, selectedRoot);
         foreach (var key in bound._rows.Keys.ToArray())
         {
             if (store.GetConfig(ArrivalKey(key)) == "") continue;
