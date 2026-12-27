@@ -9,6 +9,52 @@ namespace OpenCfDrive.Tests;
 public sealed class ContinuousTests : IDisposable
 {
     private readonly DirectoryInfo _lab = Directory.CreateTempSubdirectory("continuous-contract-");
+    [Fact]
+    public void EvenStrongBackendEvidenceCannotElevateTheDesktop()
+    {
+        using var self = System.Diagnostics.Process.GetCurrentProcess();
+        Assert.False(NativeReadiness.SeparatePrincipal(self));
+        var blocked = NativeReadiness.Missing(new(default, default, default), false, false, true);
+        foreach (var reason in Enum.GetValues<NativeBarrier>()) Assert.True(blocked.HasFlag(reason));
+        var missing = NativeReadiness.Missing(new(default,
+            OpenCfDrive.Core.Backends.VersionEvidence.ImmutableRevision,
+            OpenCfDrive.Core.Backends.ConditionSupport.VerifiedAtomic), true, true, false);
+        Assert.True(missing.HasFlag(NativeBarrier.Egress | NativeBarrier.IpcPolicy | NativeBarrier.Inventory |
+            NativeBarrier.AntiRollback | NativeBarrier.Deployment | NativeBarrier.SoleCopy | NativeBarrier.ChangeFeed));
+    }
+
+    [Theory]
+    [InlineData("Register", false, false, "Register")]
+    [InlineData("Register", true, false, "Convert")]
+    [InlineData("Convert", true, false, "Convert")]
+    [InlineData("Convert", true, true, "Attach")]
+    [InlineData("Attached", true, true, "Attach")]
+    [InlineData("Attached", false, true, "Hold")]
+    [InlineData("Recall", true, true, "Recall")]
+    [InlineData("Retire", true, true, "Retire")]
+    [InlineData("Retire", false, true, "Hold")]
+    [InlineData("Unregister", false, true, "VerifyOutside")]
+    [InlineData("Unregister", true, true, "Retire")]
+    [InlineData("Unknown", true, true, "Hold")]
+    public void DurableRecoveryNeedsContinuousOwnership(string phase, bool registered, bool activated, string expected)
+    {
+        Assert.Equal(expected, NativeLifecycle.Decide(phase, registered, !registered, activated, true, false).ToString());
+        Assert.Equal(NativeRecovery.Hold, NativeLifecycle.Decide(phase, registered, !registered, activated, false, false));
+        Assert.Equal(NativeRecovery.Hold, NativeLifecycle.Decide(phase, registered, !registered, activated, true, true));
+        Assert.Equal(NativeRecovery.Hold, NativeLifecycle.Decide(phase, false, false, activated, true, false));
+    }
+
+    [Fact]
+    public void ReusedIdentifierRequiresTheSameVolumeAndBirthTime()
+    {
+        var stamp = new Core.Migration.LocalInventory.Stamp(2, 3, 4, 5, 6);
+        Assert.True(ContinuousSync.SameObject(stamp, stamp with { Size = 20, WriteTime = 12 }));
+        Assert.False(ContinuousSync.SameObject(stamp, stamp with { Id = 7 }));
+        Assert.False(ContinuousSync.SameObject(stamp, stamp with { Volume = 7 }));
+        Assert.False(ContinuousSync.SameObject(stamp, stamp with { Created = 7 }));
+        Assert.False(ContinuousSync.SameObject(default, default));
+    }
+
     private string History => Path.Combine(_lab.FullName, "history.db");
     private string Local => Path.Combine(_lab.FullName, "LabLocal");
     private string Remote => Path.Combine(_lab.FullName, "LabRemote");

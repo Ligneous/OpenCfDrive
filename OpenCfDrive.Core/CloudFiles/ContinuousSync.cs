@@ -191,6 +191,65 @@ internal sealed class ContinuousSync : IDisposable
         finally { lock (_control) _inFlight = null; }
     }
 
+    // A path match cannot authorize an editor's replace-by-rename. Capture
+    // both identities and both hashes, then re-open and compare them again
+    // on the explicit review action. The old adoption seal remains intact.
+    private sealed record Replacement(string Scope, string Path, Pair Before, Node After);
+    private Replacement? _candidate;
+    private static string SaveKey(string path) => "native-reviewed-save/" + Digest(path);
+
+    internal async Task<string> ReviewReplacement(bool accept, CancellationToken token)
+    {
+        var admission = _admitted ?? throw new IOException();
+        admission.Verify(token);
+        _files.Check();
+        var db = _store.Continuous(_files.Binding, false);
+        if (db.Queue.Count != 0 || Session == null || admission.Initial ||
+            _store.GetPendingChanges().Count != 0) throw new IOException();
+        Replacement? current = null;
+        foreach (var (path, value) in db.Files)
+        {
+            if (!admission.Contains(path) || !Session.AdmitsResidentSave(path)) continue;
+            var pair = JsonSerializer.Deserialize<Pair>(value) ?? throw new IOException();
+            var file = ContinuousFiles.Full(_files.Local, path);
+            using var local = LocalInventory.BoundRoot(_files.Local, admission, Path.GetDirectoryName(file));
+            if (new CloudPlaceholderService().QueryState(file).IsPlaceholder) continue;
+            using var attr = LocalInventory.Open(file, false);
+            var stamp = LocalInventory.Inspect(attr, false);
+            if (stamp.Id == pair.Local.Stamp.Id) continue;
+            if (current != null || stamp.Id == 0 || stamp.Volume != pair.Local.Stamp.Volume ||
+                stamp.Size < Session.Minimum || stamp.Size > Session.Maximum ||
+                !pair.Local.SameBytes(pair.Remote) || pair.Local.Hash == Node.Deferred) throw new IOException();
+            var remote = ContinuousFiles.Full(_files.Remote, path);
+            using var parent = new LocalInventory(Path.GetDirectoryName(remote)!, null);
+            using var old = ContinuousFiles.Lock(remote, pair.Remote);
+            await ContinuousFiles.Verify(old, pair.Remote, token);
+            using var held = ContinuousFiles.Lock(file, new Node(stamp, ""));
+            using var body = new FileStream(held, FileAccess.Read);
+            var hash = "sha256:" + Convert.ToHexStringLower(await SHA256.HashDataAsync(body, token));
+            if (LocalInventory.Inspect(held, false) != stamp || !local.Unchanged() || !parent.Unchanged() ||
+                !Session.Allows(path, true, hash, pair.Remote.Hash)) throw new IOException();
+            current = new(_scope, path, pair, new Node(stamp, hash));
+        }
+        if (current == null) throw new IOException();
+        if (!accept)
+        {
+            _candidate = current;
+            return $"Replace {current.Path} • {current.Before.Local.Size} B → {current.After.Size} B";
+        }
+        var expected = _candidate;
+        _candidate = null;
+        if (expected != current) throw new IOException();
+        admission.Verify(token);
+        _store.SetConfig(SaveKey(current.Path), JsonSerializer.Serialize(current));
+        _store.RecordActivity(Guid.NewGuid().ToString("N"), Backend, _scope, ActivityKind.Review,
+            ActivityState.Waiting, current.Path, source: ActivitySource.User, reason: "Replacement reviewed. Awaiting reconciliation.");
+        return "Reviewed • Waiting for reconciliation";
+    }
+
+    internal static bool SameObject(LocalInventory.Stamp a, LocalInventory.Stamp b) =>
+        a.Id != 0 && a.Id == b.Id && a.Volume == b.Volume && a.Created == b.Created;
+
     private async Task Reconcile(CancellationToken token)
     {
         _admitted?.Verify(token);
@@ -200,10 +259,23 @@ internal sealed class ContinuousSync : IDisposable
             JsonSerializer.Deserialize<Pair>(x.Value) ?? throw new IOException(), StringComparer.OrdinalIgnoreCase);
         if (_admitted is { Initial: false })
             _admitted.RequireAll(baseline.ToDictionary(x => x.Key, x => x.Value.Local, StringComparer.Ordinal), baseline: true);
+        var approved = new Dictionary<string, Node?>(StringComparer.Ordinal);
         var left = await _files.Snapshot(_files.Local, token, (path, stamp) =>
-            Session?.AdmitsResidentSave(path) == true &&
-            baseline.TryGetValue(path, out var old) && old.Local.Hash != Node.Deferred &&
-            old.Local.Stamp.Id == stamp.Id && _admitted?.SameAdoptedFile(path, stamp) == true);
+        {
+            if (Session?.AdmitsResidentSave(path) != true || !baseline.TryGetValue(path, out var old) ||
+                old.Local.Hash == Node.Deferred || _admitted == null) return false;
+            if (SameObject(old.Local.Stamp, stamp) && _admitted.SameAdoptedFile(path, stamp)) return true;
+            var text = _store.GetConfig(SaveKey(path));
+            if (text == "") return false;
+            var saved = JsonSerializer.Deserialize<Replacement>(text) ?? throw new IOException();
+            if (saved.Scope != _scope || saved.Path != path || !SameObject(saved.After.Stamp, stamp)) return false;
+            if (SameObject(old.Local.Stamp, stamp)) approved.Add(path, null);
+            else if (saved.Before == old && saved.After.Stamp == stamp) approved.Add(path, saved.After);
+            else return false;
+            return true;
+        });
+        foreach (var (key, expected) in approved)
+            if (expected != null && left[key] != expected) throw new IOException();
         var right = await _files.Snapshot(_files.Remote, token);
         Session?.CheckProjection(right);
         if (Session != null) foreach (var online in Session.OnlinePaths)
@@ -365,14 +437,14 @@ internal sealed class ContinuousSync : IDisposable
                 job.Activity.Operation));
 
             Progress(0);
-            await Apply(change, job.Activity, change.Upload ? left : right, change.Upload ? right : left, Progress, token);
+            await Apply(approved.ContainsKey(change.Path), change, job.Activity, change.Upload ? left : right, change.Upload ? right : left, Progress, token);
             outstanding -= change.Bytes;
         }
         Show(conflicts.Count == 0 ? new("Watching both lab folders")
             : new("Needs attention • Conflicting edits", Blocked: true));
     }
 
-    private async Task Apply(Change c, GuardActivity activity, Dictionary<string, Node> source,
+    private async Task Apply(bool reviewed, Change c, GuardActivity activity, Dictionary<string, Node> source,
         Dictionary<string, Node> target, Action<long> progress, CancellationToken token)
     {
         var from = c.Upload ? _files.Local : _files.Remote;
@@ -388,7 +460,7 @@ internal sealed class ContinuousSync : IDisposable
         var adopted = _admitted?.Contains(current) == true;
         if (adopted && (!c.Upload || c.To != null || c.From == null || c.Prior == null)) throw new IOException();
         var plainSave = adopted && Session?.AdmitsResidentSave(current) == true &&
-            _admitted!.SameAdoptedFile(current, c.From!.Stamp) &&
+            (reviewed || _admitted!.SameAdoptedFile(current, c.From!.Stamp)) &&
             !new CloudPlaceholderService().QueryState(input).IsPlaceholder;
         using var src = c.From == null ? null : adopted && !plainSave
             ? _admitted!.LockResident(current, c.From.Stamp) : ContinuousFiles.Lock(input, c.From);

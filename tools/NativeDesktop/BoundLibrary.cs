@@ -23,7 +23,20 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
         internal string? Hash => Dir ? null : "sha256:" + SHA256;
         internal DateTimeOffset Time => DateTimeOffset.FromUnixTimeMilliseconds(Modified);
     }
-    private sealed record Reply(string State, string ID, Dictionary<string, Entry> Members, byte[]? Data, int Remaining, string[]? Restricted, int OpenObjects, int ChangesLeft, long Expires);
+    private sealed record Metrics(long Requests, long Connections, long Reused, long TLSms, long HTTPms, long ContentBytes);
+    private readonly System.Collections.Concurrent.ConcurrentQueue<Metrics> _recent = new();
+    private long _hits, _expiry;
+    private volatile string? _hold;
+    internal string? Hold => _hold ?? (Interlocked.Read(ref _expiry) is > 0 and var end &&
+        DateTimeOffset.UtcNow.ToUnixTimeSeconds() >= end ? "Lab authorization expired • Preserve files and renew" : null);
+    internal string Report(bool bound, bool pending) => JsonSerializer.Serialize(new
+    {
+        Calls = _recent.ToArray(), CacheHits = Interlocked.Read(ref _hits),
+        Missing = NativeReadiness.Missing(catalog.Backend.Features,
+            _broker is { HasExited: false } peer && NativeReadiness.SeparatePrincipal(peer), bound, pending).ToString()
+    });
+
+    private sealed record Reply(string State, string ID, Dictionary<string, Entry> Members, byte[]? Data, int Remaining, string[]? Restricted, int OpenObjects, int ChangesLeft, long Expires, Metrics? Stats);
     private const string Gate = "B7F36D28304F0A307AD5FCD71162EC58DBBEE6BB49C4AA9B8D5FF9B445FC16E2";
     private static string Digest(byte[] data) => "sha256:" + Convert.ToHexStringLower(SHA256.HashData(data));
     private static void Require(bool ok) { if (!ok) throw new IOException(); }
@@ -174,7 +187,7 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
         await _wire.WaitAsync(token);
         try
         {
-            Require(!_blocked && store.StillCurrent(store.ExpectedGeneration));
+            Require(!_blocked && Hold == null && store.StillCurrent(store.ExpectedGeneration));
             var dir = Path.Combine(AppContext.BaseDirectory, "private");
             using var pin = new LocalInventory(dir, null);
             var exe = Path.Combine(dir, "gate.exe");
@@ -237,6 +250,13 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
                 _restricted.Add(key);
                 if (kind != "retain") result.Members.Remove(key);
             }
+            if (result.Stats is { } metrics)
+            {
+                _recent.Enqueue(metrics);
+                while (_recent.Count > 64) _recent.TryDequeue(out _);
+            }
+            Interlocked.Exchange(ref _expiry, result.Expires);
+            if (result.Remaining <= 0) _hold = "Request budget exhausted • Keep this folder for recovery";
             var expiry = DateTimeOffset.FromUnixTimeSeconds(result.Expires).ToLocalTime();
             Allowance = $"Lab • {result.Remaining:N0} requests • {result.OpenObjects} slots • until {expiry:MMM d HH:mm}";
             return result;
@@ -262,12 +282,34 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
         _startup = null;
         _next = 0;
     }
+    // Check all pinned readers before publishing any new metadata. Treat an
+    // omission as uncertainty, even if other entries have valid newer data.
+    private void CheckPins(Dictionary<string, Entry> prior, Dictionary<string, Entry> current)
+    {
+        foreach (var (path, old) in prior)
+        {
+            var next = current.GetValueOrDefault(path);
+            if (next == old || next != null && !Seeds.Any(x => x.Name == path) &&
+                !IsOnline(path) && store.GetConfig(NativeAdmission.ArrivalKey(path)) == "") continue;
+            _blocked = true;
+            _hold = next == null ? "Remote evidence missing • Preserve local data" :
+                "Remote version changed • Reader rebinding needs review";
+            var proof = JsonSerializer.SerializeToUtf8Bytes(new { old, next });
+            var key = Digest(proof);
+            store.SetConfig("native-review/" + key, Encoding.UTF8.GetString(proof));
+            store.RecordActivity(key, SqliteMetadataStore.ContinuousBackend, Scope,
+                ActivityKind.Conflict, ActivityState.Blocked, path, source: OpenCfDrive.Core.Control.ActivitySource.Remote, reason: _hold);
+            throw new IOException();
+        }
+    }
+
     internal async Task Bind(bool initial, CancellationToken token)
     {
         var result = await Call("list", token);
         var members = result.Members;
         Require(Folders.All(name => members.TryGetValue(name, out var dir) && dir.Dir));
         var baseline = initial ? null : JsonSerializer.Deserialize<Dictionary<string, Entry>>(store.GetConfig("library-snapshot"));
+        if (baseline != null) CheckPins(baseline, members);
         foreach (var (name, text) in Seeds)
         {
             var file = members[name];
@@ -337,7 +379,11 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
         try
         {
             Require(!_blocked && _seen[entry.Path] == entry);
-            if (_cache.TryGetValue(entry, out var hit)) return hit;
+            if (_cache.TryGetValue(entry, out var hit))
+            {
+                Interlocked.Increment(ref _hits);
+                return hit;
+            }
             var result = await Call("get", token, entry.Path, entry);
             var data = result.Data ?? throw new IOException();
             Require(_seen[entry.Path] == entry && result.Members[entry.Path] == entry &&
@@ -355,6 +401,12 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
         Require(entry.Hash == Digest(expected));
         return Fetch(entry, token);
     }
+    internal async Task RevalidateSelection(CancellationToken token)
+    {
+        var current = await Call("list", token);
+        Require(Matches(_seen, current.Members));
+    }
+
     internal async Task Revalidate(string key, byte[] data, CancellationToken token)
     {
         var result = await Call("list", token);
@@ -383,6 +435,7 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
         var first = Interlocked.Exchange(ref _startup, null);
         var result = first != null && Environment.TickCount64 <= _startupUntil ? first : await Call("list", token);
         var rows = result.Members;
+        CheckPins(before, rows);
         Require(before.Keys.All(rows.ContainsKey));
         if (Matches(rows, before))
         {

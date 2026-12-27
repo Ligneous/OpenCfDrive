@@ -37,7 +37,7 @@ internal sealed class ContinuousFiles : IDisposable
     public ContinuousFiles(string parent, bool initialize, NativeAdmission? admitted = null)
     {
         _admitted = admitted;
-        Local = Path.Combine(parent, "LabLocal");
+        Local = admitted?.Root ?? Path.Combine(parent, "LabLocal");
         Remote = Path.Combine(parent, "LabRemote");
         Vault = Path.Combine(parent, "LabVault");
         using var safe = new LocalInventory(parent, null);

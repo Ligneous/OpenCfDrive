@@ -28,8 +28,67 @@ public sealed partial class CloudSyncEngine
     }
 }
 
-// A bounded resident-only continuation of a complete synthetic handoff.
-// Incoming replacements of adopted items still require independent review.
+// Negative capability checks only. No caller-supplied flags can grant access.
+// A different SID by itself proves neither token restriction nor network policy.
+[Flags]
+internal enum NativeBarrier
+{
+    Inventory = 1, ChangeFeed = 2, ImmutableRead = 4, ConditionalWrite = 8,
+    Principal = 16, Egress = 32, IpcPolicy = 64, AntiRollback = 128,
+    RootContinuity = 256, Pending = 512, Deployment = 1024, SoleCopy = 2048
+}
+
+internal static class NativeReadiness
+{
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(Microsoft.Win32.SafeHandles.SafeProcessHandle process,
+        uint access, out SafeAccessTokenHandle token);
+
+    internal static bool SeparatePrincipal(System.Diagnostics.Process broker)
+    {
+        if (!OpenProcessToken(broker.SafeHandle, 8, out var token)) return false;
+        using (token)
+        using (var peer = new System.Security.Principal.WindowsIdentity(token.DangerousGetHandle()))
+        using (var self = System.Security.Principal.WindowsIdentity.GetCurrent())
+            return peer.User != null && self.User != null && !self.User.Equals(peer.User);
+    }
+
+    internal static NativeBarrier Missing(BackendFeatures features, bool distinctPrincipal, bool bound, bool pending)
+    {
+        var missing = NativeBarrier.Inventory | NativeBarrier.ChangeFeed | NativeBarrier.Egress |
+            NativeBarrier.IpcPolicy | NativeBarrier.AntiRollback | NativeBarrier.Deployment | NativeBarrier.SoleCopy;
+        if (!distinctPrincipal) missing |= NativeBarrier.Principal;
+        if (!bound) missing |= NativeBarrier.RootContinuity;
+        if (pending) missing |= NativeBarrier.Pending;
+        if (features.Versions != VersionEvidence.ImmutableRevision) missing |= NativeBarrier.ImmutableRead;
+        if (features.Conditions != ConditionSupport.VerifiedAtomic) missing |= NativeBarrier.ConditionalWrite;
+        return missing;
+    }
+}
+
+internal enum NativeRecovery { Hold, Register, Convert, Attach, Recall, Retire, VerifyOutside }
+
+// A saved ticket is necessary but insufficient. Never infer ownership
+// from the presence of a registration or from a matching path alone.
+internal static class NativeLifecycle
+{
+    internal static NativeRecovery Decide(string phase, bool registered, bool outside,
+        bool activated, bool continuous, bool uncertain)
+    {
+        if (uncertain || !continuous || registered == outside) return NativeRecovery.Hold;
+        return phase switch
+        {
+            "Register" when !activated => registered ? NativeRecovery.Convert : NativeRecovery.Register,
+            "Convert" when registered => activated ? NativeRecovery.Attach : NativeRecovery.Convert,
+            "Attached" when registered && activated => NativeRecovery.Attach,
+            "Recall" when registered && activated => NativeRecovery.Recall,
+            "Retire" when registered && activated => NativeRecovery.Retire,
+            "Unregister" when activated => registered ? NativeRecovery.Retire : NativeRecovery.VerifyOutside,
+            _ => NativeRecovery.Hold
+        };
+    }
+}
+
 internal sealed class NativeAdmission
 {
     private readonly SqliteMetadataStore _store;
@@ -47,13 +106,15 @@ internal sealed class NativeAdmission
     private string? _binding;
     internal bool Initial { get; private set; }
 
+    internal string Root => _root;
+
     private NativeAdmission(SqliteMetadataStore store, ICloudBackend backend, string approval,
-        FileStream lease, EventWaitHandle ownership, bool initial)
+        FileStream lease, EventWaitHandle ownership, bool initial, string? selectedRoot)
     {
         _store = store;
         _backend = backend;
         _identity = backend.Identity;
-        _root = Path.Combine(Path.GetDirectoryName(store.DbPath)!, "LabLocal");
+        _root = selectedRoot ?? Path.Combine(Path.GetDirectoryName(store.DbPath)!, "LabLocal");
         _approval = approval;
         _rootId = CloudPlaceholderService.RootIdentity(_root) ?? throw new IOException();
         _lease = lease;
@@ -77,12 +138,12 @@ internal sealed class NativeAdmission
 
     internal static async Task<NativeAdmission> ReviewAsync(SqliteMetadataStore store, ICloudBackend backend,
         string approval, IAdoptionTarget target, FileStream lease, EventWaitHandle ownership,
-        bool initial, CancellationToken token, string? arrival = null)
+        bool initial, CancellationToken token, string? arrival = null, string? selectedRoot = null)
     {
         if (backend is not NativeKoofrBackend || await backend.CheckAsync(token) != ConnectionState.Ready ||
             backend.Identity.ScopeDigest != target.Scope || store.PendingHold() != null ||
             !store.StillCurrent(store.ExpectedGeneration)) throw new IOException();
-        var bound = new NativeAdmission(store, backend, approval, lease, ownership, initial);
+        var bound = new NativeAdmission(store, backend, approval, lease, ownership, initial, selectedRoot);
         foreach (var key in bound._rows.Keys.ToArray())
         {
             if (store.GetConfig(ArrivalKey(key)) == "") continue;

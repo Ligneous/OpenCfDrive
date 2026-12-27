@@ -55,3 +55,30 @@ Discovered files have individual placeholder identities and independent activity
 - **Safety** — Separate credentials and egress across principals and add rollback-resistant state. Preserve uncertain receipts and sole local copies independently of ordinary activity retention.
 - **Scale** — Replace per-directory rescans with verified change tracking where supported. Bound memory and request cost of untrusted large trees and validate partial reads against reliable version evidence.
 - **Desktop** — Exercise upgrade, sign-out, shell integration, recovery and removal with live pending work in isolation. The compatibility installer and the synthetic MSI do not establish live lifecycle coverage.
+
+## Direct-root alpha
+
+A controlled local choice under the experimental client's Existing directory maps to an enrolled test subtree. The paired inventory remains an independent allowlist. The selected directory itself is registered. Its database, evidence and retained copies live outside the root. This is a closed collection, with no inference of absence in an arbitrary provider listing.
+
+Close hides the window. Pause preserves the queue. Worker exit leaves the registration and sealed session in place. Online data can be unavailable until reconnection. Explicit disconnection requires an empty queue and a verified ordinary copy of every managed file. Recovery validates the original approval, generation, registration, root identity and retirement manifest. Failed checks leave the data for review. Never use uninstall to resolve an interrupted disconnect.
+
+Atomic file replacement requires an explicit second inspection of the changed identity and both versions. The client records lineage separately from a confirmed transfer. Changed or missing reader evidence blocks access and preserves the competing observations. A new identity at the same path does not establish intent.
+
+### Production admission
+
+The worker reports negative checks using its actual broker process token, backend capabilities and durable state. A clean result for one check grants no rights. Production activation remains disabled.
+
+| Requirement | Available evidence | Missing for production |
+| --- | --- | --- |
+| Directory ownership | Direct lab binding and NTFS checks | General root selection and provider handoff |
+| Inventory | Approved experiment members | Complete, consistent arbitrary traversal |
+| Discovery | Budgeted polling | Durable changes or verified reconciliation |
+| Versions | Object metadata and verified bodies | Immutable reads and atomic mutation conditions |
+| Network | Restricted routes | Independently enforced egress policy |
+| Process separation | Token user comparison | Distinct principal, authenticated IPC and enforced access policy |
+| Durable authority | Session seal and paired journals | Independent rollback witness |
+| Recovery | Phase checks and retirement manifest | Full crash matrix including ambiguous provider state |
+| Local-only data | Refuse pending disconnect or uncertain replacement | Independent recovery of every unconfirmed copy |
+| Deployment | Disposable installation exercises | Direct-root upgrade, reconnect and removal under faults |
+
+Evaluate a separate broker identity and narrowly scoped [pipe access](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights), restricted client [AppContainer](https://learn.microsoft.com/en-us/windows/win32/secauthz/appcontainer-isolation) compatibility and enforceable [network policy](https://learn.microsoft.com/en-us/windows/win32/fwp/windows-filtering-platform-start-page) on disposable systems first. Test denial of secret access and direct egress, broker shutdown and removal of test-only policies. Same-user protection cannot establish those guarantees.

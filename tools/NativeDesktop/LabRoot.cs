@@ -18,6 +18,16 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
 {
 #if LIVE_LAB
     internal LiveLibrary Live { get; } = new(store, catalog);
+#if LIBRARY_LAB
+    internal LabSession? Session { get; set; }
+    private void Phase(string value)
+    {
+        if (Session == null) return;
+        Session.Verify(store);
+        store.SetConfig("AlphaPhase", value);
+        Require(store.GetConfig("AlphaPhase") == value);
+    }
+#endif
     private NativeAdmission? _admission;
 #if LIBRARY_LAB
     internal void AcceptDirectory(string key)
@@ -96,19 +106,24 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
 #else
     private static readonly byte[] Purpose = "OpenCfDrive.TemporaryRoot/20"u8.ToArray();
 #endif
-    internal sealed record Resume(string Workspace, string Generation, Guid Root, Guid Provider, AdoptionPlan Plan);
+    internal sealed record Resume(string Workspace, string Generation, Guid Root, Guid Provider, AdoptionPlan Plan, string? Directory = null);
 
     internal string Ticket(bool detach)
     {
         Verify();
         Require(store.PendingHold() == null && store.GetConfig(NativeRevision.Pending) == "" &&
             store.StillCurrent(store.ExpectedGeneration) && _connection?.ActiveDownloads == 0);
+        _detach = detach;
+        return Encode();
+    }
+
+    private string Encode()
+    {
         var ticket = new Resume(Path.GetFileName(NativeWorker.DirectoryPath)["ocfd-native20-".Length..],
-            store.ExpectedGeneration!, _id, _provider, _plan!);
+            store.ExpectedGeneration!, _id, _provider, _plan!, _root);
         var value = Convert.ToBase64String(System.Security.Cryptography.ProtectedData.Protect(
             System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(ticket), Purpose,
             System.Security.Cryptography.DataProtectionScope.CurrentUser));
-        _detach = detach;
         return value;
     }
 
@@ -122,6 +137,34 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
 
     internal async Task<ContinuousSync> Reconnect(Resume saved, Action notify, CancellationToken token)
     {
+#if LIBRARY_LAB
+        if (Session != null)
+        {
+            Require(saved.Directory == _root);
+            if (store.GetConfig("AlphaPhase") is "Register" or "Convert")
+            {
+                Require(store.PendingHold() == null && store.GetConfig("AdoptionActivated") == "");
+                _id = saved.Root;
+                _provider = saved.Provider;
+                _plan = saved.Plan;
+                _held = LocalInventory.Open(_root, true);
+                Require(CloudPlaceholderService.RootIdentity(_root) == _plan.RootId);
+                if (SyncRootRegistrar.RegistrationMatches(_root, _id, _provider))
+                {
+                    _registered = true;
+                    Verify();
+                }
+                else
+                {
+                    Require(store.GetConfig("AlphaPhase") == "Register");
+                    Outside(_root);
+                    Register();
+                }
+                return await ConvertAndStart(_plan, notify, token);
+            }
+            Require(store.GetConfig("AlphaPhase") is "Attached" or "Recall");
+        }
+#endif
         _id = saved.Root;
         _provider = saved.Provider;
         _plan = saved.Plan;
@@ -139,7 +182,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         if (Live.HasArrival) arrival = Arrival;
 #endif
         var proof = await NativeAdmission.ReviewAsync(store, catalog.Backend, _plan.Approval,
-            target, _lease, _ownership, false, token, arrival);
+            target, _lease, _ownership, false, token, arrival, _root);
         var pin = await catalog.Backend.StatAsync(Original, token);
         var row = store.GetByRemotePath(Original) ?? throw new IOException();
         if (row.Hash != pin.Hash)
@@ -185,6 +228,14 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         Require(_plan == null);
         foreach (var side in new[] { _root, NativeWorker.RemotePath })
         {
+#if LIBRARY_LAB
+            if (Session != null && side == _root)
+            {
+                using var selected = new LocalInventory(side, null);
+                Outside(side);
+                continue;
+            }
+#endif
             ContinuousFiles.NewFolder(side);
             using var held = new LocalInventory(side, null);
             Outside(side);
@@ -204,7 +255,22 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
                 file.Write(NativeSample.Body(text));
             }
         }
-        var (plan, report) = await store.PreviewAdoptionAsync(_root, catalog.Binding, catalog, token);
+        var issues = new List<string>();
+        var (plan, report) = await store.PreviewAdoptionAsync(_root, catalog.Binding, catalog, token, row =>
+        {
+            if (row.Finding is not (Finding.Identical or Finding.Directory))
+                issues.Add($"{row.Finding} • {row.LocalPath ?? row.RemotePath} • {row.Reason}");
+        });
+#if LIBRARY_LAB
+        if (Session != null && (issues.Count > 0 || plan.Excluded != 0))
+        {
+            var review = Path.Combine(NativeWorker.DirectoryPath, "Review.txt");
+            using var output = new FileStream(review, FileMode.CreateNew, FileAccess.Write, FileShare.Read);
+            using var writer = new StreamWriter(output);
+            foreach (var issue in issues) writer.WriteLine(issue);
+            return $"Review required • {report.MatchedFiles} matched • {issues.Count} exceptions";
+        }
+#endif
 #if LIBRARY_LAB
         Require(plan.Excluded == 0 && report.MatchedFiles == NativeSample.Payloads().Length &&
             report.ReusableBytes == NativeSample.Payloads().Sum(p => NativeSample.Body(p.Text).Length));
@@ -269,6 +335,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
                     Require(names.Remove(item.Path) && item.Snapshot != null &&
                         item.Directory == LiveLibrary.Folders.Contains(item.Path));
                     if (!item.Directory) continue;
+                    Outside(ContinuousFiles.Full(_root, item.Path));
                     using var sub = new LocalInventory(ContinuousFiles.Full(_root, item.Path), item.Snapshot);
                     Check(sub, item.Path);
                 }
@@ -283,7 +350,22 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
 #endif
         }
         store.SaveAdoption(plan, plan.Approval);
+#if LIBRARY_LAB
+        if (Session != null)
+        {
+            Session.Save(store, Encode());
+            Phase("Register");
+        }
+#endif
         Register();
+        return await ConvertAndStart(plan, notify, token);
+    }
+
+    private async Task<ContinuousSync> ConvertAndStart(AdoptionPlan plan, Action notify, CancellationToken token)
+    {
+#if LIBRARY_LAB
+        Phase("Convert");
+#endif
         var pin = await catalog.Backend.StatAsync(Original, token);
         var source = await catalog.Backend.BindVersionAsync(pin, token);
         _reader = new NativeEpoch(new RecallWindow(this, source, _expected));
@@ -296,7 +378,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         _ownership = SqliteMetadataStore.OwnRoot(_root);
         _lease = store.AcquireAdoption();
         var proof = await NativeAdmission.ReviewAsync(store, catalog.Backend, plan.Approval,
-            target, _lease, _ownership, true, token);
+            target, _lease, _ownership, true, token, selectedRoot: _root);
         var sync = CloudSyncEngine.OpenNativeLab(store, catalog.Backend, notify, proof);
 #if LIVE_LAB
         sync.Session = Live;
@@ -306,6 +388,9 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         {
             await sync.Run(token);
             Require(!proof.Initial && !sync.Progress.Blocked && catalog.Backend.BytesReceived == 0);
+#if LIBRARY_LAB
+            Phase("Attached");
+#endif
             _active = true;
             return sync;
         }
@@ -616,8 +701,12 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         using (var data = File.OpenRead(path))
         {
             Require(data.Length == stamp.Size && System.Security.Cryptography.SHA256.HashData(data).SequenceEqual(expected));
-            var initial = key == Original ? _expected : OtherSample(key);
-            if (data.Length != catalogSize || !_cloud.QueryState(path).InSync ||
+            var initial =
+#if LIBRARY_LAB
+                Session != null && store.GetConfig("AlphaPhase") == "Retire" ? null :
+#endif
+                key == Original ? _expected : OtherSample(key);
+            if (initial == null || data.Length != catalogSize || !_cloud.QueryState(path).InSync ||
                 !System.Security.Cryptography.SHA256.HashData(initial).SequenceEqual(expected))
             {
                 // An edit can leave the provider length stale. Keep an independent
@@ -676,11 +765,102 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         Verify();
     }
 #endif
+#if LIBRARY_LAB
+    // A disconnect is a separate operation from exiting the worker. The
+    // manifest is durable before the first revert. Only a fully resident,
+    // matching object can be resumed, including after a partial revert.
+    private sealed record Retiring(long Id, long Size, byte[] Hash);
+    private bool _retiring;
+    internal void ResumeRetirement(Resume saved)
+    {
+        Require(Session != null && saved.Directory == _root && store.PendingHold() == null &&
+            store.GetPendingChanges().Count == 0 && store.GetConfig(NativeRevision.Pending) == "" &&
+            store.Continuous(store.GetConfig("desktop-roots"), false).Queue.Count == 0);
+        _held = LocalInventory.Open(_root, true);
+        Require(CloudPlaceholderService.RootIdentity(_root) == saved.Plan.RootId);
+        _id = saved.Root;
+        _provider = saved.Provider;
+        _plan = saved.Plan;
+        _ownership = SqliteMetadataStore.OwnRoot(_root);
+        _lease = store.AcquireAdoption();
+        _registered = SyncRootRegistrar.RegistrationMatches(_root, _id, _provider);
+        if (!_registered)
+        {
+            Require(store.GetConfig("AlphaPhase") == "Unregister");
+            Outside(_root);
+        }
+        _retiring = true;
+    }
+
+    private void Retire(Dictionary<string, Retiring> items)
+    {
+        Require(Session != null && _plan != null && store.PendingHold() == null);
+        var pending = new HashSet<string>(items.Keys, StringComparer.Ordinal);
+        int count = 0;
+        void Walk(string dir, int depth, bool restore)
+        {
+            Require(depth <= 24);
+            foreach (var path in Directory.EnumerateFileSystemEntries(dir))
+            {
+                Require(++count <= ContinuousFiles.MaxEntries);
+                if (Directory.Exists(path))
+                {
+                    using var folder = LocalInventory.Open(path, true);
+                    _ = LocalInventory.Inspect(folder, true);
+                    Walk(path, depth + 1, restore);
+                    continue;
+                }
+                var key = Path.GetRelativePath(_root, path).Replace('\\', '/');
+                if (items.TryGetValue(key, out var expected))
+                {
+                    Require(pending.Remove(key) && store.GetByRemotePath(key)?.FileId == expected.Id);
+                    if (_cloud.QueryState(path).IsPlaceholder)
+                    {
+                        Require(restore && _registered && store.GetConfig("AlphaPhase") == "Retire");
+                        RestoreOrdinary(path, expected.Id, expected.Size, expected.Hash);
+                    }
+                }
+                using var file = LocalInventory.Open(path, false);
+                var stamp = LocalInventory.Inspect(file, false);
+                if (expected == null) continue;
+                using var body = File.OpenRead(path);
+                Require(unchecked((long)stamp.Id) == expected.Id &&
+                    System.Security.Cryptography.SHA256.HashData(body).SequenceEqual(expected.Hash) &&
+                    LocalInventory.Inspect(body.SafeFileHandle, false) == stamp);
+            }
+        }
+        Walk(_root, 0, true);
+        Require(pending.Count == 0);
+        _connection?.Dispose();
+        _connection = null;
+        if (_registered)
+        {
+            Verify();
+            Phase("Unregister");
+            Require(CfApi.CfUnregisterSyncRoot(_root) == 0);
+            _registered = false;
+        }
+        Outside(_root);
+        count = 0;
+        pending.UnionWith(items.Keys);
+        Walk(_root, 0, false);
+        Require(pending.Count == 0);
+    }
+#endif
+
     internal void Close(bool retain = false)
     {
         try
         {
             if (_active) _reader!.Capture().WaitForIdle(default).GetAwaiter().GetResult();
+#if LIBRARY_LAB
+            if (_retiring && !retain)
+            {
+                var proof = store.GetConfig("AlphaRetirement");
+                Retire(System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, Retiring>>(proof) ?? throw new IOException());
+                return;
+            }
+#endif
             if (!_registered || _detach || retain) return;
             Verify();
 #if LIBRARY_LAB
@@ -752,6 +932,21 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
             Require(_connection?.ActiveDownloads is null or 0);
             _reader?.Capture().WaitForIdle(default).GetAwaiter().GetResult();
             _reader?.DrainAsync(default).GetAwaiter().GetResult();
+#if LIBRARY_LAB
+            if (Session != null)
+            {
+                var items = checkedFiles.ToDictionary(pair => Path.GetRelativePath(_root, pair.Key).Replace('\\', '/'),
+                    pair =>
+                    {
+                        var row = rows[Path.GetRelativePath(_root, pair.Key).Replace('\\', '/')];
+                        return new Retiring(row.FileId, row.Size, pair.Value);
+                    }, StringComparer.Ordinal);
+                store.SetConfig("AlphaRetirement", System.Text.Json.JsonSerializer.Serialize(items));
+                Phase("Retire");
+                Retire(items);
+                return;
+            }
+#endif
             foreach (var (path, hash) in checkedFiles)
             {
                 var row = rows[Path.GetRelativePath(_root, path).Replace('\\', '/')];

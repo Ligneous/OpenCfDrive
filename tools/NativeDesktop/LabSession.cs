@@ -30,7 +30,7 @@ internal sealed class LabSession : IDisposable
 #if READ_ONLY_VISIT
         _folder = Path.Combine(local, "OpenCfDrive.Native.View22");
 #elif LIBRARY_LAB
-        _folder = Path.Combine(local, "OpenCfDrive.Native.Library23");
+        _folder = Path.Combine(local, NativeWorker.Direct ? "OpenCfDrive.Native.Alpha25" : "OpenCfDrive.Native.Library23");
 #elif LIVE_LAB
         _folder = Path.Combine(local, "OpenCfDrive.Native.Live22");
 #else
