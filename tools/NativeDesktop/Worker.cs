@@ -297,6 +297,23 @@ internal sealed class NativeWorker : IAsyncDisposable
 #endif
             return System.Text.Json.JsonSerializer.Serialize(snapshot);
         }
+#if LIBRARY_LAB
+        if (Direct && _reviewed && _replaced && _sync != null && !_paused &&
+            command is "inspect-save" or "accept-save")
+        {
+            await _gate.WaitAsync(token);
+            try
+            {
+                _lab.Verify();
+                var accept = command == "accept-save";
+                if (accept) await _lab.Live.RevalidateSelection(token);
+                var result = await _sync.ReviewReplacement(accept, token);
+                if (accept) _scheduler.RequestLocalRun();
+                return result;
+            }
+            finally { _gate.Release(); }
+        }
+#endif
         if (command is "pause" or "cancel") _sync?.Cancel();
         if (command == "resume")
         {

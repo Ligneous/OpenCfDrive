@@ -30,6 +30,17 @@ public sealed class ContinuousTests : IDisposable
         Assert.Equal(NativeRecovery.Hold, NativeLifecycle.Decide(phase, false, false, activated, true, false));
     }
 
+    [Fact]
+    public void ReusedIdentifierRequiresTheSameVolumeAndBirthTime()
+    {
+        var stamp = new Core.Migration.LocalInventory.Stamp(2, 3, 4, 5, 6);
+        Assert.True(ContinuousSync.SameObject(stamp, stamp with { Size = 20, WriteTime = 12 }));
+        Assert.False(ContinuousSync.SameObject(stamp, stamp with { Id = 7 }));
+        Assert.False(ContinuousSync.SameObject(stamp, stamp with { Volume = 7 }));
+        Assert.False(ContinuousSync.SameObject(stamp, stamp with { Created = 7 }));
+        Assert.False(ContinuousSync.SameObject(default, default));
+    }
+
     private string History => Path.Combine(_lab.FullName, "history.db");
     private string Local => Path.Combine(_lab.FullName, "LabLocal");
     private string Remote => Path.Combine(_lab.FullName, "LabRemote");

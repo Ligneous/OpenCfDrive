@@ -355,6 +355,12 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
         Require(entry.Hash == Digest(expected));
         return Fetch(entry, token);
     }
+    internal async Task RevalidateSelection(CancellationToken token)
+    {
+        var current = await Call("list", token);
+        Require(Matches(_seen, current.Members));
+    }
+
     internal async Task Revalidate(string key, byte[] data, CancellationToken token)
     {
         var result = await Call("list", token);

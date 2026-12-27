@@ -104,7 +104,7 @@ internal static class NativeDesktop
             stack.Controls.Add(Theme.Hint(existing));
             stack.Controls.Add(source);
             choice.Items.RemoveAt(0);
-            choice.SelectedIndex = 0;
+            choice.SelectedIndex = choice.Items.Count - 1;
         }
         stack.Controls.Add(Theme.Text("Choose a paired test folder"));
         stack.Controls.Add(Theme.Hint("Matches the same relative folder in the dedicated cloud lab. Reopen a saved session with its original selection."));
@@ -352,6 +352,10 @@ internal sealed class NativeSettings : Form
             pauseItem.Enabled = _pause.Enabled;
             pauseItem.Text = _pause.Text;
         };
+#if LIBRARY_LAB
+        if (NativeWorker.Direct)
+            menu.Add("Review replaced file", null, (_, _) => { Restore(); Run("inspect-save"); });
+#endif
         menu.Add("Settings", null, (_, _) => Restore());
         menu.Add("Exit lab", null, (_, _) =>
         {
@@ -679,6 +683,15 @@ internal sealed class NativeSettings : Form
             _snapshot = null;
             RefreshPanel();
             var result = await _link.Send(command);
+#if LIBRARY_LAB
+            if (command == "inspect-save" && result.StartsWith("Replace ", StringComparison.Ordinal))
+            {
+                if (MessageBox.Show(this, result + "\nA new file replaced the original. Allow this exact local copy to replace the previously verified test version?",
+                    "Review file identity change", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
+                result = await _link.Send("accept-save");
+            }
+#endif
 #if PORTABLE_CFAPI
             if (command == "persist" && result.StartsWith("Saved • ", StringComparison.Ordinal)) _saved = true;
 #endif
