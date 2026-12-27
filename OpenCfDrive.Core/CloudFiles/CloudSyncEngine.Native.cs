@@ -153,9 +153,12 @@ internal sealed class NativeAdmission
         if (_rootId != id || CloudPlaceholderService.RootIdentity(path) != id) throw new IOException();
         return stamp;
     }
-    internal void RequireAll(Dictionary<string, Node> side)
+    internal void RequireAll(Dictionary<string, Node> side, bool baseline = false)
     {
-        if (_rows.Keys.Concat(_arrivals.Keys).Any(key => !side.ContainsKey(key))) throw new IOException();
+        // Arrivals are registered before their first baseline transaction.
+        // A live snapshot must still account for every attached identity.
+        if (_rows.Keys.Any(key => !side.ContainsKey(key)) ||
+            !baseline && _arrivals.Keys.Any(key => !side.ContainsKey(key))) throw new IOException();
     }
 
     internal void ValidateInitial(Dictionary<string, Node> local, Dictionary<string, Node> remote)

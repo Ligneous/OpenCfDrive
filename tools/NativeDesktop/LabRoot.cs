@@ -368,8 +368,8 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
 #if LIBRARY_LAB
             if (owner.Live.IsOnline(path))
             {
-                var bytes = await owner.Live.OnlineBytes(path, token);
-                owner.CheckRead(path, bytes);
+                var (bytes, pin) = await owner.Live.ReadWindow(path, token);
+                owner.CheckRead(path, bytes, pin);
                 Require(offset >= 0 && length > 0 && length <= bytes.Length - offset);
                 return new MemoryStream(bytes, (int)offset, (int)length, false);
             }
@@ -572,7 +572,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         // Unregistration may silently skip a placeholder. Restore only this
         // admission's resident file, with writers and renames excluded.
         Verify();
-        var key = Path.GetFileName(path);
+        var key = Path.GetRelativePath(_root, path).Replace('\\', '/');
         Require(!_cloud.QueryState(path).Partial);
         // WRITE_DAC and FILE_READ_ATTRIBUTES, no data-access handle during revert.
         using var handle = CreateFileW(path, 0x40080, FileShare.Read, IntPtr.Zero,

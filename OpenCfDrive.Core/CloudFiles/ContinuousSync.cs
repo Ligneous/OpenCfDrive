@@ -198,7 +198,7 @@ internal sealed class ContinuousSync : IDisposable
         var baseline = db.Files.ToDictionary(x => x.Key, x =>
             JsonSerializer.Deserialize<Pair>(x.Value) ?? throw new IOException(), StringComparer.OrdinalIgnoreCase);
         if (_admitted is { Initial: false })
-            _admitted.RequireAll(baseline.ToDictionary(x => x.Key, x => x.Value.Local, StringComparer.Ordinal));
+            _admitted.RequireAll(baseline.ToDictionary(x => x.Key, x => x.Value.Local, StringComparer.Ordinal), baseline: true);
         var left = await _files.Snapshot(_files.Local, token);
         var right = await _files.Snapshot(_files.Remote, token);
         Session?.CheckProjection(right);

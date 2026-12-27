@@ -267,6 +267,15 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
         }
     }
 
+    internal async Task<(byte[] Data, string Pin)> ReadWindow(string path, CancellationToken token)
+    {
+        Require(IsOnline(path));
+        var version = _seen[path];
+        var bytes = await Fetch(version, token);
+        Require(_seen[path] == version && !_blocked);
+        return (bytes, "md5:" + version.MD5);
+    }
+
     internal async Task<byte[]> OnlineBytes(string path, CancellationToken token)
     {
         Require(IsOnline(path));
@@ -283,7 +292,8 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
             var result = await Call("get", token, entry.Path, entry);
             var data = result.Data ?? throw new IOException();
             Require(_seen[entry.Path] == entry && result.Members[entry.Path] == entry &&
-                entry.Hash == Digest(data) && entry.Size == data.LongLength);
+                entry.Hash == Digest(data) && entry.Size == data.LongLength &&
+                entry.MD5 == Convert.ToHexStringLower(MD5.HashData(data)));
             if (_cache.Keys.Sum(k => k.Size) + data.LongLength > 16 << 20) _cache.Clear();
             _cache[entry] = data;
             return data;

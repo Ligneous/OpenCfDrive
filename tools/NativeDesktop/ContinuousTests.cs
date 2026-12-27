@@ -36,6 +36,29 @@ public sealed class ContinuousTests : IDisposable
     }
 
     [Fact]
+    public void IndependentArrivalBindingsAreRequiredEvenForEmptyNestedMembers()
+    {
+        var store = Open();
+        var stamp = DateTimeOffset.UtcNow;
+        var scope = store.GetBinding();
+        foreach (var (key, size) in new[] { ("a/photo.png", 9), ("b/photo.png", 0) })
+        {
+            store.UpsertFile(key, ContinuousFiles.Full(Local, key), key, size + 42, true, false,
+                size, stamp, true, size, stamp.UtcDateTime, "digest");
+            var row = store.GetByRemotePath(key)!;
+            Assert.Throws<InvalidOperationException>(() =>
+                store.ObserveLabResidency(row, scope, 0, false, 0, arrival: true));
+            Assert.True(store.BindEvidence(NativeAdmission.ArrivalKey(key), "sealed"));
+            store.ObserveLabResidency(row, scope, 0, false, 0, arrival: true);
+            if (size > 0) store.ObserveLabResidency(row, scope, size, true);
+        }
+        var reopened = Open();
+        Assert.Equal(2, reopened.Activities(kind: ActivityKind.RemoteAdd).Count);
+        Assert.Single(reopened.Activities(kind: ActivityKind.Download));
+        Assert.Empty(reopened.Activities(kind: ActivityKind.Release));
+    }
+
+    [Fact]
     public void PartialRangeIsNotAFinishedDownloadAndSurvivesReopen()
     {
         var store = Open();
