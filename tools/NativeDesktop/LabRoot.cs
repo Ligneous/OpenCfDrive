@@ -51,7 +51,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         var parentPath = Path.GetDirectoryName(path)!;
         using var parent = LocalInventory.BoundRoot(_root, _admission!, parentPath);
         ContinuousFiles.Absent(path);
-        var created = _cloud.CreatePlaceholders(parentPath, [new(Path.GetFileName(path), Arrival, length, modified, false)]);
+        var created = _cloud.CreatePlaceholders(parentPath, [new(RemotePath: Arrival, RelativePath: Path.GetFileName(path), length, modified, false)]);
         Require(created.Created == 1 && created.Failed == 0);
         using var handle = LocalInventory.Open(path, false);
         var state = _cloud.QueryState(path);
