@@ -42,6 +42,7 @@ func (t *trafficReader) Read(b []byte) (int, error) {
 }
 
 type Config struct {
+	expanded                              bool
 	libraryRoot                           bool
 	libraryBytes                          int
 	Progress                              func(bool, int)
@@ -294,7 +295,7 @@ func (p probe) inspect(ctx context.Context, account [32]byte, mount string, coun
 	used := value[int64](detail["spaceUsed"])
 	// Koofr mount capacity is in MiB. Allow rounding of the nine-byte
 	// fixture but reject additional usage or any quota warning.
-	if total < 128 || !eq(detail["spaceUsed"], used) || used < 0 || used > 1 && (!p.libraryRoot || used > 17) || count < 3 && used != 0 ||
+	if total < 128 || p.expanded && (used > total || total-used < 64) || !eq(detail["spaceUsed"], used) || used < 0 || used > 1 && (!p.libraryRoot || used > 17 && (!p.expanded || used > 129 || total-used < 64)) || count < 3 && used != 0 ||
 		!eq(detail["overQuota"], false) || !eq(detail["almostOverQuota"], false) {
 		return none, errors.New("mount-quota")
 	}

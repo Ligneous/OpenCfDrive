@@ -120,6 +120,12 @@ func unseal(b []byte) ([]byte, error) { return protectLab(b, grantPurpose, false
 // Pin every component while reading. Reject links, redirected folders,
 // alternate streams, device paths, cloud placeholders and hard links.
 func readLabFile(name string, limit int64) ([]byte, error) {
+	return openChecked(name, limit, nil)
+}
+
+// A bounded broker session can keep read-only handles to the already
+// checked prefix. No write or delete sharing is granted on those files.
+func openChecked(name string, limit int64, held *prefixLocks) ([]byte, error) {
 	volume := filepath.VolumeName(name)
 	if limit <= 0 || limit > 128<<20 || len(volume) != 2 || !filepath.IsAbs(name) ||
 		filepath.Clean(name) != name || !filepath.IsLocal(name[3:]) || strings.ContainsAny(name[2:], ":/\x00") {
@@ -143,6 +149,9 @@ func readLabFile(name string, limit int64) ([]byte, error) {
 			}
 			current = filepath.Join(current, parts[i])
 		}
+		if held != nil && held.dirs[current] != nil {
+			continue
+		}
 		ptr, err = syscall.UTF16PtrFromString(current)
 		if err != nil {
 			return nil, candidateDenied
@@ -164,7 +173,11 @@ func readLabFile(name string, limit int64) ([]byte, error) {
 			syscall.CloseHandle(h)
 			return nil, candidateDenied
 		}
-		defer file.Close()
+		if held == nil {
+			defer file.Close()
+		} else {
+			held.files = append(held.files, file)
+		}
 		var data syscall.ByHandleFileInformation
 		t, err := syscall.GetFileType(h)
 		if err != nil || t != syscall.FILE_TYPE_DISK || syscall.GetFileInformationByHandle(h, &data) != nil ||
@@ -173,6 +186,9 @@ func readLabFile(name string, limit int64) ([]byte, error) {
 			return nil, candidateDenied
 		}
 		if parent {
+			if held != nil {
+				held.dirs[current] = file
+			}
 			continue
 		}
 		if data.NumberOfLinks != 1 || data.FileSizeHigh != 0 || data.FileSizeLow == 0 || int64(data.FileSizeLow) > limit {
@@ -227,7 +243,7 @@ func scopedCandidate(exe, dir string, now, hours int64) (writeprobe.Config, erro
 	policy, err := readLabFile(filepath.Join(filepath.Dir(exe), "policy.json"), 4096)
 	var rule enrollmentPolicy
 	if err != nil || !exactFields(policy, "emailHash", "userHash", "mount", "build", "candidate", "expires", "approved") ||
-		json.Unmarshal(policy, &rule) != nil || !rule.Approved || rule.Expires <= now || hours < 1 || hours > 72 || rule.Expires > now+hours*3600 ||
+		json.Unmarshal(policy, &rule) != nil || !rule.Approved || rule.Expires <= now || hours < 1 || hours > 168 || rule.Expires > now+hours*3600 ||
 		!excludedMount.MatchString(rule.Mount) {
 		return none, candidateDenied
 	}
