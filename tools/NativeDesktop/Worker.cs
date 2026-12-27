@@ -278,6 +278,12 @@ internal sealed class NativeWorker : IAsyncDisposable
         // A running copy owns the scheduler gate. Progress and the interrupt
         // signal must not wait behind that copy. Only the command loop changes
         // the pause bit, and only after dispatch has stopped or settled.
+#if LIBRARY_LAB
+        if (command == "network" && _reviewed)
+            return _lab.Live.Report(Direct && _store.GetConfig("AlphaPhase") == "Attached" &&
+                _store.StillCurrent(_store.ExpectedGeneration), _store.PendingHold() != null ||
+                _store.GetPendingChanges().Count != 0 || _store.Continuous(_store.GetConfig("desktop-roots"), false).Queue.Count != 0);
+#endif
         if (command == "progress")
         {
             var snapshot = _paused ? new DesktopProgress("Paused by you", Paused: true)
@@ -291,7 +297,9 @@ internal sealed class NativeWorker : IAsyncDisposable
             if (snapshot.Status == "Watching both lab folders")
                 snapshot = snapshot with { Status = "Watching • Dedicated Koofr lab" };
 #if LIBRARY_LAB
-            if (!snapshot.Blocked && !snapshot.Active && !_paused && _lab.Live.Allowance.Length > 0)
+            if (_lab.Live.Hold is { } reason)
+                snapshot = new DesktopProgress(reason, Blocked: true);
+            else if (!snapshot.Blocked && !snapshot.Active && !_paused && _lab.Live.Allowance.Length > 0)
                 snapshot = snapshot with { Status = _lab.Live.Allowance };
 #endif
 #endif

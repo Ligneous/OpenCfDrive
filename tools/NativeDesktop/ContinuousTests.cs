@@ -9,6 +9,20 @@ namespace OpenCfDrive.Tests;
 public sealed class ContinuousTests : IDisposable
 {
     private readonly DirectoryInfo _lab = Directory.CreateTempSubdirectory("continuous-contract-");
+    [Fact]
+    public void EvenStrongBackendEvidenceCannotElevateTheDesktop()
+    {
+        using var self = System.Diagnostics.Process.GetCurrentProcess();
+        Assert.False(NativeReadiness.SeparatePrincipal(self));
+        var blocked = NativeReadiness.Missing(new(default, default, default), false, false, true);
+        foreach (var reason in Enum.GetValues<NativeBarrier>()) Assert.True(blocked.HasFlag(reason));
+        var missing = NativeReadiness.Missing(new(default,
+            OpenCfDrive.Core.Backends.VersionEvidence.ImmutableRevision,
+            OpenCfDrive.Core.Backends.ConditionSupport.VerifiedAtomic), true, true, false);
+        Assert.True(missing.HasFlag(NativeBarrier.Egress | NativeBarrier.IpcPolicy | NativeBarrier.Inventory |
+            NativeBarrier.AntiRollback | NativeBarrier.Deployment | NativeBarrier.SoleCopy | NativeBarrier.ChangeFeed));
+    }
+
     [Theory]
     [InlineData("Register", false, false, "Register")]
     [InlineData("Register", true, false, "Convert")]
