@@ -19,7 +19,12 @@ internal static class HostedScale
     {
         public string Revision { get; } = Guid.NewGuid().ToString("N");
         public Task<InventoryListing> ListAsync(string directory, CancellationToken token)
-            => directory == "" ? Task.FromResult(new InventoryListing(rows, true)) : throw new IOException();
+            => directory switch
+            {
+                "" => Task.FromResult(new InventoryListing(rows, true)),
+                "empty-folder" => Task.FromResult(new InventoryListing([], true)),
+                _ => throw new IOException()
+            };
     }
 
     private static void Check(bool ok) { if (!ok) throw new IOException(); }
@@ -53,6 +58,10 @@ internal static class HostedScale
                 }
                 ids.Add(name, cloud.QueryState(Path.Combine(root, name)).FileId);
             }
+            foreach (var dir in new[] { root, peer })
+                Directory.CreateDirectory(Path.Combine(dir, "empty-folder"));
+            var folderId = cloud.QueryState(Path.Combine(root, "empty-folder")).FileId;
+            rows.Add(new CloudItem { Path = "empty-folder", Name = "empty-folder", IsDirectory = true });
             var inventory = new Frozen(rows.ToArray());
             var timer = Stopwatch.StartNew();
             var (plan, scan) = await store.PreviewAdoptionAsync(root, catalog.Binding, inventory, default);
@@ -77,8 +86,11 @@ internal static class HostedScale
                 Check(connection.Connect(root));
                 stage++;
                 var done = await store.AdoptAsync(root, plan.Approval, target, null, default);
-                Check(done.Verified == 1003 && done.Failed == 0 && converted == 1003);
-                Check(store.GetAll().All(r => ids[r.RemotePath] == r.FileId && r.IsHydrated && r.InSync));
+                Check(done.Verified == 1004 && done.Failed == 0 && converted == 1003);
+                var files = store.GetAll().Where(row => !row.IsDirectory).ToArray();
+                Check(files.Length == 1003 && files.All(r => ids[r.RemotePath] == r.FileId && r.IsHydrated && r.InSync));
+                Check(folderId != 0 && store.GetByRemotePath("empty-folder/") is
+                    { IsDirectory: true, InSync: true, IsPlaceholder: false } directory && directory.FileId == folderId);
                 stage++;
                 using var ownership = SqliteMetadataStore.OwnRoot(root);
                 using var lease = store.AcquireAdoption();
@@ -95,7 +107,7 @@ internal static class HostedScale
                 await sync.Run(default);
                 Check(File.ReadAllText(Path.Combine(peer, "after.txt")) == "after");
                 File.AppendAllText(Path.Combine(Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY")!),
-                    $"Native frozen fixture: 1003 files, 12021 bytes, zero initial transfers; including edit {timer.ElapsedMilliseconds} ms.\n");
+                    $"Native frozen fixture: 1003 files, one empty folder, 12021 bytes, zero initial transfers; including edit {timer.ElapsedMilliseconds} ms.\n");
             }
             finally
             {

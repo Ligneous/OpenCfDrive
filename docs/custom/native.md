@@ -39,3 +39,19 @@ The opt-in LibraryLab variant adds a separately enrolled broker to the temporary
 Each dispatch reserves cumulative capacity and a unique operation identifier. Only a positive receipt and independent metadata and body checks permit confirmation. Matching content alone cannot prove execution. A specifically reviewed create with a receipt but inaccessible content may be permanently excluded. Retain the queue, guard, original, local snapshot and audit trail. Do not infer that the bytes were verified or repeat that request. Unknown members, ambiguous paths and missing entries stop discovery. Neither an omitted member nor a local rename authorizes a delete.
 
 Discovery backs off when idle and reserves the tail of the allowance for explicit checks. The pinned SDK exposes listing and object queries without a verified change cursor. A local projection is not the source of authority. The broker independently enumerates the enrolled subtree and checks prior versions on each mutation. One additional online-only arrival can bind to a separate sealed file identity. Other additions use verified whole-file intake. Updating a currently admitted placeholder still requires independent revision review. Same-user storage does not defend against joint rollback.
+
+## Workspace acceptance
+
+The portable library build reads an adjacent test selection. A relative folder below `pairs` selects the same broker subtree. A fresh temporary working copy is the conversion target. Ancestors, ordinary file IDs, links, case and normalized paths are checked before adoption. The preview covers the intersection approved for this experiment. An unverified or changed selection cannot start. A complete manifest for the registered test tree says nothing about a different library.
+
+Keep one broker per worker. The broker rechecks the grant and journal on each command. It pins the verified request prefix against writes and deletion and checks both journals and subsequent reservations. A new process starts cold. The extension carries forward previous spend and cannot replenish on a rebind. Neither two local files nor a user-scoped secret prevents coordinated rollback by the same user.
+
+Discovered files have individual placeholder identities and independent activity bindings. A callback consumes only a pinned, verified object. The first range may fetch the complete bounded object. No immutable random-access guarantee is assumed. A clean exit may recall outstanding online files to preserve ordinary files before deregistration. After access denial keep the immutable source and unresolved evidence. A positive metadata receipt alone cannot prove readable content.
+
+### Remaining entry conditions
+
+- **Product** — Bind working roots directly to independently owned directories, reconcile exclusions per item, recover interrupted attachment and support safe identity replacement after editor saves.
+- **Server** — Establish absence, condition and move semantics with independent destination and source evidence. An incomplete listing cannot authorize a delete. Keep historical content recovery disabled without byte-level evidence.
+- **Safety** — Separate credentials and egress across principals and add rollback-resistant state. Preserve uncertain receipts and sole local copies independently of ordinary activity retention.
+- **Scale** — Replace per-directory rescans with verified change tracking where supported. Bound memory and request cost of untrusted large trees and validate partial reads against reliable version evidence.
+- **Desktop** — Exercise upgrade, sign-out, shell integration, recovery and removal with live pending work in isolation. The compatibility installer and the synthetic MSI do not establish live lifecycle coverage.
