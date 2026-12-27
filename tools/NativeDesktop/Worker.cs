@@ -95,8 +95,17 @@ internal sealed class NativeWorker : IAsyncDisposable
 #endif
 #endif
             var backend = _inventory.Backend;
-            if (await backend.CheckAsync(token) != ConnectionState.Ready ||
-                !(await _inventory.ListAsync("", token)).Complete) throw new IOException();
+            if (await backend.CheckAsync(token) != ConnectionState.Ready) throw new IOException();
+#if LIBRARY_LAB
+            // Before Scan there is no remote selection. The flat offline
+            // fixture cannot stand in for a recursive broker inventory.
+            if (!_reviewed && !_scanned)
+            {
+                _healthy = true;
+                return;
+            }
+#endif
+            if (!(await _inventory.ListAsync("", token)).Complete) throw new IOException();
             _healthy = true;
             if (_reviewed && _sync != null) await _sync.Run(token);
             _replaced = false;
