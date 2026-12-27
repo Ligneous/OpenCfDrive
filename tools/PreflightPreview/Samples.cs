@@ -307,7 +307,10 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
                 "/api/v2/user" => new { id = "sample" },
                 mount => new { id = "native", origin = "hosted", type = "device", owner = new { id = "sample" },
                     online = true, isPrimary = true, isShared = false, permissions = new { READ = true } },
-                mount + "/files/list?path=%2Fsample%2Fcatalog" => new { files },
+                var route when files.Any(f => route == mount + "/files/list?path=" +
+                    Uri.EscapeDataString(f.path[..f.path.LastIndexOf('/')])) =>
+                    new { files = files.Where(f => route == mount + "/files/list?path=" +
+                        Uri.EscapeDataString(f.path[..f.path.LastIndexOf('/')])).ToArray() },
                 var route => files.Single(f => route == mount + "/files/info?path=" + Uri.EscapeDataString(f.path))
             };
             return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
