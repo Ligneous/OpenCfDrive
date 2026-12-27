@@ -72,7 +72,7 @@ internal sealed class NativeAdmission
         var bound = new NativeAdmission(store, backend, approval, lease, ownership, initial);
         if (arrival != null)
         {
-            if (initial || arrival != "arrival.txt" || !bound._rows.Remove(arrival, out var row))
+            if (initial || !bound.ValidArrival(arrival) || !bound._rows.Remove(arrival, out var row))
                 throw new IOException();
             bound.AttachArrival(row, false);
         }
@@ -112,11 +112,15 @@ internal sealed class NativeAdmission
     // The original approval remains sealed. A later, independently
     // observed placeholder has a separate binding and cannot replace an
     // adopted member or become an outgoing transfer source.
+    private bool ValidArrival(string name) => _store.GetConfig("library-arrival") is { Length: > 0 } saved
+        ? saved == name && MigrationPreflight.ValidName(name)
+        : name == "arrival.txt";
+
     internal void AttachArrival(FileRecord row, bool first)
     {
-        if (Initial || _arrival != null || row.RemotePath != "arrival.txt" ||
+        if (Initial || _arrival != null || !ValidArrival(row.RemotePath) ||
             _rows.ContainsKey(row.RemotePath) || !row.IsPlaceholder || row.IsDirectory ||
-            !row.InSync || row.Size != 13 || row.FileIdentity != row.RemotePath ||
+            !row.InSync || (_store.GetConfig("library-arrival") == "" ? row.Size != 13 : row.Size is <= 0 or > 4194304) || row.FileIdentity != row.RemotePath ||
             row.LocalPath != Path.Combine(_root, row.RemotePath) || row.Hash == null ||
             row.FileId == 0 || _store.PendingHold() != null || !_store.StillCurrent(_store.ExpectedGeneration))
             throw new IOException();

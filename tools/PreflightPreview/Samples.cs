@@ -176,6 +176,19 @@ internal sealed class KoofrSample : IKoofrMetadata, IRemoteInventory
 // The native backend itself continues to expose observational listings.
 internal sealed class NativeSample : IRemoteInventory, IDisposable
 {
+    internal static byte[] Body(string text) =>
+#if LIBRARY_LAB
+        Convert.FromBase64String(text);
+    internal static CloudItem[]? Selection;
+#else
+        Encoding.UTF8.GetBytes(text);
+#endif
+    internal static string Primary =>
+#if LIBRARY_LAB
+        Payloads()[0].Name;
+#else
+        "original";
+#endif
     internal static Func<string, DateTimeOffset> ObservedTime = _ => KoofrSample.Time;
 #if LIVE_LAB
     internal static Func<string, byte[], CancellationToken, Task<byte[]>>? Download;
@@ -184,7 +197,9 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
     internal string Binding => _backend.Identity.ScopeDigest;
     internal NativeKoofrBackend Backend => _backend;
     internal static (string Name, string Text)[] Payloads() =>
-#if READ_ONLY_VISIT
+#if LIBRARY_LAB
+        OpenCfDrive.App.LiveLibrary.Seeds;
+#elif READ_ONLY_VISIT
         [("empty", ""), ("original", new string('v', 98327)), ("résumé.txt", "example")];
 #else
         [("empty", ""), ("original", new string('x', 65536)), ("résumé.txt", "example")];
@@ -197,6 +212,14 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
     public async Task<InventoryListing> ListAsync(string directory, CancellationToken token)
     {
         if (directory != "") throw new IOException();
+#if LIBRARY_LAB
+        if (Selection is { } bound)
+        {
+            token.ThrowIfCancellationRequested();
+            // Complete only for the explicitly reviewed, closed subset.
+            return new(bound, true);
+        }
+#endif
         var expected = Payloads();
         var keys = expected.Select(p => p.Name).ToArray();
         var result = await _backend.ProbeAsync("", keys, token);
@@ -204,7 +227,7 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
             throw new IOException();
         foreach (var (name, text) in expected)
         {
-            var data = Encoding.UTF8.GetBytes(text);
+            var data = Body(text);
             var match = result.Observed.Items.Single(i => i.Path == name);
             if (match.IsDirectory || match.Name != name || match.Size != data.Length ||
                 match.ModifiedTime != ObservedTime(name) ||
@@ -215,8 +238,8 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
 
     internal async Task CheckRangeAsync(CancellationToken token)
     {
-        const string path = "original";
-        var bytes = Encoding.UTF8.GetBytes(Payloads().Single(p => p.Name == path).Text);
+        var path = Primary;
+        var bytes = Body(Payloads().Single(p => p.Name == path).Text);
         var item = await _backend.StatAsync(path, token);
         if (item.Size != bytes.Length || item.ModifiedTime != ObservedTime(path) ||
             item.Hash != "md5:" + Convert.ToHexStringLower(MD5.HashData(bytes))) throw new IOException();
@@ -238,7 +261,7 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
         private readonly Dictionary<string, (byte[] Body, string Md5)> _payloads = Payloads().ToDictionary(
             p => p.Name, p =>
             {
-                var bytes = Encoding.UTF8.GetBytes(p.Name == "original" ? replacement ?? p.Text : p.Text);
+                var bytes = p.Name == Primary && replacement != null ? Encoding.UTF8.GetBytes(replacement) : Body(p.Text);
                 return (bytes, Convert.ToHexStringLower(MD5.HashData(bytes)));
             });
 
@@ -262,7 +285,7 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
             var files = _payloads.Select(p => new
             {
                 name = p.Key, path = root + "/" + p.Key, type = "file",
-                modified = (p.Key == "original" ? version ?? ObservedTime(p.Key) : ObservedTime(p.Key)).ToUnixTimeMilliseconds(),
+                modified = (p.Key == Primary ? version ?? ObservedTime(p.Key) : ObservedTime(p.Key)).ToUnixTimeMilliseconds(),
                 size = p.Value.Body.Length,
                 hash = p.Value.Md5
             }).ToArray();

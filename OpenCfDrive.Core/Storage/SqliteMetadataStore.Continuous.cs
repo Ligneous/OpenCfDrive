@@ -21,7 +21,8 @@ public sealed partial class SqliteMetadataStore
 
     internal const string ContinuousBackend = "NativeContinuous";
 
-    internal void ObserveSavedLabFile(string scope, string proof, string digest, Func<string> project)
+    internal void ObserveSavedLabFile(string scope, string proof, string digest, Func<string> project,
+        string path = "note.txt", long size = 11, string? operation = null, bool existing = true, string? snapshot = null)
     {
         using var db = OpenGuard();
         using var tx = db.BeginTransaction(deferred: false);
@@ -34,27 +35,37 @@ public sealed partial class SqliteMetadataStore
             SELECT q.Id FROM LabQueue q JOIN ActivityEvent a ON a.OperationId=q.Id
               JOIN SyncGuard g ON g.Id=$id
               WHERE q.Proof=$proof AND q.Digest=$digest AND a.Scope=$scope AND a.Backend=$backend
-              AND a.Kind='Upload' AND a.State='Unknown' AND a.Path='note.txt'
-              AND a.Related=('plan/'||g.Id||'/'||q.Digest) AND g.Bytes=11 AND g.Overwrites=1
+              AND a.Kind='Upload' AND a.State='Unknown' AND a.Path=$name
+              AND a.Related=('plan/'||g.Id||'/'||q.Digest) AND g.Bytes=$size AND g.Overwrites=1
               AND g.Deletes=0 AND g.Moves=0 AND g.Releases=0 AND (SELECT COUNT(*) FROM LabQueue)=1
-              AND EXISTS(SELECT 1 FROM LabIndex WHERE Path='note.txt');
+              AND EXISTS(SELECT 1 FROM LabIndex WHERE Path=$name)=$existing;
             """;
         cmd.Parameters.AddWithValue("$scope", scope);
         cmd.Parameters.AddWithValue("$id", hold.Id);
         cmd.Parameters.AddWithValue("$backend", ContinuousBackend);
         cmd.Parameters.AddWithValue("$proof", proof);
         cmd.Parameters.AddWithValue("$digest", digest);
+        cmd.Parameters.AddWithValue("$name", path);
+        cmd.Parameters.AddWithValue("$size", size);
+        cmd.Parameters.AddWithValue("$existing", existing ? 1 : 0);
         var op = cmd.ExecuteScalar() as string ?? throw ChangedPlan();
+        if (operation != null && operation != op) throw ChangedPlan();
+        if (snapshot != null)
+        {
+            cmd.CommandText = "UPDATE Config SET Value=$snapshot WHERE Key='library-snapshot';";
+            cmd.Parameters.AddWithValue("$snapshot", snapshot);
+            if (cmd.ExecuteNonQuery() != 1) throw ChangedPlan();
+        }
         var pair = project();
         cmd.CommandText = "UPDATE SyncGuard SET State=$done, Finished=1 WHERE Id=$id AND State=$unknown AND Finished=0;";
         cmd.Parameters.AddWithValue("$done", (int)GuardState.Completed);
         cmd.Parameters.AddWithValue("$unknown", (int)GuardState.Uncertain);
         if (cmd.ExecuteNonQuery() != 1) throw ChangedPlan();
-        Append(cmd, op, ActivityKind.Upload, ActivityState.Succeeded, "note.txt",
-            size: 11, transferred: 11, reason: "Replacement independently verified after restart",
+        Append(cmd, op, ActivityKind.Upload, ActivityState.Succeeded, path,
+            size: size, transferred: size, reason: "Upload independently verified after restart",
             related: $"plan/{hold.Id}/{digest}", source: ActivitySource.Recovery, backend: ContinuousBackend, scope: scope);
         SettleContinuous(cmd, new GuardActivity(op, ContinuousBackend, scope, ActivityKind.Upload,
-            "note.txt", null, 11, 11, digest) { LabReceipt = new ContinuousReceipt(pair) });
+            path, null, size, size, digest) { LabReceipt = new ContinuousReceipt(pair) });
         tx.Commit();
     }
 
@@ -174,7 +185,7 @@ public sealed partial class SqliteMetadataStore
         var binding = Evidence(new { scope, row.FileId, row.Size, row.Hash, row.LocalWriteUtc });
         if (arrival)
         {
-            if (row.RemotePath != "arrival.txt" || delivered != 0 || resident || released != 0) throw ChangedPlan();
+            if ((row.RemotePath != "arrival.txt" && row.RemotePath != GetConfig("library-arrival")) || delivered != 0 || resident || released != 0) throw ChangedPlan();
             Append(cmd, Guid.NewGuid().ToString("N"), ActivityKind.RemoteAdd, ActivityState.Succeeded,
                 row.RemotePath, size: row.Size, source: ActivitySource.Remote, reason: "Online only",
                 backend: "native-desktop", scope: scope);

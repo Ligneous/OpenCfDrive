@@ -174,7 +174,9 @@ internal sealed class NativeSettings : Form
         Text = "OpenCfDrive   /   Dedicated cloud lab";
         _remote.Text = "Check cloud";
         Add(Theme.Heading("Koofr Native   /   Live test account", _title));
-#if READ_ONLY_VISIT
+#if LIBRARY_LAB
+        Add(Theme.Hint("Test data only • New documents and edits upload automatically. Keep private files out."));
+#elif READ_ONLY_VISIT
         Add(Theme.Hint("Read-only cloud • Three selected samples. Local edits stay on this PC."));
 #else
         Add(Theme.Hint("Closed sample library. Only the two approved note.txt edits can upload. Keep personal files out."));
@@ -205,8 +207,8 @@ internal sealed class NativeSettings : Form
         Add(card);
 #if PORTABLE_CFAPI
         Add(Theme.ButtonRow(_pause, _cancel, _power, _session, _diagnostics));
-        _release.Items.Add("Free space on original", null, (_, _) => Run("release"));
-        _release.Items.Add("Free space on both samples", null, (_, _) => Run("free-samples"));
+        _release.Items.Add("Free space on " + PreflightPreview.NativeSample.Primary, null, (_, _) => Run("release"));
+        _release.Items.Add("Free space on matched files", null, (_, _) => Run("free-samples"));
         _free.Click += (_, _) => _release.Show(_free, new Point(0, _free.Height));
         _session.Click += (_, _) =>
         {
@@ -578,13 +580,13 @@ internal sealed class NativeSettings : Form
             if (command == "scan")
             {
                 _reviewed = false;
-                _scanned = result.StartsWith("Matched 3 • Excluded 0 • ", StringComparison.Ordinal);
+                _scanned = result.StartsWith($"Matched {PreflightPreview.NativeSample.Payloads().Length} • Excluded 0 • ", StringComparison.Ordinal);
                 _scanSummary = result;
             }
             if (command == "approve")
             {
                 _scanned = false;
-                _reviewed = result.StartsWith("Verified 3", StringComparison.Ordinal);
+                _reviewed = result.StartsWith($"Verified {PreflightPreview.NativeSample.Payloads().Length}", StringComparison.Ordinal);
             }
             var folder = (command, result) switch
             {
@@ -680,7 +682,7 @@ internal sealed class NativePlan : Form
         foreach (var row in PreflightPreview.NativeSample.Payloads())
         {
             files.Controls.Add(Theme.Text(row.Name));
-            var bytes = Theme.Text($"{Encoding.UTF8.GetByteCount(row.Text):N0} B");
+            var bytes = Theme.Text($"{PreflightPreview.NativeSample.Body(row.Text).Length:N0} B");
             bytes.Margin = new(20, 3, 20, 3);
             bytes.TextAlign = ContentAlignment.MiddleRight;
             files.Controls.Add(bytes);
@@ -689,9 +691,11 @@ internal sealed class NativePlan : Form
         body.Controls.Add(files);
         body.Controls.Add(Theme.Heading("Start the isolated lab", _heading));
 #if PORTABLE_CFAPI
-        body.Controls.Add(Theme.Text("Register a temporary Windows sync root and convert these three generated files in place. A normal exit ends the session unless you select Keep on exit. Files stay on disk."));
+        body.Controls.Add(Theme.Text("Register a temporary Windows sync root and convert the matched files in place. A normal exit ends the session unless you select Keep on exit. Files stay on disk."));
 #if LIVE_LAB
-#if READ_ONLY_VISIT
+#if LIBRARY_LAB
+        body.Controls.Add(Theme.Text("Real test account • New folders, files and edits will go online. Use generated test data only."));
+#elif READ_ONLY_VISIT
         body.Controls.Add(Theme.Text("Read-only visit. Two remote items are outside this selection. Changes stay local. Keep personal data outside the lab."));
 #else
         body.Controls.Add(Theme.Text("Connect the dedicated test account. The broker only accepts note.txt containing first-sync and then second-sync. No other writes."));

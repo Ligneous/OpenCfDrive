@@ -220,11 +220,14 @@ func exactFields(b []byte, names ...string) bool {
 }
 
 func candidateAt(exe, dir string, now int64) (writeprobe.Config, error) {
+	return scopedCandidate(exe, dir, now, 24)
+}
+func scopedCandidate(exe, dir string, now, hours int64) (writeprobe.Config, error) {
 	var none writeprobe.Config
 	policy, err := readLabFile(filepath.Join(filepath.Dir(exe), "policy.json"), 4096)
 	var rule enrollmentPolicy
 	if err != nil || !exactFields(policy, "emailHash", "userHash", "mount", "build", "candidate", "expires", "approved") ||
-		json.Unmarshal(policy, &rule) != nil || !rule.Approved || rule.Expires <= now || rule.Expires > now+24*3600 ||
+		json.Unmarshal(policy, &rule) != nil || !rule.Approved || rule.Expires <= now || hours < 1 || hours > 72 || rule.Expires > now+hours*3600 ||
 		!excludedMount.MatchString(rule.Mount) {
 		return none, candidateDenied
 	}

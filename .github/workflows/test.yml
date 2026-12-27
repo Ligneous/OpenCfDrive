@@ -77,6 +77,8 @@ jobs:
       - name: Compile scoped desktop variants without account data
         shell: pwsh
         run: |
+          dotnet build OpenCfDrive.App/OpenCfDrive.App.csproj --artifacts-path "$env:RUNNER_TEMP/library" -p:AdoptionLab=true -p:NativeDesktopLab=true -p:CfLab=true -p:LiveLab=true -p:LibraryLab=true
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           foreach ($readOnly in 'false','true') {
             dotnet build OpenCfDrive.App/OpenCfDrive.App.csproj --artifacts-path "$env:RUNNER_TEMP/live-$readOnly" -p:AdoptionLab=true -p:NativeDesktopLab=true -p:CfLab=true -p:LiveLab=true "-p:ReadOnlyVisit=$readOnly"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -143,7 +145,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -mod=readonly -count=1 -tags rangeread ./cmd/objectread
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go test -mod=readonly -count=1 -tags writelab ./cmd/writegate ./internal/reservation
+          go test -mod=readonly -count=1 -tags writelab ./cmd/writegate ./internal/reservation ./internal/writeprobe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet run --project ../WriteSchedule -p:AdoptionLab=true -- --check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

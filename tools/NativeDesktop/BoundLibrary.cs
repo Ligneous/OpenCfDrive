@@ -1,0 +1,409 @@
+using System.Diagnostics;
+using ActivityKind = OpenCfDrive.Core.Control.ActivityKind;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using OpenCfDrive.Core.Backends;
+using OpenCfDrive.Core.CloudFiles;
+using OpenCfDrive.Core.Control;
+using OpenCfDrive.Core.Migration;
+using OpenCfDrive.Core.Models;
+using OpenCfDrive.Core.Storage;
+using Mutation = OpenCfDrive.Core.Backends.Mutation;
+using PreflightPreview;
+
+namespace OpenCfDrive.App;
+
+// One named, previously enrolled workspace. Only the gate can resolve its
+// account, path prefix, network routes, counters and credentials.
+internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalog) : ContinuousSync.IBoundSession
+{
+    private sealed record Entry(string Path, bool Dir, long Size, long Modified, string MD5, string SHA256)
+    {
+        internal string? Hash => Dir ? null : "sha256:" + SHA256;
+        internal DateTimeOffset Time => DateTimeOffset.FromUnixTimeMilliseconds(Modified);
+    }
+    private sealed record Reply(string State, string ID, Dictionary<string, Entry> Members, byte[]? Data, int Remaining, string[]? Restricted);
+    private const string Gate = "AEECC8B7CBE9E2C2500EAF2ED7518424D9282B8C6EA352DE27BFBA221D91B9D8";
+    private static string Digest(byte[] data) => "sha256:" + Convert.ToHexStringLower(SHA256.HashData(data));
+    private static void Require(bool ok) { if (!ok) throw new IOException(); }
+    private readonly SemaphoreSlim _wire = new(1);
+    private readonly SemaphoreSlim _read = new(1);
+    private volatile Dictionary<string, Entry> _seen = new();
+    private readonly Dictionary<Entry, byte[]> _cache = [];
+    private long _next;
+    private int _interval = 90;
+    private Reply? _startup;
+    private long _startupUntil;
+    private volatile bool _blocked;
+    internal volatile DesktopProgress? Transfer;
+    private string Scope => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+        catalog.Binding + "/" + store.GetConfig("desktop-roots"))));
+
+    internal static readonly (string Name, string Text)[] Seeds = ReadSelection();
+    private static (string, string)[] ReadSelection()
+    {
+        // Only the dedicated package's adjacent synthetic selection can
+        // seed this temporary root. Never traverse a user's sync folder.
+        var dir = Path.Combine(AppContext.BaseDirectory, "adopt");
+        using var inventory = new LocalInventory(dir, null);
+        var selection = new List<(string Name, string Text)>();
+        foreach (var item in inventory.Children("", default))
+        {
+            Require(selection.Count < 20 && !item.Directory && item.Snapshot is { Size: >= 0 and <= 4194304 });
+            using var stream = File.Open(Path.Combine(dir, item.Path), FileMode.Open, FileAccess.Read, FileShare.Read);
+            Require(LocalInventory.Inspect(stream.SafeFileHandle, false) == item.Snapshot);
+            var data = new byte[stream.Length];
+            stream.ReadExactly(data);
+            selection.Add((item.Path, Convert.ToBase64String(data)));
+        }
+        Require(selection.Count > 0 && inventory.Unchanged() && selection.Sum(s => (long)s.Text.Length) <= 24 << 20);
+        return selection.OrderByDescending(x => x.Text.Length).ThenBy(x => x.Name, StringComparer.Ordinal).ToArray();
+    }
+
+    // A receipt lookup cannot choose a new target or dispatch a mutation.
+    // Keep a denied body in the original queue. The broker permanently
+    // excludes it, even when the temporary registration is later retired.
+    internal async Task Resolve(LabRoot.Resume resume, bool retain, CancellationToken token)
+    {
+        Require(store.StillCurrent(resume.Generation) && store.GetConfig("AdoptionActivated") != "" &&
+            CloudPlaceholderService.RootIdentity(NativeWorker.LocalPath) == resume.Plan.RootId &&
+            SyncRootRegistrar.RegistrationMatches(NativeWorker.LocalPath, resume.Root, resume.Provider) &&
+            store.PendingHold() is { Direction: GuardDirection.Outgoing, State: GuardState.Uncertain, Completed: 0 });
+        using var owner = SqliteMetadataStore.OwnRoot(NativeWorker.LocalPath);
+        using var lease = store.AcquireAdoption();
+        var job = ContinuousSync.PendingUpload(store);
+        Require(Valid(job.Path) && !job.Path.Contains('/') && !Seeds.Any(p => p.Name == job.Path));
+        using var held = ContinuousFiles.Lock(ContinuousFiles.Full(NativeWorker.LocalPath, job.Path), job.Source);
+        await ContinuousFiles.Verify(held, job.Source, token);
+        var before = JsonSerializer.Deserialize<Dictionary<string, Entry>>(store.GetConfig("library-snapshot"))
+            ?? throw new IOException();
+        var reply = await Call(retain ? "retain" : "review", token, id: job.Operation);
+        Require(Matches(before, reply.Members, job.Path) &&
+            reply.Members[job.Path].Hash == job.Source.Hash && reply.Members[job.Path].Size == job.Source.Size &&
+            store.StillCurrent(resume.Generation) && ContinuousSync.PendingUpload(store) == job);
+        await ContinuousFiles.Verify(held, job.Source, token);
+        if (retain)
+        {
+            Require(job.Prior == null && !before.ContainsKey(job.Path) &&
+                reply.Restricted?.Contains(job.Path) == true && store.BindEvidence("restricted-operation", job.Operation));
+            store.RecordActivity("retained/" + job.Operation, "Koofr Native Lab", catalog.Binding,
+                ActivityKind.Review, ActivityState.Blocked, job.Path, reason: "Metadata only. Body unavailable. Keep both copies.");
+            return;
+        }
+        using var pin = new LocalInventory(NativeWorker.RemotePath, null);
+        var target = ContinuousFiles.Full(NativeWorker.RemotePath, job.Path);
+        if (job.Prior != null && File.Exists(target))
+        {
+            using var prior = ContinuousFiles.Lock(target, job.Prior, true);
+            await ContinuousFiles.Verify(prior, job.Prior, token);
+            ContinuousFiles.Rename(prior, Path.Combine(NativeWorker.DirectoryPath, Guid.NewGuid().ToString("N") + ".saved"));
+        }
+        if (!File.Exists(target))
+        {
+            using var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            var bytes = new byte[job.Source.Size];
+            if (RandomAccess.Read(held, bytes, 0) != bytes.Length || Digest(bytes) != job.Source.Hash) throw new IOException();
+            output.Write(bytes);
+            output.Flush(true);
+        }
+        using var peer = File.Open(target, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var stamp = LocalInventory.Inspect(peer.SafeFileHandle, false);
+        await ContinuousFiles.Verify(peer.SafeFileHandle, job.Source, token);
+        ContinuousSync.SettleUpload(store, Scope, job, new(stamp, job.Source.Hash), JsonSerializer.Serialize(reply.Members));
+    }
+
+    private async Task ObserveTransfer(Process process)
+    {
+        var timer = Stopwatch.StartNew();
+        while (await process.StandardError.ReadLineAsync() is string line)
+        {
+            var parts = line.Split(' ');
+            if (parts.Length != 3 || parts[0] != "bytes" || !bool.TryParse(parts[1], out var sent) ||
+                !long.TryParse(parts[2], out var done)) throw new IOException();
+            if (Transfer is not { } view || sent != view.Upload) continue;
+            Require(done >= view.Done && done <= view.Size);
+            Transfer = view with { Done = done, RemainingBytes = view.Size - done,
+                Speed = done * 1000 / Math.Max(1, timer.ElapsedMilliseconds) };
+        }
+    }
+
+    private readonly HashSet<string> _restricted = new(StringComparer.OrdinalIgnoreCase);
+    private async Task<Reply> Call(string kind, CancellationToken token, string path = "",
+        Entry? prior = null, string id = "", byte[]? data = null)
+    {
+        await _wire.WaitAsync(token);
+        try
+        {
+            Require(!_blocked && store.StillCurrent(store.ExpectedGeneration));
+            var dir = Path.Combine(AppContext.BaseDirectory, "private");
+            using var pin = new LocalInventory(dir, null);
+            var exe = Path.Combine(dir, "gate.exe");
+            using var file = File.Open(exe, FileMode.Open, FileAccess.Read, FileShare.Read);
+            Require(Convert.ToHexString(SHA256.HashData(file)) == Gate);
+            using var policy = File.Open(Path.Combine(dir, "policy.json"), FileMode.Open, FileAccess.Read, FileShare.Read);
+            var seal = Digest(SHA256.HashData(policy));
+            if (!store.BindEvidence("sealed-live-policy", seal))
+            {
+                Require(kind == "retain");
+                using var old = File.OpenRead(Path.Combine(dir, "previous.json"));
+                Require(store.GetConfig("sealed-live-policy") == Digest(SHA256.HashData(old)) &&
+                    store.BindEvidence("retention-policy", seal));
+            }
+            var info = new ProcessStartInfo(exe, "library23")
+            {
+                WorkingDirectory = dir, UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardInput = true, StandardInputEncoding = new UTF8Encoding(false),
+                RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8
+            };
+            info.Environment.Clear();
+            foreach (var k in new[] {"SystemRoot","USERPROFILE","LOCALAPPDATA","ProgramFiles","TEMP","TMP","WINDIR","APPDATA","SystemDrive"})
+                if (Environment.GetEnvironmentVariable(k) is string s) info.Environment[k] = s;
+            if (data != null || kind == "get")
+            {
+                long size = data?.Length ?? prior!.Size;
+                Transfer = new(data != null ? "Uploading • Awaiting verification" : "Reading • Checking version",
+                    path, data != null, Size: size, Remaining: 1, RemainingBytes: size, Active: true, TotalFiles: 1, TotalBytes: size, OperationId: id);
+            }
+            var request = JsonSerializer.Serialize(new { Kind = kind, Path = path, Prior = prior, ID = id, Data = data,
+                SHA256 = data == null ? "" : Digest(data)[7..] });
+            token.ThrowIfCancellationRequested();
+            using var process = Process.Start(info) ?? throw new IOException();
+            var output = process.StandardOutput.ReadToEndAsync();
+            var errors = ObserveTransfer(process);
+            await process.StandardInput.WriteAsync(request);
+            process.StandardInput.Close();
+            await process.WaitForExitAsync();
+            await errors;
+            Require(process.ExitCode == 0 && (await output).Length < 6 << 20);
+            var result = JsonSerializer.Deserialize<Reply>(await output) ?? throw new IOException();
+            Require(result.State == (kind == "retain" ? "restricted" : id == "" ? "observed" : "confirmed") && result.ID == id &&
+                result.Members.Count <= 20 && result.Members.All(p => Valid(p.Key) && p.Key == p.Value.Path));
+            foreach (var key in result.Restricted ?? [])
+            {
+                Require(result.Members.ContainsKey(key));
+                _restricted.Add(key);
+                if (kind != "retain") result.Members.Remove(key);
+            }
+            return result;
+        }
+        catch { _blocked = true; throw; }
+        finally { Transfer = null; _wire.Release(); }
+    }
+
+    private static bool Valid(string path) => Encoding.UTF8.GetByteCount(path) <= 200 && path.Split('/') is { Length: <= 5 } parts &&
+        parts.All(s => MigrationPreflight.ValidName(s) &&
+            System.Text.RegularExpressions.Regex.IsMatch(s, @"^[A-Za-z0-9_\-\u4e00-\u9fff][A-Za-z0-9_ .\-\u4e00-\u9fff]{0,79}\z"));
+    private static bool Matches(Dictionary<string, Entry> a, Dictionary<string, Entry> b, string? except = null) =>
+        a.Where(x => x.Key != except).All(x => b.GetValueOrDefault(x.Key) == x.Value) &&
+        b.Keys.All(k => k == except || a.ContainsKey(k));
+
+    private void Schedule(Reply r, bool idle)
+    {
+        _interval = idle ? Math.Min(1800, _interval * 2) : 90;
+        _next = r.Remaining < 140 ? long.MaxValue : Environment.TickCount64 + 1000L * _interval;
+    }
+    internal void Invalidate()
+    {
+        _startup = null;
+        _next = 0;
+    }
+    internal async Task Bind(bool initial, CancellationToken token)
+    {
+        var result = await Call("list", token);
+        var members = result.Members;
+        foreach (var (name, text) in Seeds)
+            Require(members[name].Hash == Digest(NativeSample.Body(text)));
+        Require(_seen.Count == 0 || Matches(_seen, members));
+        NativeSample.Selection = Seeds.Select(seed =>
+        {
+            var observed = members[seed.Name];
+            return new CloudItem { Path = observed.Path, Name = observed.Path, Size = observed.Size,
+                ModifiedTime = observed.Time, Hash = "md5:" + observed.MD5 };
+        }).ToArray();
+        _seen = members;
+        NativeSample.ObservedTime = name => members[name].Time;
+        Schedule(result, false);
+        if (members.Count > Seeds.Length || !initial)
+        {
+            _next = 0;
+            _startupUntil = Environment.TickCount64 + 5000;
+            _startup = result;
+        }
+    }
+
+    public string? OnlinePath => store.GetConfig("library-arrival") is { Length: > 0 } path ? path : null;
+    internal bool HasArrival => store.GetConfig("live-arrival-seal") != "";
+    public ContinuousFiles.Node? OnlineNode
+    {
+        get
+        {
+            if (OnlinePath is not { } name) return null;
+            var row = store.GetByRemotePath(name) ?? throw new IOException();
+            var v = _seen[name];
+            Require(row.Hash == "md5:" + v.MD5 && row.Size == v.Size && row.LocalWriteUtc == v.Time.UtcDateTime);
+            // Virtual peer for an online-only item. Never stage a fabricated body.
+            return new(new(0, unchecked((ulong)row.FileId), v.Size, v.Modified, 0), v.Hash);
+        }
+    }
+
+    internal async Task<byte[]> OnlineBytes(CancellationToken token)
+    {
+        var entry = _seen[OnlinePath ?? throw new IOException()];
+        return await Fetch(entry, token);
+    }
+    private async Task<byte[]> Fetch(Entry entry, CancellationToken token)
+    {
+        await _read.WaitAsync(token);
+        try
+        {
+            Require(!_blocked && _seen[entry.Path] == entry);
+            if (_cache.TryGetValue(entry, out var hit)) return hit;
+            var result = await Call("get", token, entry.Path, entry);
+            var data = result.Data ?? throw new IOException();
+            Require(_seen[entry.Path] == entry && result.Members[entry.Path] == entry &&
+                entry.Hash == Digest(data) && entry.Size == data.LongLength);
+            if (_cache.Keys.Sum(k => k.Size) + data.LongLength > 16 << 20) _cache.Clear();
+            _cache[entry] = data;
+            return data;
+        }
+        finally { _read.Release(); }
+    }
+    internal Task<byte[]> Content(string key, byte[] expected, CancellationToken token)
+    {
+        var entry = _seen[key];
+        Require(entry.Hash == Digest(expected));
+        return Fetch(entry, token);
+    }
+    internal async Task Revalidate(string key, byte[] data, CancellationToken token)
+    {
+        var result = await Call("list", token);
+        Require(Matches(_seen, result.Members) && result.Members[key].Hash == Digest(data));
+        await _read.WaitAsync(token);
+        try { _cache.Remove(_seen[key]); }
+        finally { _read.Release(); }
+    }
+
+    private void Commit(Reply result)
+    {
+        store.SetConfig("library-snapshot", JsonSerializer.Serialize(result.Members));
+        _seen = result.Members;
+        Schedule(result, false);
+    }
+
+    internal async Task Refresh(LabRoot root, CancellationToken token)
+    {
+        Require(!_blocked);
+        if (Environment.TickCount64 < _next) return;
+        var previous = store.GetConfig("library-snapshot");
+        var before = previous == "" ? Seeds.ToDictionary(x => x.Name, x => _seen[x.Name]) :
+            JsonSerializer.Deserialize<Dictionary<string, Entry>>(previous) ?? throw new IOException();
+        // Reuse the just-completed connection inventory once for discovery.
+        // Mutations still perform a fresh independent precondition check.
+        var first = Interlocked.Exchange(ref _startup, null);
+        var result = first != null && Environment.TickCount64 <= _startupUntil ? first : await Call("list", token);
+        var rows = result.Members;
+        Require(before.Keys.All(rows.ContainsKey));
+        if (Matches(rows, before))
+        {
+            if (previous == "") Commit(result);
+            Schedule(result, true);
+            return;
+        }
+        try
+        {
+            _seen = rows;
+            foreach (var (key, entry) in rows.OrderBy(p => p.Key.Length))
+            {
+                using var directory = new LocalInventory(NativeWorker.RemotePath, null);
+                var old = before.GetValueOrDefault(key);
+                if (old == entry) continue;
+                Require(key != OnlinePath && !Seeds.Any(x => x.Name == key) && directory.Unchanged() &&
+                    store.StillCurrent(store.ExpectedGeneration) && store.PendingHold() == null);
+                var target = ContinuousFiles.Full(NativeWorker.RemotePath, key);
+                if (old == null && OnlinePath == null && !key.Contains('/') && !entry.Dir && entry.Size > 0 &&
+                    !File.Exists(Path.Combine(NativeWorker.LocalPath, key)))
+                {
+                    root.AcceptOnline(key, entry.Size, "md5:" + entry.MD5, entry.Time);
+                    continue;
+                }
+                using var parent = new LocalInventory(Path.GetDirectoryName(target)!, null);
+                if (entry.Dir)
+                {
+                    Require(old == null);
+                    ContinuousFiles.NewFolder(target);
+                    continue;
+                }
+                var bytes = await Fetch(entry, token);
+                Require(parent.Unchanged());
+                if (old != null)
+                {
+                    using var held = LocalInventory.Open(target, false);
+                    var stamp = LocalInventory.Inspect(held, false);
+                    var prior = new ContinuousFiles.Node(stamp, old.Hash);
+                    held.Dispose();
+                    using var locked = ContinuousFiles.Lock(target, prior, true);
+                    await ContinuousFiles.Verify(locked, prior, token);
+                    ContinuousFiles.Rename(locked, Path.Combine(NativeWorker.DirectoryPath, Guid.NewGuid().ToString("N") + ".saved"));
+                }
+                using var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                output.Write(bytes);
+                output.Flush(true);
+                File.SetLastWriteTimeUtc(output.SafeFileHandle, entry.Time.UtcDateTime);
+            }
+            Commit(result);
+        }
+        catch { _blocked = true; throw; }
+    }
+
+    public void CheckProjection(IReadOnlyDictionary<string, ContinuousFiles.Node> remote)
+    {
+        if (store.GetConfig("library-snapshot") == "" && remote.Count == Seeds.Length)
+            _seen = Seeds.ToDictionary(x => x.Name, x => _seen[x.Name]);
+        Require(!_blocked && remote.Count == _seen.Count - (HasArrival ? 1 : 0));
+        foreach (var (key, node) in remote)
+            Require(key != OnlinePath && _seen[key].Hash == node.Hash && node.Size == _seen[key].Size);
+        if (store.GetConfig("library-snapshot") == "")
+            store.SetConfig("library-snapshot", JsonSerializer.Serialize(_seen));
+    }
+
+    public long Minimum => 0;
+    public long Maximum => 4 << 20;
+    public bool Allows(string path, bool upload, string? hash, string? previous)
+    {
+        if (_blocked || _restricted.Contains(path) || !Valid(path) ||
+            path.EndsWith(".bin", StringComparison.OrdinalIgnoreCase) || path == OnlinePath || Seeds.Any(x => x.Name == path)) return false;
+        var current = _seen.GetValueOrDefault(path);
+        if (!upload) return current != null && hash == current.Hash;
+        // Legacy objects and the workspace itself consume eleven slots.
+        // The gate independently enforces every cumulative counter.
+        if (current == null && _seen.Count + _restricted.Count >= 9) return false;
+        return current == null ? previous == null : !current.Dir && hash != null && current.Hash == previous;
+    }
+
+    public async Task MakeFolder(string path, string operation, CancellationToken token)
+    {
+        Require(!_seen.ContainsKey(path) && Allows(path, true, null, null));
+        var result = await Call("mkdir", token, path, id: operation);
+        Require(result.Members[path].Dir && Matches(_seen, result.Members, path));
+        Commit(result);
+    }
+
+    public async Task<MutationReceipt> ExecuteAsync(Mutation plan, Stream? body, IProgress<long>? progress, CancellationToken token)
+    {
+        var old = _seen.GetValueOrDefault(plan.Source);
+        Require(plan.Identity == (catalog.Backend.Identity with { ScopeDigest = Scope }) &&
+            plan.Identity.VerifiedAccount && plan.Source == plan.Target &&
+            plan.Kind == (old == null ? MutationKind.CreateFile : MutationKind.ReplaceFile) &&
+            Allows(plan.Source, true, plan.BodySha256, plan.Expected?.Hash) &&
+            plan.Expected?.Size == old?.Size && plan.BodyLength is >= 0 and <= 4194304);
+        var data = (body as MemoryStream ?? throw new IOException()).ToArray();
+        Require(data.Length == plan.BodyLength && Digest(data) == plan.BodySha256);
+        var result = await Call(old == null ? "create" : "replace", token, plan.Source, old, plan.Permit, data);
+        var saved = result.Members[plan.Source];
+        Require(saved.Hash == plan.BodySha256 && saved.Size == plan.BodyLength && Matches(_seen, result.Members, plan.Source));
+        Commit(result);
+        return new(DispatchState.Answered, Disposition.Confirmed, RemoteFault.None,
+            new CloudItem { Name = plan.Source, Path = plan.Source, Size = saved.Size, Hash = saved.Hash });
+    }
+}
