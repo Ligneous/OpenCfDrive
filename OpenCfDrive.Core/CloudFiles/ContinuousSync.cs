@@ -86,11 +86,11 @@ internal sealed class ContinuousSync : IDisposable
     internal ICloudWriter? EditWriter { get; init; }
     internal interface IBoundSession : ICloudWriter
     {
-        string? OnlinePath => "arrival.txt";
+        IEnumerable<string> OnlinePaths => ["arrival.txt"];
         long Minimum => 1;
         long Maximum => 4096;
         Task MakeFolder(string path, string operation, CancellationToken token) => throw new IOException();
-        Node? OnlineNode => null;
+        Node? OnlineNode(string path) => null;
         void CheckProjection(IReadOnlyDictionary<string, Node> remote);
         bool Allows(string path, bool upload, string? hash, string? previous);
     }
@@ -202,9 +202,9 @@ internal sealed class ContinuousSync : IDisposable
         var left = await _files.Snapshot(_files.Local, token);
         var right = await _files.Snapshot(_files.Remote, token);
         Session?.CheckProjection(right);
-        if (Session?.OnlinePath is { } online)
+        if (Session != null) foreach (var online in Session.OnlinePaths)
         {
-            if (Session.OnlineNode is { } node) right.Add(online, node);
+            if (Session.OnlineNode(online) is { } node) right.Add(online, node);
             if (right.ContainsKey(online) && (!left.ContainsKey(online) || _admitted?.Contains(online) != true))
                 throw new IOException();
         }
@@ -229,7 +229,7 @@ internal sealed class ContinuousSync : IDisposable
             var old = baseline.GetValueOrDefault(path);
             if (a?.Hash == Node.Deferred)
             {
-                if (path == Session?.OnlinePath && old == null &&
+                if (Session?.OnlinePaths.Contains(path) == true && old == null &&
                     _admitted?.Contains(path) == true && b != null && a.Size == b.Size && db.Queue.Count == 0)
                 {
                     matched.Add(path, JsonSerializer.Serialize(new Pair(a, b)));

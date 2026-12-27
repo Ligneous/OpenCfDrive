@@ -212,6 +212,10 @@ internal sealed class NativeWorker : IAsyncDisposable
 #if LIVE_LAB
             if (snapshot.Status == "Watching both lab folders")
                 snapshot = snapshot with { Status = "Watching • Dedicated Koofr lab" };
+#if LIBRARY_LAB
+            if (!snapshot.Blocked && !snapshot.Active && !_paused && _lab.Live.Allowance.Length > 0)
+                snapshot = snapshot with { Status = _lab.Live.Allowance };
+#endif
 #endif
             return System.Text.Json.JsonSerializer.Serialize(snapshot);
         }
