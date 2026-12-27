@@ -282,25 +282,6 @@ func (w *Workspace) Read(ctx context.Context, m Member) ([]byte, error) {
 	return data, nil
 }
 
-// Count only payload bytes consumed by the transport. Envelope bytes
-// and subsequent independent readback are separate from upload progress.
-type trafficReader struct {
-	r                io.Reader
-	offset, limit, n int
-	send             bool
-	report           func(bool, int)
-}
-
-func (t *trafficReader) Read(b []byte) (int, error) {
-	n, e := t.r.Read(b)
-	previous := t.n
-	t.n += n
-	if n > 0 && t.n > t.offset && previous < t.offset+t.limit {
-		t.report(t.send, min(t.limit, t.n-t.offset))
-	}
-	return n, e
-}
-
 func (w *Workspace) Send(ctx context.Context, req LibraryRequest) (bool, error) {
 	dest := w.rootPath
 	if req.Kind != "initialize" {
