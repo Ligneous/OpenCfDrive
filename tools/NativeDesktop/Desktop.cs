@@ -32,6 +32,9 @@ internal static class NativeDesktop
             if (args.Length != 0) return 2;
             ApplicationConfiguration.Initialize();
             Theme.UseColorMode(SystemColorMode.System);
+#if LIBRARY_LAB
+            if (!SelectWorkspace()) return 0;
+#endif
             using var window = new NativeSettings();
             Application.Run(window);
             return 0;
@@ -52,6 +55,50 @@ internal static class NativeDesktop
 #endif
 #endif
     }
+#if LIBRARY_LAB
+    private static bool SelectWorkspace()
+    {
+        Environment.SetEnvironmentVariable("OCFD_TEST_SUBTREE", null);
+        var root = Path.Combine(AppContext.BaseDirectory, "pairs");
+        if (!Directory.Exists(root)) return true;
+        using var dialog = new Form { Text = "OpenCfDrive   /   Test workspace", StartPosition = FormStartPosition.CenterScreen,
+            ClientSize = new Size(540, 238), MinimumSize = new Size(440, 215), AutoScaleMode = AutoScaleMode.Dpi,
+            BackColor = Theme.Page, Font = new Font("Segoe UI", 10) };
+        using var choice = new ComboBox { Dock = DockStyle.Top, DropDownStyle = ComboBoxStyle.DropDownList,
+            AccessibleName = "Paired test folder", DropDownWidth = 560 };
+        choice.Items.Add("Workspace root");
+        int count = 0;
+        bool Visit(string path, int depth)
+        {
+            using var folder = new OpenCfDrive.Core.Migration.LocalInventory(Path.Combine(root, path), null);
+            bool files = false;
+            foreach (var item in folder.Children(path, default))
+            {
+                if (item.Snapshot == null || depth > 5 || ++count > 100) throw new IOException();
+                if (item.Directory) files |= Visit(item.Path, depth + 1);
+                else files = true;
+            }
+            if (path.Length > 0 && files) choice.Items.Add(path);
+            return files;
+        }
+        Visit("", 1);
+        choice.SelectedIndex = choice.Items.Count > 1 ? 1 : 0;
+        var stack = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, AutoScroll = true, Padding = new(16) };
+        stack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        stack.Controls.Add(Theme.Text("Choose a paired test folder"));
+        stack.Controls.Add(Theme.Hint("Matches the same relative folder in the dedicated cloud lab. Reopen a saved session with its original selection."));
+        stack.Controls.Add(choice);
+        var open = Theme.Button("Open settings");
+        open.DialogResult = DialogResult.OK;
+        stack.Controls.Add(open);
+        dialog.Controls.Add(stack);
+        dialog.AcceptButton = open;
+        if (dialog.ShowDialog() != DialogResult.OK) return false;
+        if (choice.SelectedIndex > 0)
+            Environment.SetEnvironmentVariable("OCFD_TEST_SUBTREE", (string)choice.SelectedItem!);
+        return true;
+    }
+#endif
 }
 
 internal sealed class WorkerLink : IAsyncDisposable
@@ -105,7 +152,13 @@ internal sealed class WorkerLink : IAsyncDisposable
         try
         {
             _worker.StandardInput.Close();
+#if LIBRARY_LAB
+            // An explicit end must finish checking resident copies before
+            // the root can be retired. Each broker call has its own deadline.
+            await _worker.WaitForExitAsync();
+#else
             await _worker.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(50));
+#endif
             if (_worker.ExitCode != 0) throw new IOException();
         }
         finally { _worker.Dispose(); }
@@ -175,7 +228,9 @@ internal sealed class NativeSettings : Form
         _remote.Text = "Check cloud";
         Add(Theme.Heading("Koofr Native   /   Live test account", _title));
 #if LIBRARY_LAB
-        Add(Theme.Hint("Test data only • New documents and edits upload automatically. Keep private files out."));
+        _scan.Text = "Scan folder";
+        Add(Theme.Hint("Test data only • Files and edits upload automatically. Keep private files out."));
+        Add(Theme.Text("Paired folder   /   " + (Environment.GetEnvironmentVariable("OCFD_TEST_SUBTREE") ?? "Workspace root")));
 #elif READ_ONLY_VISIT
         Add(Theme.Hint("Read-only cloud • Three selected samples. Local edits stay on this PC."));
 #else
@@ -694,7 +749,7 @@ internal sealed class NativePlan : Form
         body.Controls.Add(Theme.Text("Register a temporary Windows sync root and convert the matched files in place. A normal exit ends the session unless you select Keep on exit. Files stay on disk."));
 #if LIVE_LAB
 #if LIBRARY_LAB
-        body.Controls.Add(Theme.Text("Real test account • New folders, files and edits will go online. Use generated test data only."));
+        body.Controls.Add(Theme.Text("Real test account • Working copies are converted in the lab root. Source samples are preserved. New files and edits upload automatically."));
 #elif READ_ONLY_VISIT
         body.Controls.Add(Theme.Text("Read-only visit. Two remote items are outside this selection. Changes stay local. Keep personal data outside the lab."));
 #else

@@ -40,24 +40,52 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
     private string Scope => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
         catalog.Binding + "/" + store.GetConfig("desktop-roots"))));
 
+    internal static readonly string Prefix = ReadPrefix();
+    internal static readonly List<string> Folders = [];
+    private static string ReadPrefix()
+    {
+        var path = Environment.GetEnvironmentVariable("OCFD_TEST_SUBTREE") ?? "";
+        if (path == "") return "";
+        Require(Valid(path));
+        return path + "/";
+    }
+
     internal static readonly (string Name, string Text)[] Seeds = ReadSelection();
     private static (string, string)[] ReadSelection()
     {
         // Only the dedicated package's adjacent synthetic selection can
         // seed this temporary root. Never traverse a user's sync folder.
-        var dir = Path.Combine(AppContext.BaseDirectory, "adopt");
-        using var inventory = new LocalInventory(dir, null);
+        var dir = Prefix == "" ? Path.Combine(AppContext.BaseDirectory, "adopt") :
+            ContinuousFiles.Full(Path.Combine(AppContext.BaseDirectory, "pairs"), Prefix.TrimEnd('/'));
         var selection = new List<(string Name, string Text)>();
-        foreach (var item in inventory.Children("", default))
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        long bytes = 0;
+        void Visit(string relative, LocalInventory.Stamp? expected)
         {
-            Require(selection.Count < 20 && !item.Directory && item.Snapshot is { Size: >= 0 and <= 4194304 });
-            using var stream = File.Open(Path.Combine(dir, item.Path), FileMode.Open, FileAccess.Read, FileShare.Read);
-            Require(LocalInventory.Inspect(stream.SafeFileHandle, false) == item.Snapshot);
-            var data = new byte[stream.Length];
-            stream.ReadExactly(data);
-            selection.Add((item.Path, Convert.ToBase64String(data)));
+            using var inventory = new LocalInventory(Path.Combine(dir, relative), expected);
+            foreach (var item in inventory.Children(relative, default))
+            {
+                Require(paths.Count < 89 && Valid(Prefix + item.Path) && paths.Add(item.Path.Normalize()) &&
+                    item.Snapshot != null);
+                if (item.Directory)
+                {
+                    Folders.Add(item.Path);
+                    Visit(item.Path, item.Snapshot);
+                    continue;
+                }
+                Require(item.Snapshot is { Size: >= 0 and <= 33554432 } &&
+                    (bytes += item.Snapshot.Value.Size) <= 64L << 20);
+                using var stream = File.Open(ContinuousFiles.Full(dir, item.Path), FileMode.Open, FileAccess.Read, FileShare.Read);
+                Require(LocalInventory.Inspect(stream.SafeFileHandle, false) == item.Snapshot);
+                var data = new byte[stream.Length];
+                stream.ReadExactly(data);
+                Require(LocalInventory.Inspect(stream.SafeFileHandle, false) == item.Snapshot);
+                selection.Add((item.Path, Convert.ToBase64String(data)));
+            }
+            Require(inventory.Unchanged());
         }
-        Require(selection.Count > 0 && inventory.Unchanged() && selection.Sum(s => (long)s.Text.Length) <= 24 << 20);
+        Visit("", null);
+        Require(selection.Count > 0);
         return selection.OrderByDescending(x => x.Text.Length).ThenBy(x => x.Name, StringComparer.Ordinal).ToArray();
     }
 
@@ -176,7 +204,11 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
                 Transfer = new(data != null ? "Uploading • Awaiting verification" : "Reading • Checking version",
                     path, data != null, Size: size, Remaining: 1, RemainingBytes: size, Active: true, TotalFiles: 1, TotalBytes: size, OperationId: id);
             }
-            var request = JsonSerializer.Serialize(new { Kind = kind, Path = path, Prior = prior, ID = id, Data = data,
+            Require(store.BindEvidence("lab-subtree", Digest(Encoding.UTF8.GetBytes(Prefix))));
+            var remote = path == "" ? "" : Prefix + path;
+            Require(remote == "" || Valid(remote));
+            var request = JsonSerializer.Serialize(new { Kind = kind, Path = remote,
+                Prior = prior == null ? null : prior with { Path = remote }, ID = id, Data = data,
                 SHA256 = data == null ? "" : Digest(data)[7..] });
             token.ThrowIfCancellationRequested();
             if (_broker is { HasExited: true }) CloseBroker();
@@ -191,6 +223,14 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
             var result = JsonSerializer.Deserialize<Reply>(response!) ?? throw new IOException();
             Require(result.State == (kind == "retain" ? "restricted" : id == "" ? "observed" : "confirmed") && result.ID == id &&
                 result.Members.Count <= 100 && result.Members.All(p => Valid(p.Key) && p.Key == p.Value.Path));
+            if (Prefix != "")
+            {
+                Require(result.Members.TryGetValue(Prefix.TrimEnd('/'), out var folder) && folder.Dir);
+                var children = result.Members.Where(p => p.Key.StartsWith(Prefix, StringComparison.Ordinal))
+                    .ToDictionary(p => p.Key[Prefix.Length..], p => p.Value with { Path = p.Key[Prefix.Length..] });
+                result = result with { Members = children, Restricted = result.Restricted?
+                    .Where(k => k.StartsWith(Prefix, StringComparison.Ordinal)).Select(k => k[Prefix.Length..]).ToArray() };
+            }
             foreach (var key in result.Restricted ?? [])
             {
                 Require(result.Members.ContainsKey(key));
@@ -226,15 +266,24 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
     {
         var result = await Call("list", token);
         var members = result.Members;
+        Require(Folders.All(name => members.TryGetValue(name, out var dir) && dir.Dir));
+        var baseline = initial ? null : JsonSerializer.Deserialize<Dictionary<string, Entry>>(store.GetConfig("library-snapshot"));
         foreach (var (name, text) in Seeds)
-            Require(members[name].Hash == Digest(NativeSample.Body(text)));
+        {
+            var file = members[name];
+            Require(!file.Dir && (initial ? file.Hash == Digest(NativeSample.Body(text)) :
+                baseline != null && baseline[name] == file));
+        }
         Require(_seen.Count == 0 || Matches(_seen, members));
         NativeSample.Selection = Seeds.Select(seed =>
         {
             var observed = members[seed.Name];
-            return new CloudItem { Path = observed.Path, Name = observed.Path, Size = observed.Size,
+            return new CloudItem { Path = observed.Path, Name = Path.GetFileName(observed.Path), Size = observed.Size,
                 ModifiedTime = observed.Time, Hash = "md5:" + observed.MD5 };
-        }).ToArray();
+        }).Concat(Folders.Select(folder => new CloudItem
+        {
+            Path = folder, Name = Path.GetFileName(folder), IsDirectory = true
+        })).ToArray();
         _seen = members;
         NativeSample.ObservedTime = name => members[name].Time;
         Schedule(result, false);
@@ -245,7 +294,7 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
                     Require(members.ContainsKey(row.RemotePath) && _online.TryAdd(row.RemotePath, 0));
                     _ = OnlineNode(row.RemotePath);
                 }
-        if (members.Count > Seeds.Length || !initial)
+        if (members.Count > Seeds.Length + Folders.Count || !initial)
         {
             _next = 0;
             _startupUntil = Environment.TickCount64 + 5000;
@@ -327,7 +376,7 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
         Require(!_blocked);
         if (Environment.TickCount64 < _next) return;
         var previous = store.GetConfig("library-snapshot");
-        var before = previous == "" ? Seeds.ToDictionary(x => x.Name, x => _seen[x.Name]) :
+        var before = previous == "" ? Seeds.Select(x => x.Name).Concat(Folders).ToDictionary(x => x, x => _seen[x]) :
             JsonSerializer.Deserialize<Dictionary<string, Entry>>(previous) ?? throw new IOException();
         // Reuse the just-completed connection inventory once for discovery.
         // Mutations still perform a fresh independent precondition check.
@@ -390,8 +439,8 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
 
     public void CheckProjection(IReadOnlyDictionary<string, ContinuousFiles.Node> remote)
     {
-        if (store.GetConfig("library-snapshot") == "" && remote.Count == Seeds.Length)
-            _seen = Seeds.ToDictionary(x => x.Name, x => _seen[x.Name]);
+        if (store.GetConfig("library-snapshot") == "" && remote.Count == Seeds.Length + Folders.Count)
+            _seen = Seeds.Select(x => x.Name).Concat(Folders).ToDictionary(x => x, x => _seen[x]);
         Require(!_blocked && remote.Count == _seen.Count - _online.Count);
         foreach (var (key, node) in remote)
             Require(!IsOnline(key) && _seen[key].Hash == node.Hash && node.Size == _seen[key].Size);
@@ -403,8 +452,9 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
     public long Maximum => 32 << 20;
     public bool Allows(string path, bool upload, string? hash, string? previous)
     {
-        if (_blocked || _restricted.Contains(path) || !Valid(path) ||
-            path.EndsWith(".bin", StringComparison.OrdinalIgnoreCase) || IsOnline(path) || Seeds.Any(x => x.Name == path)) return false;
+        if (_blocked || _restricted.Contains(path) || !Valid(Prefix + path) ||
+            path.EndsWith(".bin", StringComparison.OrdinalIgnoreCase) || IsOnline(path) || Folders.Contains(path)) return false;
+        if (Seeds.Any(x => x.Name == path) && (!upload || hash == null || previous == null)) return false;
         var current = _seen.GetValueOrDefault(path);
         if (!upload) return current != null && hash == current.Hash;
         // Legacy objects and the workspace itself consume eleven slots.

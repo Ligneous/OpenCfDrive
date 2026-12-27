@@ -36,6 +36,7 @@ internal sealed class NativeAdmission
     private readonly ICloudBackend _backend;
     private readonly BackendIdentity _identity;
     private readonly Dictionary<string, FileRecord> _rows;
+    private readonly Dictionary<string, FileRecord> _folders = new(StringComparer.Ordinal);
     private readonly Dictionary<string, FileRecord> _arrivals = new(StringComparer.Ordinal);
     private static bool SafePath(string key) => key.Length <= 900 && key.Split('/').All(MigrationPreflight.ValidName);
     internal static string ArrivalKey(string key) =>
@@ -59,6 +60,15 @@ internal sealed class NativeAdmission
         _ownership = ownership;
         Initial = initial;
         _rows = store.GetAll().ToDictionary(r => r.RemotePath, StringComparer.Ordinal);
+        foreach (var folder in _rows.Values.Where(row => row.IsDirectory).ToArray())
+        {
+            var key = folder.RemotePath.TrimEnd('/');
+            if (!SafePath(key) || folder.RemotePath != key + "/" || folder.FileIdentity != folder.RemotePath ||
+                folder.LocalPath != ContinuousFiles.Full(_root, key) || folder.IsPlaceholder || !folder.InSync ||
+                folder.FileId == 0 || !_rows.Remove(folder.RemotePath) || !_folders.TryAdd(key, folder))
+                throw new IOException();
+        }
+        if (_folders.Count + _rows.Count > ContinuousFiles.MaxEntries) throw new IOException();
         if (store.ExpectedGeneration == null || _rows.Count is 0 or > ContinuousFiles.MaxEntries || _rows.Values.Any(row =>
             row.IsDirectory || !row.IsPlaceholder || !row.InSync || row.FileIdentity != row.RemotePath ||
             !SafePath(row.RemotePath) || row.LocalPath != ContinuousFiles.Full(_root, row.RemotePath)))
@@ -95,7 +105,7 @@ internal sealed class NativeAdmission
     internal void Bind(string roots)
     {
         _binding = SqliteMetadataStore.Evidence(new { _identity, roots, _store.ExpectedGeneration,
-            Files = _rows.Values.OrderBy(x => x.RemotePath, StringComparer.Ordinal)
+            Files = _rows.Values.Concat(_folders.Values).OrderBy(x => x.RemotePath, StringComparer.Ordinal)
                 .Select(x => new { x.FileId, x.FileIdentity, x.RemotePath }).ToArray() });
         Verify(default);
     }
@@ -157,14 +167,16 @@ internal sealed class NativeAdmission
     {
         // Arrivals are registered before their first baseline transaction.
         // A live snapshot must still account for every attached identity.
-        if (_rows.Keys.Any(key => !side.ContainsKey(key)) ||
+        if (_folders.Any(pair => !side.TryGetValue(pair.Key, out var item) || !item.Directory ||
+            unchecked((long)item.Stamp.Id) != pair.Value.FileId) ||
+            _rows.Keys.Any(key => !side.ContainsKey(key)) ||
             !baseline && _arrivals.Keys.Any(key => !side.ContainsKey(key))) throw new IOException();
     }
 
     internal void ValidateInitial(Dictionary<string, Node> local, Dictionary<string, Node> remote)
     {
         if (!Initial) return;
-        if (local.Count != _rows.Count || remote.Count != local.Count ||
+        if (local.Count != _rows.Count + _folders.Count || remote.Count != local.Count ||
             local.Any(p => !remote.TryGetValue(p.Key, out var other) || !p.Value.SameBytes(other)))
             throw new IOException();
     }

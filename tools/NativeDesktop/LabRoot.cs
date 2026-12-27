@@ -188,9 +188,19 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
             ContinuousFiles.NewFolder(side);
             using var held = new LocalInventory(side, null);
             Outside(side);
+#if LIBRARY_LAB
+            foreach (var folder in LiveLibrary.Folders)
+            {
+                var sub = ContinuousFiles.Full(side, folder);
+                using var parent = new LocalInventory(Path.GetDirectoryName(sub)!, null);
+                ContinuousFiles.NewFolder(sub);
+            }
+#endif
             foreach (var (key, text) in NativeSample.Payloads())
             {
-                using var file = new FileStream(Path.Combine(side, key), FileMode.CreateNew, FileAccess.Write);
+                var path = ContinuousFiles.Full(side, key);
+                using var parent = new LocalInventory(Path.GetDirectoryName(path)!, null);
+                using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
                 file.Write(NativeSample.Body(text));
             }
         }
@@ -250,9 +260,27 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         Require(CloudPlaceholderService.RootIdentity(_root) == plan.RootId);
         using (var before = new LocalInventory(_root, null))
         {
+#if LIBRARY_LAB
+            var names = NativeSample.Payloads().Select(p => p.Name).Concat(LiveLibrary.Folders).ToHashSet(StringComparer.Ordinal);
+            void Check(LocalInventory inventory, string folder)
+            {
+                foreach (var item in inventory.Children(folder, token))
+                {
+                    Require(names.Remove(item.Path) && item.Snapshot != null &&
+                        item.Directory == LiveLibrary.Folders.Contains(item.Path));
+                    if (!item.Directory) continue;
+                    using var sub = new LocalInventory(ContinuousFiles.Full(_root, item.Path), item.Snapshot);
+                    Check(sub, item.Path);
+                }
+                Require(inventory.Unchanged());
+            }
+            Check(before, "");
+            Require(names.Count == 0);
+#else
             var all = before.Children("", token).ToArray();
             Require(all.Length == NativeSample.Payloads().Length && all.All(f => f.Snapshot != null && !f.Directory &&
                 NativeSample.Payloads().Any(p => p.Name == f.Path)));
+#endif
         }
         store.SaveAdoption(plan, plan.Approval);
         Register();
@@ -264,7 +292,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         var target = new HostedVerifier(_root, store.DbPath, _cloud, catalog, plan, () => { })
             { Scope = catalog.Binding, VerifyTemporaryOwner = Verify };
         var result = await store.AdoptAsync(_root, plan.Approval, target, null, token);
-        Require(!result.Cancelled && result.Verified == NativeSample.Payloads().Length && result.Failed == 0);
+        Require(!result.Cancelled && result.Verified == plan.Header.Count && result.Failed == 0);
         _ownership = SqliteMetadataStore.OwnRoot(_root);
         _lease = store.AcquireAdoption();
         var proof = await NativeAdmission.ReviewAsync(store, catalog.Backend, plan.Approval,
@@ -466,15 +494,15 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
     {
         Verify();
         var row = store.GetByRemotePath(key) ?? throw new IOException();
-        var path = Path.Combine(_root, key);
+        var path = ContinuousFiles.Full(_root, key);
         var expected = key == Original ? _expected : OtherSample(key);
         var state = _cloud.QueryState(path);
         if (!state.InSync || state.Partial || state.FileId != row.FileId || (state.RawAttributes & 0x80000) != 0 ||
             store.PendingHold() != null || store.GetPendingChanges().Count != 0 ||
             store.Continuous(store.GetConfig("desktop-roots"), false).Queue.Count != 0)
             return "Keep resident • File pinned, edited or unavailable";
-        using var peer = new LocalInventory(NativeWorker.RemotePath, null);
-        var copy = Path.Combine(NativeWorker.RemotePath, key);
+        var copy = ContinuousFiles.Full(NativeWorker.RemotePath, key);
+        using var peer = new LocalInventory(Path.GetDirectoryName(copy)!, null);
         using var guard = LocalInventory.Open(copy, false);
         if (LocalInventory.Inspect(guard, false).Size != expected.Length ||
             !File.ReadAllBytes(copy).SequenceEqual(expected)) return "Keep resident • Review mirror change first";
