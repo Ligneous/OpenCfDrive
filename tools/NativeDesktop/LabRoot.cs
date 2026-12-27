@@ -20,13 +20,23 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
     internal LiveLibrary Live { get; } = new(store, catalog);
     private NativeAdmission? _admission;
 #if LIBRARY_LAB
-    private string Arrival => store.GetConfig("library-arrival");
+    internal void AcceptDirectory(string key)
+    {
+        Verify();
+        Require(_active && _admission != null && store.PendingHold() == null);
+        var path = ContinuousFiles.Full(_root, key);
+        using var parent = LocalInventory.BoundRoot(_root, _admission!, Path.GetDirectoryName(path));
+        if (!Directory.Exists(path)) ContinuousFiles.NewFolder(path);
+        using var directory = LocalInventory.Open(path, true);
+        _ = LocalInventory.Inspect(directory, true);
+    }
     internal void AcceptOnline(string key, long length, string hash, DateTimeOffset modified)
     {
         Verify();
-        Require(_active && _admission != null && MigrationPreflight.ValidName(key) &&
-            store.PendingHold() == null && store.GetByRemotePath(key) == null && Arrival == "" &&
-            length is > 0 and <= 4194304 && store.BindEvidence("library-arrival", key));
+        Require(_active && _admission != null && key.Split('/').All(MigrationPreflight.ValidName) &&
+            store.PendingHold() == null && store.GetByRemotePath(key) == null &&
+            length is >= 0 and <= 33554432 && Live.IsOnline(key));
+        var Arrival = key;
 #else
     private const string Arrival = "arrival.txt";
     internal void AcceptArrival(byte[] bytes, DateTimeOffset modified)
@@ -37,20 +47,26 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         var length = bytes.Length;
         var hash = "md5:" + Convert.ToHexStringLower(System.Security.Cryptography.MD5.HashData(bytes));
 #endif
-        var path = Path.Combine(_root, Arrival);
+        var path = ContinuousFiles.Full(_root, Arrival);
+        var parentPath = Path.GetDirectoryName(path)!;
+        using var parent = LocalInventory.BoundRoot(_root, _admission!, parentPath);
         ContinuousFiles.Absent(path);
-        var created = _cloud.CreatePlaceholders(_root, [new(Arrival, Arrival, length, modified, false)]);
+        var created = _cloud.CreatePlaceholders(parentPath, [new(RemotePath: Arrival, RelativePath: Path.GetFileName(path), length, modified, false)]);
         Require(created.Created == 1 && created.Failed == 0);
         using var handle = LocalInventory.Open(path, false);
         var state = _cloud.QueryState(path);
-        Require(state.IsPlaceholder && state.InSync && state.Partial);
+        Require(state.IsPlaceholder && state.InSync && (length == 0 || state.Partial));
         NativeAdmission.CheckIdentity(handle, state.FileId, Arrival);
         var stamp = LocalInventory.InspectOffline(handle, state.FileId);
         Require(stamp.Size == length && stamp.WriteTime == modified.UtcDateTime.ToFileTimeUtc());
         store.UpsertFile(Arrival, path, Arrival, state.FileId, true, false, length,
             modified, true, length, modified.UtcDateTime, hash);
         var row = store.GetByRemotePath(Arrival) ?? throw new IOException();
+#if LIBRARY_LAB
+        _admission!.AttachArrival(row, true, true);
+#else
         _admission!.AttachArrival(row, true);
+#endif
         store.ObserveLabResidency(row, catalog.Binding, 0, false, 0, arrival: true);
     }
 #endif
@@ -119,7 +135,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         var target = new HostedVerifier(_root, store.DbPath, _cloud, catalog, _plan, () => { })
             { Scope = catalog.Binding, VerifyTemporaryOwner = Verify };
         string? arrival = null;
-#if LIVE_LAB
+#if LIVE_LAB && !LIBRARY_LAB
         if (Live.HasArrival) arrival = Arrival;
 #endif
         var proof = await NativeAdmission.ReviewAsync(store, catalog.Backend, _plan.Approval,
@@ -172,9 +188,19 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
             ContinuousFiles.NewFolder(side);
             using var held = new LocalInventory(side, null);
             Outside(side);
+#if LIBRARY_LAB
+            foreach (var folder in LiveLibrary.Folders)
+            {
+                var sub = ContinuousFiles.Full(side, folder);
+                using var parent = new LocalInventory(Path.GetDirectoryName(sub)!, null);
+                ContinuousFiles.NewFolder(sub);
+            }
+#endif
             foreach (var (key, text) in NativeSample.Payloads())
             {
-                using var file = new FileStream(Path.Combine(side, key), FileMode.CreateNew, FileAccess.Write);
+                var path = ContinuousFiles.Full(side, key);
+                using var parent = new LocalInventory(Path.GetDirectoryName(path)!, null);
+                using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
                 file.Write(NativeSample.Body(text));
             }
         }
@@ -234,9 +260,27 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         Require(CloudPlaceholderService.RootIdentity(_root) == plan.RootId);
         using (var before = new LocalInventory(_root, null))
         {
+#if LIBRARY_LAB
+            var names = NativeSample.Payloads().Select(p => p.Name).Concat(LiveLibrary.Folders).ToHashSet(StringComparer.Ordinal);
+            void Check(LocalInventory inventory, string folder)
+            {
+                foreach (var item in inventory.Children(folder, token))
+                {
+                    Require(names.Remove(item.Path) && item.Snapshot != null &&
+                        item.Directory == LiveLibrary.Folders.Contains(item.Path));
+                    if (!item.Directory) continue;
+                    using var sub = new LocalInventory(ContinuousFiles.Full(_root, item.Path), item.Snapshot);
+                    Check(sub, item.Path);
+                }
+                Require(inventory.Unchanged());
+            }
+            Check(before, "");
+            Require(names.Count == 0);
+#else
             var all = before.Children("", token).ToArray();
             Require(all.Length == NativeSample.Payloads().Length && all.All(f => f.Snapshot != null && !f.Directory &&
                 NativeSample.Payloads().Any(p => p.Name == f.Path)));
+#endif
         }
         store.SaveAdoption(plan, plan.Approval);
         Register();
@@ -248,7 +292,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         var target = new HostedVerifier(_root, store.DbPath, _cloud, catalog, plan, () => { })
             { Scope = catalog.Binding, VerifyTemporaryOwner = Verify };
         var result = await store.AdoptAsync(_root, plan.Approval, target, null, token);
-        Require(!result.Cancelled && result.Verified == NativeSample.Payloads().Length && result.Failed == 0);
+        Require(!result.Cancelled && result.Verified == plan.Header.Count && result.Failed == 0);
         _ownership = SqliteMetadataStore.OwnRoot(_root);
         _lease = store.AcquireAdoption();
         var proof = await NativeAdmission.ReviewAsync(store, catalog.Backend, plan.Approval,
@@ -350,10 +394,10 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         public async Task<Stream> OpenRangeAsync(string path, long offset, long length, CancellationToken token = default)
         {
 #if LIBRARY_LAB
-            if (path == owner.Arrival)
+            if (owner.Live.IsOnline(path))
             {
-                var bytes = await owner.Live.OnlineBytes(token);
-                owner.CheckRead(path, bytes);
+                var (bytes, pin) = await owner.Live.ReadWindow(path, token);
+                owner.CheckRead(path, bytes, pin);
                 Require(offset >= 0 && length > 0 && length <= bytes.Length - offset);
                 return new MemoryStream(bytes, (int)offset, (int)length, false);
             }
@@ -386,7 +430,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
 
     private byte[] OtherSample(string key) =>
 #if LIBRARY_LAB
-        key == Arrival ? Live.OnlineBytes(default).GetAwaiter().GetResult() :
+        Live.IsOnline(key) ? Live.OnlineBytes(key, default).GetAwaiter().GetResult() :
 #elif LIVE_LAB
         key == Arrival ? "cloud-created"u8.ToArray() :
 #endif
@@ -404,7 +448,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         var row = store.GetByRemotePath(key) ?? throw new IOException();
         Require(_active && key != _releasing && store.StillCurrent(store.ExpectedGeneration) && store.PendingHold() == null &&
             (_switching || store.GetConfig(NativeRevision.Pending) == "") &&
-            row.LocalPath == Path.Combine(_root, key) && row.FileIdentity == key && row.InSync &&
+            row.LocalPath == ContinuousFiles.Full(_root, key) && row.FileIdentity == key && row.InSync &&
             row.Size == expected.Length && row.Hash ==
                 (pinned ?? "md5:" + Convert.ToHexStringLower(System.Security.Cryptography.MD5.HashData(expected))));
     }
@@ -450,15 +494,15 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
     {
         Verify();
         var row = store.GetByRemotePath(key) ?? throw new IOException();
-        var path = Path.Combine(_root, key);
+        var path = ContinuousFiles.Full(_root, key);
         var expected = key == Original ? _expected : OtherSample(key);
         var state = _cloud.QueryState(path);
         if (!state.InSync || state.Partial || state.FileId != row.FileId || (state.RawAttributes & 0x80000) != 0 ||
             store.PendingHold() != null || store.GetPendingChanges().Count != 0 ||
             store.Continuous(store.GetConfig("desktop-roots"), false).Queue.Count != 0)
             return "Keep resident • File pinned, edited or unavailable";
-        using var peer = new LocalInventory(NativeWorker.RemotePath, null);
-        var copy = Path.Combine(NativeWorker.RemotePath, key);
+        var copy = ContinuousFiles.Full(NativeWorker.RemotePath, key);
+        using var peer = new LocalInventory(Path.GetDirectoryName(copy)!, null);
         using var guard = LocalInventory.Open(copy, false);
         if (LocalInventory.Inspect(guard, false).Size != expected.Length ||
             !File.ReadAllBytes(copy).SequenceEqual(expected)) return "Keep resident • Review mirror change first";
@@ -556,7 +600,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         // Unregistration may silently skip a placeholder. Restore only this
         // admission's resident file, with writers and renames excluded.
         Verify();
-        var key = Path.GetFileName(path);
+        var key = Path.GetRelativePath(_root, path).Replace('\\', '/');
         Require(!_cloud.QueryState(path).Partial);
         // WRITE_DAC and FILE_READ_ATTRIBUTES, no data-access handle during revert.
         using var handle = CreateFileW(path, 0x40080, FileShare.Read, IntPtr.Zero,
@@ -652,7 +696,11 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
                 if (_cloud.QueryState(Path.Combine(_root, key)).Partial)
                     FinishCurrent(key, key == Original ? _expected : OtherSample(key));
             var rows = store.GetAll().ToDictionary(x => x.RemotePath, StringComparer.Ordinal);
-#if LIVE_LAB
+#if LIBRARY_LAB
+            foreach (var online in Live.OnlinePaths)
+                if (_cloud.QueryState(ContinuousFiles.Full(_root, online)).Partial)
+                    FinishCurrent(online, OtherSample(online));
+#elif LIVE_LAB
             if (rows.ContainsKey(Arrival) && _cloud.QueryState(Path.Combine(_root, Arrival)).Partial)
                 FinishCurrent(Arrival, OtherSample(Arrival));
 #endif
@@ -668,11 +716,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
                     Require(++inspected <= ContinuousFiles.MaxEntries);
                     if ((File.GetAttributes(entry) & FileAttributes.Directory) != 0)
                         CheckOrdinaryFolder(entry, depth + 1);
-                    else
-                    {
-                        using var regular = LocalInventory.Open(entry, false);
-                        _ = LocalInventory.Inspect(regular, false);
-                    }
+                    else CheckFile(entry);
                 }
                 Require(LocalInventory.Inspect(parent, true) == stamp);
             }
@@ -684,13 +728,17 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
                     CheckOrdinaryFolder(path, 1);
                     continue;
                 }
-                var key = Path.GetFileName(path);
+                CheckFile(path);
+            }
+            void CheckFile(string path)
+            {
+                var key = Path.GetRelativePath(_root, path).Replace('\\', '/');
                 using var held = LocalInventory.Open(path, false);
                 var state = _cloud.QueryState(path);
                 if (!state.IsPlaceholder)
                 {
                     _ = LocalInventory.Inspect(held, false);
-                    continue;
+                    return;
                 }
                 var row = rows[key];
                 var stamp = LocalInventory.InspectResident(held, row.FileId);
@@ -706,7 +754,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
             _reader?.DrainAsync(default).GetAwaiter().GetResult();
             foreach (var (path, hash) in checkedFiles)
             {
-                var row = rows[Path.GetFileName(path)];
+                var row = rows[Path.GetRelativePath(_root, path).Replace('\\', '/')];
                 RestoreOrdinary(path, row.FileId, row.Size, hash);
             }
             _connection?.Dispose();
@@ -719,7 +767,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
             {
                 using var handle = LocalInventory.Open(path, false);
                 var stamp = LocalInventory.Inspect(handle, false);
-                Require(unchecked((long)stamp.Id) == rows[Path.GetFileName(path)].FileId);
+                Require(unchecked((long)stamp.Id) == rows[Path.GetRelativePath(_root, path).Replace('\\', '/')].FileId);
                 using var stream = File.OpenRead(path);
                 Require(System.Security.Cryptography.SHA256.HashData(stream).SequenceEqual(hash));
             }
@@ -727,6 +775,9 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         finally
         {
             _active = false;
+#if LIBRARY_LAB
+            Live.CloseBroker();
+#endif
             _connection?.Dispose();
             _reader?.Dispose();
             _revision?.Dispose();

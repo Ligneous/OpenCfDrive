@@ -36,7 +36,11 @@ internal sealed class NativeAdmission
     private readonly ICloudBackend _backend;
     private readonly BackendIdentity _identity;
     private readonly Dictionary<string, FileRecord> _rows;
-    private FileRecord? _arrival;
+    private readonly Dictionary<string, FileRecord> _folders = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, FileRecord> _arrivals = new(StringComparer.Ordinal);
+    private static bool SafePath(string key) => key.Length <= 900 && key.Split('/').All(MigrationPreflight.ValidName);
+    internal static string ArrivalKey(string key) =>
+        "native-online/" + Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(key)));
     private readonly string _root, _rootId, _approval;
     private readonly FileStream _lease;
     private readonly EventWaitHandle _ownership;
@@ -56,9 +60,18 @@ internal sealed class NativeAdmission
         _ownership = ownership;
         Initial = initial;
         _rows = store.GetAll().ToDictionary(r => r.RemotePath, StringComparer.Ordinal);
+        foreach (var folder in _rows.Values.Where(row => row.IsDirectory).ToArray())
+        {
+            var key = folder.RemotePath.TrimEnd('/');
+            if (!SafePath(key) || folder.RemotePath != key + "/" || folder.FileIdentity != folder.RemotePath ||
+                folder.LocalPath != ContinuousFiles.Full(_root, key) || folder.IsPlaceholder || !folder.InSync ||
+                folder.FileId == 0 || !_rows.Remove(folder.RemotePath) || !_folders.TryAdd(key, folder))
+                throw new IOException();
+        }
+        if (_folders.Count + _rows.Count > ContinuousFiles.MaxEntries) throw new IOException();
         if (store.ExpectedGeneration == null || _rows.Count is 0 or > ContinuousFiles.MaxEntries || _rows.Values.Any(row =>
             row.IsDirectory || !row.IsPlaceholder || !row.InSync || row.FileIdentity != row.RemotePath ||
-            !MigrationPreflight.ValidName(row.RemotePath) || row.LocalPath != Path.Combine(_root, row.RemotePath)))
+            !SafePath(row.RemotePath) || row.LocalPath != ContinuousFiles.Full(_root, row.RemotePath)))
             throw new IOException();
     }
 
@@ -70,6 +83,12 @@ internal sealed class NativeAdmission
             backend.Identity.ScopeDigest != target.Scope || store.PendingHold() != null ||
             !store.StillCurrent(store.ExpectedGeneration)) throw new IOException();
         var bound = new NativeAdmission(store, backend, approval, lease, ownership, initial);
+        foreach (var key in bound._rows.Keys.ToArray())
+        {
+            if (store.GetConfig(ArrivalKey(key)) == "") continue;
+            if (initial || !bound._rows.Remove(key, out var attached)) throw new IOException();
+            bound.AttachArrival(attached, false, true);
+        }
         if (arrival != null)
         {
             if (initial || !bound.ValidArrival(arrival) || !bound._rows.Remove(arrival, out var row))
@@ -86,7 +105,7 @@ internal sealed class NativeAdmission
     internal void Bind(string roots)
     {
         _binding = SqliteMetadataStore.Evidence(new { _identity, roots, _store.ExpectedGeneration,
-            Files = _rows.Values.OrderBy(x => x.RemotePath, StringComparer.Ordinal)
+            Files = _rows.Values.Concat(_folders.Values).OrderBy(x => x.RemotePath, StringComparer.Ordinal)
                 .Select(x => new { x.FileId, x.FileIdentity, x.RemotePath }).ToArray() });
         Verify(default);
     }
@@ -116,25 +135,35 @@ internal sealed class NativeAdmission
         ? saved == name && MigrationPreflight.ValidName(name)
         : name == "arrival.txt";
 
-    internal void AttachArrival(FileRecord row, bool first)
+    internal void AttachArrival(FileRecord row, bool first, bool dynamic = false)
     {
-        if (Initial || _arrival != null || !ValidArrival(row.RemotePath) ||
+        if (Initial || _arrivals.ContainsKey(row.RemotePath) || !(dynamic ? SafePath(row.RemotePath) : ValidArrival(row.RemotePath)) ||
             _rows.ContainsKey(row.RemotePath) || !row.IsPlaceholder || row.IsDirectory ||
-            !row.InSync || (_store.GetConfig("library-arrival") == "" ? row.Size != 13 : row.Size is <= 0 or > 4194304) || row.FileIdentity != row.RemotePath ||
-            row.LocalPath != Path.Combine(_root, row.RemotePath) || row.Hash == null ||
+            !row.InSync || (dynamic ? row.Size is < 0 or > 33554432 : _store.GetConfig("library-arrival") == "" ? row.Size != 13 : row.Size is <= 0 or > 4194304) || row.FileIdentity != row.RemotePath ||
+            row.LocalPath != ContinuousFiles.Full(_root, row.RemotePath) || row.Hash == null ||
             row.FileId == 0 || _store.PendingHold() != null || !_store.StillCurrent(_store.ExpectedGeneration))
             throw new IOException();
         using var held = LocalInventory.Open(row.LocalPath, false);
         CheckIdentity(held, row.FileId, row.RemotePath);
         var seal = SqliteMetadataStore.Evidence(new { _approval, _rootId, row.FileId, row.Hash,
             row.LocalWriteUtc, row.Size, row.RemotePath, _store.ExpectedGeneration });
-        const string key = "live-arrival-seal";
+        var key = dynamic ? ArrivalKey(row.RemotePath) : "live-arrival-seal";
         if (first && !_store.BindEvidence(key, seal) || _store.GetConfig(key) != seal)
             throw new IOException();
-        _arrival = row;
+        _arrivals.Add(row.RemotePath, row);
     }
-    internal bool Contains(string key) => _rows.ContainsKey(key) || key == _arrival?.RemotePath;
-    private FileRecord Row(string key) => _arrival?.RemotePath == key ? _arrival : _rows[key];
+    // A truncate-in-place save can strip the placeholder tag without
+    // replacing the NTFS object. A replacement needs separate review.
+    internal bool SameAdoptedFile(string path, LocalInventory.Stamp stamp)
+    {
+        if (Initial || !_rows.TryGetValue(path, out var original) ||
+            unchecked((long)stamp.Id) != original.FileId) return false;
+        var prior = _store.AdoptedFileStamp(path);
+        return prior.Id == stamp.Id && prior.Created == stamp.Created && prior.Volume == stamp.Volume;
+    }
+
+    internal bool Contains(string key) => _rows.ContainsKey(key) || _arrivals.ContainsKey(key);
+    private FileRecord Row(string key) => _arrivals.TryGetValue(key, out var row) ? row : _rows[key];
     internal LocalInventory.Stamp InspectRoot(string path, SafeFileHandle handle)
     {
         if (path != _root) throw new IOException();
@@ -144,15 +173,20 @@ internal sealed class NativeAdmission
         if (_rootId != id || CloudPlaceholderService.RootIdentity(path) != id) throw new IOException();
         return stamp;
     }
-    internal void RequireAll(Dictionary<string, Node> side)
+    internal void RequireAll(Dictionary<string, Node> side, bool baseline = false)
     {
-        if (_rows.Keys.Any(key => !side.ContainsKey(key))) throw new IOException();
+        // Arrivals are registered before their first baseline transaction.
+        // A live snapshot must still account for every attached identity.
+        if (_folders.Any(pair => !side.TryGetValue(pair.Key, out var item) || !item.Directory ||
+            unchecked((long)item.Stamp.Id) != pair.Value.FileId) ||
+            _rows.Keys.Any(key => !side.ContainsKey(key)) ||
+            !baseline && _arrivals.Keys.Any(key => !side.ContainsKey(key))) throw new IOException();
     }
 
     internal void ValidateInitial(Dictionary<string, Node> local, Dictionary<string, Node> remote)
     {
         if (!Initial) return;
-        if (local.Count != _rows.Count || remote.Count != local.Count ||
+        if (local.Count != _rows.Count + _folders.Count || remote.Count != local.Count ||
             local.Any(p => !remote.TryGetValue(p.Key, out var other) || !p.Value.SameBytes(other)))
             throw new IOException();
     }

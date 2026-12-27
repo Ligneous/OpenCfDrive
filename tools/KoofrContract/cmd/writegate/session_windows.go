@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"syscall"
 	"time"
@@ -28,6 +29,8 @@ type usage struct {
 	Limit, Received int
 }
 type meter22 struct {
+	extension             *allowance24
+	locks                 *prefixLocks
 	dir                   string
 	valid                 func() bool
 	parent                [32]byte
@@ -41,14 +44,33 @@ func (m *meter22) load() error {
 }
 func (m *meter22) scan(allowInterrupted bool) error {
 	files, err := os.ReadDir(m.dir)
-	if err != nil || !allowInterrupted && len(files)%2 != 0 || len(files) > 4096 {
+	if err != nil || !allowInterrupted && len(files)%2 != 0 || len(files) > 2*m.maxRequests() {
 		return candidateDenied
+	}
+	// Five-digit slots sort before some older four-digit slots.
+	if len(files) > 10000 {
+		sort.Slice(files, func(i, k int) bool {
+			a, b := files[i].Name(), files[k].Name()
+			return len(a) < len(b) || len(a) == len(b) && a < b
+		})
+	}
+	start := 0
+	if m.locks != nil && m.locks.ready {
+		saved := m.locks.tip
+		if saved.policy != digest(m.extension) || saved.origin != m.parent || len(files) < saved.count*2 || saved.dir != m.dir {
+			return candidateDenied
+		}
+		m.parent, m.count, m.content, m.total = saved.parent, saved.count, saved.content, saved.total
+		start = saved.count * 2
 	}
 	for i, f := range files {
 		if !f.Type().IsRegular() || f.Name() != fmt.Sprintf("%04d.json", i) {
 			return candidateDenied
 		}
-		raw, e := readLabFile(filepath.Join(m.dir, f.Name()), 512)
+		if i < start {
+			continue
+		}
+		raw, e := openChecked(filepath.Join(m.dir, f.Name()), 512, m.locks)
 		var row usage
 		if e != nil || json.Unmarshal(raw, &row) != nil || digest(row) != sha256.Sum256(raw) || row.Previous != m.parent {
 			return candidateDenied
@@ -68,11 +90,20 @@ func (m *meter22) scan(allowInterrupted bool) error {
 			}
 		}
 		m.parent = digest(row)
+		if m.extension != nil && i+1 == m.extension.Count*2 && (m.parent != m.extension.Traffic || m.total != m.extension.Total || m.content != m.extension.Content) {
+			return candidateDenied
+		}
+	}
+	if m.extension != nil && m.count < m.extension.Count {
+		return candidateDenied
+	}
+	if m.locks != nil {
+		m.locks.commit(m)
 	}
 	return nil
 }
 func (m *meter22) fits(n int) bool {
-	return n >= 1 && n <= 4194305 && m.count < 2048 && m.total+n <= 64<<20 && (n == 16384 || m.content+n <= 32<<20)
+	return n >= 1 && n <= m.maxFile()+1 && m.count < m.maxRequests() && m.total+n <= m.maxTotal() && (n == 16384 || m.content+n <= m.maxContent())
 }
 func (m *meter22) consume(n int) bool {
 	if m.pending <= 0 || n < 0 || n > m.pending {
@@ -114,7 +145,7 @@ func (m *meter22) record(n int64) error {
 }
 
 var commands = map[string][2]int{
-	"bind23": {0, -1}, "library23": {0, -1},
+	"bind24": {0, -1}, "library24": {0, -1}, "stream24": {0, -1}, "bind23": {0, -1}, "library23": {0, -1},
 	"charge-read22": {0, -1},
 	"review22":      {0, -1}, "reconcile22": {0, -1},
 	"extend22": {0, -1}, "observe22": {0, -1}, "prepare22": {1, -1}, "seed22": {2, -1}, "empty22": {3, -1}, "accent22": {4, -1},
@@ -133,7 +164,8 @@ func session(cmd string) error {
 		return candidateDenied
 	}
 	offline := cmd == "charge-read22"
-	library := cmd == "bind23" || cmd == "library23"
+	extended := cmd == "bind24" || cmd == "library24" || cmd == "stream24"
+	library := extended || cmd == "bind23" || cmd == "library23"
 	dir, e := candidateDirectory()
 	if e != nil {
 		return candidateDenied
@@ -167,6 +199,9 @@ func session(cmd string) error {
 		hours := int64(24)
 		if library {
 			hours = 72
+			if extended {
+				hours = 168
+			}
 		}
 		loaded, err := scopedCandidate(exe, dir, time.Now().Unix(), hours)
 		if err != nil || old.Root != loaded.Root {
@@ -227,6 +262,9 @@ func session(cmd string) error {
 		hours := int64(24)
 		if library {
 			hours = 72
+			if extended {
+				hours = 168
+			}
 		}
 		check, err := scopedCandidate(exe, dir, time.Now().Unix(), hours)
 		return e == nil && next == image && b.Expires > time.Now().Unix() && err == nil && check.Email == c.Email && check.Root == c.Root && check.Password == c.Password
@@ -259,6 +297,14 @@ func session(cmd string) error {
 	meter.parent = digest(grant)
 	runner.Image, runner.Policy, runner.Traffic = grant.Image, grant.Policy, meter.parent
 	runner.Current = image.Image
+	if extended {
+		if cmd == "stream24" {
+			meter.locks = &active24.locks
+		}
+		if e = loadAllowance24(dir, &meter, cmd, grant, image, b); e != nil {
+			return e
+		}
+	}
 	if e = meter.scan(cmd == "review22" || offline); e != nil {
 		return candidateDenied
 	}

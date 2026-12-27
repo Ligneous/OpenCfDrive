@@ -81,7 +81,7 @@ func (r LibraryRequest) Validate(c Catalog, initialized bool) bool {
 	if r.Kind == "initialize" {
 		return !initialized && len(c) == 0 && r.Path == "" && r.Prior == nil && len(r.Data) == 0 && r.SHA256 == ""
 	}
-	if !initialized || !SafeRelative(r.Path) || len(r.Data) > 4<<20 {
+	if !initialized || !SafeRelative(r.Path) || len(r.Data) > 32<<20 {
 		return false
 	}
 	if parent := path.Dir(r.Path); parent != "." && !c[parent].Dir {
@@ -167,11 +167,20 @@ type Workspace struct {
 	Stats          *Metrics
 }
 
-func ConnectLibrary(ctx context.Context, c Config, prior Evidence, since int64, initialized bool) (*Workspace, error) {
+type LibraryPool struct{ t *http.Transport }
+
+func (p *LibraryPool) Close() {
+	if p.t != nil {
+		p.t.CloseIdleConnections()
+		p.t = nil
+	}
+}
+func ConnectLibrary(ctx context.Context, c Config, prior Evidence, since int64, initialized bool, pool ...*LibraryPool) (*Workspace, error) {
 	if prior.Account == zero || !identifier.MatchString(prior.Mount) || since <= 0 {
 		return nil, invalid
 	}
 	c.libraryRoot = initialized
+	c.expanded = len(pool) > 0 && pool[0] != nil
 	c.session = &Inventory{Step: 9}
 	c.marker = &Deletion{State: 2}
 	c.scheduled = true
@@ -182,6 +191,13 @@ func ConnectLibrary(ctx context.Context, c Config, prior Evidence, since int64, 
 	t.MaxIdleConnsPerHost = 1
 	t.IdleConnTimeout = 20 * time.Second
 	t.ForceAttemptHTTP2 = false
+	if len(pool) == 1 && pool[0] != nil {
+		if pool[0].t == nil {
+			pool[0].t = t
+		} else {
+			t = pool[0].t
+		}
+	}
 	stats := &Metrics{}
 	p.transport = transport23{t, stats}
 	e, err := p.inspect(ctx, prior.Account, prior.Mount, 3)
@@ -223,7 +239,7 @@ func (w *Workspace) List(ctx context.Context, expected Catalog) (Catalog, error)
 		target := path.Join(w.rootPath, dir)
 		o, err := w.p.read(ctx, "library-list", w.base+"list?path="+url.QueryEscape(target))
 		rows := value[[]object](o["files"])
-		if err != nil || len(o) != 1 || rows == nil || len(rows) > 20 {
+		if err != nil || len(o) != 1 || rows == nil || len(rows) > 100 {
 			return nil, errors.New("list")
 		}
 		for _, f := range rows {
@@ -266,7 +282,7 @@ func (w *Workspace) Stat(ctx context.Context, m Member) error {
 	return nil
 }
 func (w *Workspace) Read(ctx context.Context, m Member) ([]byte, error) {
-	if m.Dir || m.Size < 0 || m.Size > 4<<20 || w.Stat(ctx, m) != nil {
+	if m.Dir || m.Size < 0 || m.Size > 32<<20 || w.Stat(ctx, m) != nil {
 		return nil, invalid
 	}
 	p := w.p
@@ -300,7 +316,7 @@ func (w *Workspace) Send(ctx context.Context, req LibraryRequest) (bool, error) 
 			return false, e
 		}
 	} else {
-		if !slices.Contains([]string{"create", "replace"}, req.Kind) || req.SHA256 != Hash(req.Data) || len(req.Data) > 4<<20 {
+		if !slices.Contains([]string{"create", "replace"}, req.Kind) || req.SHA256 != Hash(req.Data) || len(req.Data) > 32<<20 {
 			return false, invalid
 		}
 		q := url.Values{"path": {path.Dir(dest)}, "filename": {leaf}, "autorename": {"false"}, "info": {"true"}}

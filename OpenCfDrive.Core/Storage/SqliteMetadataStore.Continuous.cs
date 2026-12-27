@@ -159,7 +159,7 @@ public sealed partial class SqliteMetadataStore
     internal void ObserveLabResidency(FileRecord row, string scope, long delivered, bool resident, long? released = null,
         bool arrival = false)
     {
-        if (row.FileId == 0 || row.Size <= 0 || delivered < 0 || delivered > row.Size ||
+        if (row.FileId == 0 || (row.Size < 0 || row.Size == 0 && !arrival) || delivered < 0 || delivered > row.Size ||
             (delivered == 0 ? released is null or < 0 || resident : released != null)) throw ChangedPlan();
         using var db = OpenGuard();
         using var tx = db.BeginTransaction(deferred: false);
@@ -185,7 +185,9 @@ public sealed partial class SqliteMetadataStore
         var binding = Evidence(new { scope, row.FileId, row.Size, row.Hash, row.LocalWriteUtc });
         if (arrival)
         {
-            if ((row.RemotePath != "arrival.txt" && row.RemotePath != GetConfig("library-arrival")) || delivered != 0 || resident || released != 0) throw ChangedPlan();
+            var dynamicArrival = GetConfig(CloudFiles.NativeAdmission.ArrivalKey(row.RemotePath)) != "";
+            if ((!dynamicArrival && row.RemotePath != "arrival.txt" && row.RemotePath != GetConfig("library-arrival")) ||
+                delivered != 0 || resident || released != 0 || row.Size == 0 && !dynamicArrival) throw ChangedPlan();
             Append(cmd, Guid.NewGuid().ToString("N"), ActivityKind.RemoteAdd, ActivityState.Succeeded,
                 row.RemotePath, size: row.Size, source: ActivitySource.Remote, reason: "Online only",
                 backend: "native-desktop", scope: scope);

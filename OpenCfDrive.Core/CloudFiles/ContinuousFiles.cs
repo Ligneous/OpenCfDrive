@@ -78,7 +78,8 @@ internal sealed class ContinuousFiles : IDisposable
         }
     }
 
-    internal async Task<Dictionary<string, Node>> Snapshot(string root, CancellationToken token)
+    internal async Task<Dictionary<string, Node>> Snapshot(string root, CancellationToken token,
+        Func<string, LocalInventory.Stamp, bool>? approvedSave = null)
     {
         var all = new Dictionary<string, Node>(StringComparer.OrdinalIgnoreCase);
         var forms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -91,7 +92,8 @@ internal sealed class ContinuousFiles : IDisposable
                 : new LocalInventory(Path.Combine(root, path), expected);
             foreach (var entry in folder.Children(path, token))
             {
-                if (_admitted != null && root == Local && _admitted.Contains(entry.Path))
+                if (_admitted != null && root == Local && _admitted.Contains(entry.Path) &&
+                    !(entry.Snapshot is { } ordinary && !entry.Directory && approvedSave?.Invoke(entry.Path, ordinary) == true))
                 {
                     if (!entry.Directory && entry.Snapshot != null)
                         throw new PlaceholderReplacedException();

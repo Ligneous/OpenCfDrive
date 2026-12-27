@@ -211,15 +211,17 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
 
     public async Task<InventoryListing> ListAsync(string directory, CancellationToken token)
     {
-        if (directory != "") throw new IOException();
 #if LIBRARY_LAB
         if (Selection is { } bound)
         {
             token.ThrowIfCancellationRequested();
             // Complete only for the explicitly reviewed, closed subset.
-            return new(bound, true);
+            var prefix = directory.Length == 0 ? "" : directory + "/";
+            if (prefix != "" && !bound.Any(x => x.IsDirectory && x.Path == directory)) throw new IOException();
+            return new(bound.Where(x => x.Path == prefix + x.Name).ToArray(), true);
         }
 #endif
+        if (directory != "") throw new IOException();
         var expected = Payloads();
         var keys = expected.Select(p => p.Name).ToArray();
         var result = await _backend.ProbeAsync("", keys, token);
@@ -284,7 +286,7 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
             const string root = "/sample/catalog";
             var files = _payloads.Select(p => new
             {
-                name = p.Key, path = root + "/" + p.Key, type = "file",
+                name = Path.GetFileName(p.Key), path = root + "/" + p.Key, type = "file",
                 modified = (p.Key == Primary ? version ?? ObservedTime(p.Key) : ObservedTime(p.Key)).ToUnixTimeMilliseconds(),
                 size = p.Value.Body.Length,
                 hash = p.Value.Md5
@@ -305,7 +307,10 @@ internal sealed class NativeSample : IRemoteInventory, IDisposable
                 "/api/v2/user" => new { id = "sample" },
                 mount => new { id = "native", origin = "hosted", type = "device", owner = new { id = "sample" },
                     online = true, isPrimary = true, isShared = false, permissions = new { READ = true } },
-                mount + "/files/list?path=%2Fsample%2Fcatalog" => new { files },
+                var route when files.Any(f => route == mount + "/files/list?path=" +
+                    Uri.EscapeDataString(f.path[..f.path.LastIndexOf('/')])) =>
+                    new { files = files.Where(f => route == mount + "/files/list?path=" +
+                        Uri.EscapeDataString(f.path[..f.path.LastIndexOf('/')])).ToArray() },
                 var route => files.Single(f => route == mount + "/files/info?path=" + Uri.EscapeDataString(f.path))
             };
             return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)

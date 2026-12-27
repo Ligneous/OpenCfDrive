@@ -86,11 +86,12 @@ internal sealed class ContinuousSync : IDisposable
     internal ICloudWriter? EditWriter { get; init; }
     internal interface IBoundSession : ICloudWriter
     {
-        string? OnlinePath => "arrival.txt";
+        IEnumerable<string> OnlinePaths => ["arrival.txt"];
+        bool AdmitsResidentSave(string path) => false;
         long Minimum => 1;
         long Maximum => 4096;
         Task MakeFolder(string path, string operation, CancellationToken token) => throw new IOException();
-        Node? OnlineNode => null;
+        Node? OnlineNode(string path) => null;
         void CheckProjection(IReadOnlyDictionary<string, Node> remote);
         bool Allows(string path, bool upload, string? hash, string? previous);
     }
@@ -198,13 +199,16 @@ internal sealed class ContinuousSync : IDisposable
         var baseline = db.Files.ToDictionary(x => x.Key, x =>
             JsonSerializer.Deserialize<Pair>(x.Value) ?? throw new IOException(), StringComparer.OrdinalIgnoreCase);
         if (_admitted is { Initial: false })
-            _admitted.RequireAll(baseline.ToDictionary(x => x.Key, x => x.Value.Local, StringComparer.Ordinal));
-        var left = await _files.Snapshot(_files.Local, token);
+            _admitted.RequireAll(baseline.ToDictionary(x => x.Key, x => x.Value.Local, StringComparer.Ordinal), baseline: true);
+        var left = await _files.Snapshot(_files.Local, token, (path, stamp) =>
+            Session?.AdmitsResidentSave(path) == true &&
+            baseline.TryGetValue(path, out var old) && old.Local.Hash != Node.Deferred &&
+            old.Local.Stamp.Id == stamp.Id && _admitted?.SameAdoptedFile(path, stamp) == true);
         var right = await _files.Snapshot(_files.Remote, token);
         Session?.CheckProjection(right);
-        if (Session?.OnlinePath is { } online)
+        if (Session != null) foreach (var online in Session.OnlinePaths)
         {
-            if (Session.OnlineNode is { } node) right.Add(online, node);
+            if (Session.OnlineNode(online) is { } node) right.Add(online, node);
             if (right.ContainsKey(online) && (!left.ContainsKey(online) || _admitted?.Contains(online) != true))
                 throw new IOException();
         }
@@ -229,7 +233,7 @@ internal sealed class ContinuousSync : IDisposable
             var old = baseline.GetValueOrDefault(path);
             if (a?.Hash == Node.Deferred)
             {
-                if (path == Session?.OnlinePath && old == null &&
+                if (Session?.OnlinePaths.Contains(path) == true && old == null &&
                     _admitted?.Contains(path) == true && b != null && a.Size == b.Size && db.Queue.Count == 0)
                 {
                     matched.Add(path, JsonSerializer.Serialize(new Pair(a, b)));
@@ -383,7 +387,10 @@ internal sealed class ContinuousSync : IDisposable
         var output = ContinuousFiles.Full(into, current);
         var adopted = _admitted?.Contains(current) == true;
         if (adopted && (!c.Upload || c.To != null || c.From == null || c.Prior == null)) throw new IOException();
-        using var src = c.From == null ? null : adopted
+        var plainSave = adopted && Session?.AdmitsResidentSave(current) == true &&
+            _admitted!.SameAdoptedFile(current, c.From!.Stamp) &&
+            !new CloudPlaceholderService().QueryState(input).IsPlaceholder;
+        using var src = c.From == null ? null : adopted && !plainSave
             ? _admitted!.LockResident(current, c.From.Stamp) : ContinuousFiles.Lock(input, c.From);
         using var previous = c.Prior == null ? null : ContinuousFiles.Lock(prior, c.Prior, true);
         if (previous != null)

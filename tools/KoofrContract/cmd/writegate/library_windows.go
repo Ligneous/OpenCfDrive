@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"example.org/koofrcontract/internal/reservation"
@@ -41,12 +42,15 @@ type libraryJournal struct {
 	used  map[string]bool
 }
 type libraryReply struct {
-	State, ID  string
-	Members    probe.Catalog
-	Data       []byte
-	Stats      *probe.Metrics
-	Remaining  int
-	Restricted []string `json:",omitempty"`
+	State, ID   string
+	Members     probe.Catalog
+	Data        []byte
+	Stats       *probe.Metrics
+	Remaining   int
+	Expires     int64
+	OpenObjects int
+	ChangesLeft int
+	Restricted  []string `json:",omitempty"`
 }
 
 func (j *libraryJournal) append(next libraryEvent) error {
@@ -54,7 +58,7 @@ func (j *libraryJournal) append(next libraryEvent) error {
 	next.Previous = digest(j.head)
 	next.Traffic = j.meter.parent
 	next.Requests = j.meter.count
-	if next.Intent.Data != nil || next.Index > 450 || j.meter.pending != 0 {
+	if next.Intent.Data != nil || next.Index > 850 || j.meter.pending != 0 {
 		return candidateDenied
 	}
 	b, err := json.Marshal(next)
@@ -83,7 +87,7 @@ func (j *libraryJournal) load() error {
 	j.used = map[string]bool{}
 	a, e := os.ReadDir(filepath.Join(j.dir, "journal"))
 	b, f := os.ReadDir(filepath.Join(j.dir, "witness"))
-	if e != nil || f != nil || len(a) == 0 || len(a) != len(b) || len(a) > 450 {
+	if e != nil || f != nil || len(a) == 0 || len(a) != len(b) || len(a) > 850 {
 		return candidateDenied
 	}
 	for i, entry := range a {
@@ -99,7 +103,7 @@ func (j *libraryJournal) load() error {
 		plain, err := unseal(x)
 		var v libraryEvent
 		if err != nil || json.Unmarshal(plain, &v) != nil || v.Index != i+1 || v.Previous != digest(j.head) || v.Binding != j.head.Binding ||
-			v.Requests > j.meter.count || v.Requests < j.head.Requests || v.Changes < j.head.Changes || v.Changes > 100 {
+			v.Requests > j.meter.count || v.Requests < j.head.Requests || v.Changes < j.head.Changes || v.Changes > j.meter.maxChanges() {
 			return candidateDenied
 		}
 		if v.State == "reserved" {
@@ -108,7 +112,13 @@ func (j *libraryJournal) load() error {
 			}
 			j.used[v.Intent.ID] = true
 		}
+		if a := j.meter.extension; a != nil && v.Index == a.Index && digest(v) != a.Journal {
+			return candidateDenied
+		}
 		j.head = v
+	}
+	if a := j.meter.extension; a != nil && j.head.Index < a.Index {
+		return candidateDenied
 	}
 	if j.head.Requests < 1 {
 		return candidateDenied
@@ -121,7 +131,7 @@ func (j *libraryJournal) load() error {
 }
 func (j *libraryJournal) reserve(r probe.LibraryRequest) error {
 	next := j.head
-	if j.used[r.ID] || next.Changes >= 100 || !r.Validate(next.Members, next.Initialized) || r.Kind == "list" || r.Kind == "get" {
+	if j.used[r.ID] || next.Changes >= j.meter.maxChanges() || len(r.Data) > j.meter.maxFile() || !r.Validate(next.Members, next.Initialized) || r.Kind == "list" || r.Kind == "get" {
 		return candidateDenied
 	}
 	next.Target = r.Target()
@@ -135,7 +145,11 @@ func (j *libraryJournal) reserve(r probe.LibraryRequest) error {
 	}
 	next.Budget.Uploaded += next.Target.Size
 	next.Budget.Bytes += next.Target.Size
-	if next.Budget.Objects > 20 || next.Budget.Bytes > 16<<20 || next.Budget.Uploaded > 128<<20 || next.Budget.Displaced > 16<<20 || next.Budget.Headroom < 0 {
+	var objects, space, upload, displaced int64 = 20, 16 << 20, 128 << 20, 16 << 20
+	if j.meter.extension != nil {
+		objects, space, upload, displaced = 100, 128<<20, 512<<20, 64<<20
+	}
+	if next.Budget.Objects > objects || next.Budget.Bytes > space || next.Budget.Uploaded > upload || next.Budget.Displaced > displaced || next.Budget.Headroom < 0 {
 		return candidateDenied
 	}
 	r.Data = nil
@@ -151,8 +165,8 @@ func (j *libraryJournal) mark(label string) error {
 
 func readLibraryRequest(input io.Reader) (probe.LibraryRequest, error) {
 	var r probe.LibraryRequest
-	raw, err := io.ReadAll(io.LimitReader(input, 6<<20))
-	if err != nil || len(raw) >= 6<<20 || !strict.UniqueJSON(raw) {
+	raw, err := io.ReadAll(io.LimitReader(input, 46<<20))
+	if err != nil || len(raw) >= 46<<20 || !strict.UniqueJSON(raw) {
 		return r, candidateDenied
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
@@ -194,15 +208,25 @@ func serveLibrary(cmd, dir string, image, parent pin, previous reservation.Exten
 		fmt.Println("bound-with-existing-budget")
 		return nil
 	}
-	proof, err := readLabFile(record, 4096)
-	if err != nil {
-		return candidateDenied
+	if cmd == "bind24" || cmd == "stream24" || cmd == "library24" {
+		if e := bindBuild24(&j, cmd, dir, grant); e != nil || cmd == "bind24" {
+			return e
+		}
+	} else {
+		proof, err := readLabFile(record, 4096)
+		if err != nil {
+			return candidateDenied
+		}
+		plain, err := unseal(proof)
+		if err != nil || !bytes.Equal(plain, grant[:]) || j.load() != nil {
+			return candidateDenied
+		}
 	}
-	plain, err := unseal(proof)
-	if err != nil || !bytes.Equal(plain, grant[:]) || j.load() != nil {
-		return candidateDenied
+	var pipe io.Reader = os.Stdin
+	if cmd == "stream24" {
+		pipe = active24.input
 	}
-	r, err := readLibraryRequest(os.Stdin)
+	r, err := readLibraryRequest(pipe)
 	if err != nil {
 		return err
 	}
@@ -225,7 +249,7 @@ func serveLibrary(cmd, dir string, image, parent pin, previous reservation.Exten
 	if !reconcile && (!r.Validate(h.Members, h.Initialized) || j.used[r.ID]) {
 		return candidateDenied
 	}
-	if !reconcile && slices.Contains(h.Restricted, r.Path) {
+	if !reconcile && slices.ContainsFunc(h.Restricted, func(k string) bool { return strings.EqualFold(k, r.Path) }) {
 		return candidateDenied
 	}
 	if reconcile && !pending && h.State != "confirmed" && !isolate {
@@ -240,7 +264,8 @@ func serveLibrary(cmd, dir string, image, parent pin, previous reservation.Exten
 	} else if r.Kind == "get" {
 		maxBody = r.Prior.Size
 	}
-	if m.count+56 > 2048 || m.total+56*16384+int(maxBody) > 64<<20 || m.content+int(maxBody)+2 > 32<<20 {
+	reserve := max(56, 26+len(h.Members)*2)
+	if maxBody > int64(m.maxFile()) || m.count+reserve > m.maxRequests() || m.total+reserve*16384+int(maxBody) > m.maxTotal() || m.content+int(maxBody)+2 > m.maxContent() {
 		return errors.New("allowance")
 	}
 	// The original meter conservatively charges a lost response. Never
@@ -252,12 +277,21 @@ func serveLibrary(cmd, dir string, image, parent pin, previous reservation.Exten
 	}()
 	cfg := previous.Candidate
 	cfg.Progress = func(sent bool, n int) { fmt.Fprintf(os.Stderr, "bytes %t %d\n", sent, n) }
-	w, err := probe.ConnectLibrary(ctx, cfg, previous.Empty, since, h.Initialized || pending)
+	var pool *probe.LibraryPool
+	if cmd == "stream24" {
+		pool = &active24.pool
+	}
+	w, err := probe.ConnectLibrary(ctx, cfg, previous.Empty, since, h.Initialized || pending, pool)
 	if err != nil {
 		return err
 	}
-	defer w.Close()
+	if pool == nil {
+		defer w.Close()
+	}
 	reply := libraryReply{State: "observed", ID: r.ID, Stats: w.Stats, Restricted: h.Restricted}
+	if m.extension != nil {
+		reply.Expires = m.extension.Until
+	}
 	if !pending && h.Initialized {
 		rows, e := w.List(ctx, h.Members)
 		if e != nil {
@@ -330,7 +364,9 @@ func serveLibrary(cmd, dir string, image, parent pin, previous reservation.Exten
 			reply.State = "restricted"
 			reply.Restricted = j.head.Restricted
 			reply.Members = rows
-			reply.Remaining = 2048 - m.count
+			reply.Remaining = m.maxRequests() - m.count
+			reply.OpenObjects = 100 - int(j.head.Budget.Objects)
+			reply.ChangesLeft = m.maxChanges() - j.head.Changes
 			return json.NewEncoder(os.Stdout).Encode(reply)
 		}
 		if !h.Target.Dir {
@@ -358,6 +394,8 @@ func serveLibrary(cmd, dir string, image, parent pin, previous reservation.Exten
 		reply.State = "confirmed"
 		reply.Members = rows
 	}
-	reply.Remaining = 2048 - m.count
+	reply.Remaining = m.maxRequests() - m.count
+	reply.OpenObjects = 100 - int(j.head.Budget.Objects)
+	reply.ChangesLeft = m.maxChanges() - j.head.Changes
 	return json.NewEncoder(os.Stdout).Encode(reply)
 }
