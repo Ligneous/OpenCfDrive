@@ -87,7 +87,13 @@ internal class HostedVerifier(string folderRoot, string database, CloudPlacehold
                 if (current.Id != folder.Stamp.Id || current.Volume != folder.Stamp.Volume ||
                     current.Created != folder.Stamp.Created) throw new IOException();
             }
-            if (entry.Directory) { await arm(); return held; }
+            if (entry.Directory)
+            {
+                // Handoff rechecks the pinned directory identity above. It
+                // cannot arm or mutate an already committed plan member.
+                if (phase != AdoptionPhase.Committed) await arm();
+                return held;
+            }
 
             var metadata = held.Hold(LocalInventory.Open(path, false));
             var state = cloud.QueryState(path);
