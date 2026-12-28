@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using OpenCfDrive.Core.Backends;
+using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Migration;
 
 namespace OpenCfDrive.App;
@@ -100,6 +102,12 @@ internal sealed class InspectionWindow : Form
             using var host = Process.Start(info) ?? throw new IOException();
             await using var reader = await InspectionChannel.Connect(name, host.Id, token);
             var before = await reader.Observe(token);
+            // Check the actual peer. A successful exchange with the same user
+            // is useful in the test lab but cannot prove a production boundary.
+            var missing = NativeReadiness.Missing(new BackendFeatures(RangeSupport.MaySkipPrefix,
+                VersionEvidence.ObservedMetadata, ConditionSupport.Unsupported),
+                NativeReadiness.SeparatePrincipal(host), false, true);
+            var barriers = NativeReadiness.Blocking(NativeTier.Inspect, missing);
             var remote = new InspectionChannel.Inventory(before);
             var excluded = before.Items.Where(i => i.Restricted).Select(i => i.Path).ToHashSet(StringComparer.Ordinal);
             _report?.Dispose();
@@ -126,7 +134,9 @@ internal sealed class InspectionWindow : Form
             _report.Finish(summary);
             _status.Text = $"{summary.MatchedFiles} matches   •   {summary.Entries} rows   •   " +
                 $"{before.Requests + after.Requests} requests   •   {after.Remaining} left\n" +
-                $"{excluded.Count} restricted   •   Observed only. Folder completeness is unproven.";
+                $"{excluded.Count} restricted   •   Observed only. Folder completeness is unproven.\n" +
+                (barriers.HasFlag(NativeBarrier.Principal) ? "Same-user broker. Production inspection is blocked." :
+                    "Separate identity observed. Production access still disabled.");
             Display(0);
         }
         catch (Exception)

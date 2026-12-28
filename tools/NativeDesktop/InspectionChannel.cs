@@ -106,13 +106,26 @@ internal sealed class InspectionChannel(NamedPipeClientStream pipe, int expected
         return info;
     }
 
+    // The portable package contains no broker, policies or enrollment.
+    internal static string BrokerFolder()
+    {
+        var folder = new DirectoryInfo(AppContext.BaseDirectory);
+        var location = Path.Combine(folder.Parent!.FullName, "NativeGate-" + LiveLibrary.Gate[..12]);
+        using var anchor = new LocalInventory(location, null);
+        var config = Path.Combine(location, "desktop.name");
+        using var pin = LocalInventory.Open(config, false);
+        Check(LocalInventory.Inspect(pin, false).Size <= 48 && File.ReadAllText(config) == folder.Name &&
+            anchor.Unchanged());
+        return location;
+    }
+
     internal static async Task<int> Host(string name, int parent)
     {
         using var owner = Process.GetProcessById(parent);
         Check(owner.MainModule?.FileName == Environment.ProcessPath && !owner.HasExited);
         var location = LabLocation.Resolve() ?? throw new IOException();
         using var root = new LocalInventory(location.Local, null);
-        var folder = Path.Combine(AppContext.BaseDirectory, "private");
+        var folder = BrokerFolder();
         using var pin = new LocalInventory(folder, null);
         var exe = Path.Combine(folder, "gate.exe");
         using var file = File.Open(exe, FileMode.Open, FileAccess.Read, FileShare.Read);

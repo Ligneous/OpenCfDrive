@@ -43,7 +43,7 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
 
     private sealed record Removal(string ID, Entry Before, long Dispatch, long Deleted);
     private sealed record Reply(string State, string ID, Dictionary<string, Entry> Members, byte[]? Data, int Remaining, string[]? Restricted, int OpenObjects, int ChangesLeft, long Expires, Metrics? Stats, Removal[]? Retired);
-    internal const string Gate = "856D30EC7F9075C54FB7A484E358AD3E91710C39B5F89ACF91BF79AB8890CDBD";
+    internal const string Gate = "96874E361AC983A0B36F9DE41C0E68E379F4B397CC989C9CA27D84AB3510AD4C";
     private static string Digest(byte[] data) => "sha256:" + Convert.ToHexStringLower(SHA256.HashData(data));
     private static void Require(bool ok) { if (!ok) throw new IOException(); }
     private readonly SemaphoreSlim _wire = new(1);
@@ -214,7 +214,7 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
         try
         {
             Require(!_blocked && Hold == null && store.StillCurrent(store.ExpectedGeneration));
-            var dir = Path.Combine(AppContext.BaseDirectory, "private");
+            var dir = InspectionChannel.BrokerFolder();
             using var pin = new LocalInventory(dir, null);
             var exe = Path.Combine(dir, "gate.exe");
             using var file = File.Open(exe, FileMode.Open, FileAccess.Read, FileShare.Read);
