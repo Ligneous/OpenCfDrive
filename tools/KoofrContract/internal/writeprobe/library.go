@@ -68,6 +68,11 @@ func (r LibraryRequest) Target() Member {
 }
 
 func (r LibraryRequest) Validate(c Catalog, initialized bool) bool {
+	if r.Kind == "inspect" {
+		entry, ok := c[r.Path]
+		return initialized && ok && entry.Dir && entry.Path == r.Path && SafeRelative(r.Path) &&
+			r.ID == "" && r.Prior == nil && r.Data == nil && r.SHA256 == ""
+	}
 	if r.Kind == "list" {
 		return initialized && r.Path == "" && r.ID == "" && r.Prior == nil && len(r.Data) == 0 && r.SHA256 == ""
 	}
@@ -232,6 +237,27 @@ func (w *Workspace) row(f object, m Member) (Member, error) {
 // may be read. A missing, unexpected or duplicate row stops the command.
 func (w *Workspace) List(ctx context.Context, expected Catalog) (Catalog, error) {
 	return w.subtree(ctx, expected, "", true)
+}
+
+// Read-only observation. Bind the selected directory independently. Never
+// replace the journal's complete catalog with this scoped projection.
+func (w *Workspace) Inspect(ctx context.Context, expected Catalog, prefix string) (Catalog, error) {
+	anchor := expected[prefix]
+	if !anchor.Dir || anchor.Path != prefix || w.Stat(ctx, anchor) != nil {
+		return nil, invalid
+	}
+	selected := Catalog{}
+	for key, m := range expected {
+		if strings.HasPrefix(key, prefix+"/") {
+			selected[key] = m
+		}
+	}
+	rows, err := w.subtree(ctx, selected, prefix, true)
+	if err != nil {
+		return nil, err
+	}
+	rows[prefix] = anchor
+	return rows, nil
 }
 
 // File reads have no authority to publish a replacement inventory. Check

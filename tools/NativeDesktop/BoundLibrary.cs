@@ -41,8 +41,9 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
         });
     }
 
-    private sealed record Reply(string State, string ID, Dictionary<string, Entry> Members, byte[]? Data, int Remaining, string[]? Restricted, int OpenObjects, int ChangesLeft, long Expires, Metrics? Stats);
-    internal const string Gate = "186C00DFDB5A074BF9A838D197BC8854312601B966554080EF2B299E171179CE";
+    private sealed record Removal(string ID, Entry Before, long Dispatch, long Deleted);
+    private sealed record Reply(string State, string ID, Dictionary<string, Entry> Members, byte[]? Data, int Remaining, string[]? Restricted, int OpenObjects, int ChangesLeft, long Expires, Metrics? Stats, Removal[]? Retired);
+    internal const string Gate = "856D30EC7F9075C54FB7A484E358AD3E91710C39B5F89ACF91BF79AB8890CDBD";
     private static string Digest(byte[] data) => "sha256:" + Convert.ToHexStringLower(SHA256.HashData(data));
     private static void Require(bool ok) { if (!ok) throw new IOException(); }
     private readonly SemaphoreSlim _wire = new(1);
@@ -281,6 +282,20 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
                 Require(result.Members.ContainsKey(key));
                 _restricted.Add(key);
                 if (kind != "retain") result.Members.Remove(key);
+            }
+            // A historical observation is not an instruction to unlink a local file.
+            foreach (var receipt in result.Retired ?? [])
+            {
+                Require(kind == "list" && Guid.TryParseExact(receipt.ID, "N", out _) &&
+                    Valid(receipt.Before.Path) && !receipt.Before.Dir && receipt.Before.Size > 0 &&
+                    receipt.Dispatch > 0 && receipt.Deleted / 1000 >= receipt.Dispatch &&
+                    receipt.Deleted / 1000 <= receipt.Dispatch + 60);
+                if (Prefix == "" || !receipt.Before.Path.StartsWith(Prefix, StringComparison.Ordinal)) continue;
+                var deleted = DateTimeOffset.FromUnixTimeMilliseconds(receipt.Deleted);
+                store.RecordActivity("removal/" + receipt.ID, "Koofr Native Lab", catalog.Binding,
+                    ActivityKind.RemoteDelete, ActivityState.Succeeded, receipt.Before.Path[Prefix.Length..],
+                    size: receipt.Before.Size, source: OpenCfDrive.Core.Control.ActivitySource.Remote,
+                    reason: $"Observed deletion at {deleted:O}. Verified receipt, absence and trash reference. No local removal.");
             }
             if (result.Stats is { } metrics)
             {

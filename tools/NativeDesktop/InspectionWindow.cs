@@ -101,6 +101,7 @@ internal sealed class InspectionWindow : Form
             await using var reader = await InspectionChannel.Connect(name, host.Id, token);
             var before = await reader.Observe(token);
             var remote = new InspectionChannel.Inventory(before);
+            var excluded = before.Items.Where(i => i.Restricted).Select(i => i.Path).ToHashSet(StringComparer.Ordinal);
             _report?.Dispose();
             _report = new ReportStore();
             var progress = new Updates(_running, token, new Progress<ScanProgress>(p =>
@@ -111,7 +112,9 @@ internal sealed class InspectionWindow : Form
             var summary = await MigrationPreflight.ScanAsync(selection.Local, remote, row =>
             {
                 _running.Wait(token);
-                _report.Append(row);
+                _report.Append(row.RemotePath != null && excluded.Contains(row.RemotePath) && row.Finding != Finding.Conflict
+                    ? row with { Finding = Finding.Unknown, Content = ContentEvidence.Unverified,
+                        Reason = "restricted-object" } : row);
             }, progress, previewLimit: 0, cancellationToken: token);
             token.ThrowIfCancellationRequested();
             var after = await reader.Observe(token);
@@ -123,7 +126,7 @@ internal sealed class InspectionWindow : Form
             _report.Finish(summary);
             _status.Text = $"{summary.MatchedFiles} matches   •   {summary.Entries} rows   •   " +
                 $"{before.Requests + after.Requests} requests   •   {after.Remaining} left\n" +
-                "Observed only. Folder completeness is unproven.";
+                $"{excluded.Count} restricted   •   Observed only. Folder completeness is unproven.";
             Display(0);
         }
         catch (Exception)

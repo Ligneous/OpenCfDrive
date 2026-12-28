@@ -111,11 +111,14 @@ func (p probe) checkTrash(d object, m string) bool {
 	rows := value[[]object](d["files"])
 	mounts := value[object](d["mounts"])
 	page := value[object](d["pageInfo"])
-	if len(d) != 4 || len(rows) != 1 || len(mounts) != 1 || mounts[m] == nil || page == nil || !(len(page) == 0 || len(page) == 1 && string(page["cursor"]) == "null") ||
+	if len(d) != 4 || len(rows) != 1+len(p.Retired) || len(mounts) != 1 || mounts[m] == nil || page == nil || !(len(page) == 0 || len(page) == 1 && string(page["cursor"]) == "null") ||
 		value[int64](d["retentionDays"]) <= 0 {
 		return false
 	}
-	f := rows[0]
+	f, valid := retainedMarker(rows, p.Root, m, p.Retired)
+	if !valid {
+		return false
+	}
 	typed := eq(f["type"], "file")
 	if p.auditSince > 0 {
 		// Tombstones can omit type. Do not infer a recoverable file from

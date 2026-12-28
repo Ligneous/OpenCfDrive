@@ -152,6 +152,7 @@ func (m *meter22) record(n int64) error {
 }
 
 var commands = map[string][2]int{
+	"retire27": {0, -1},
 	"extend26": {0, -1}, "bind24": {0, -1}, "library24": {0, -1}, "stream24": {0, -1}, "bind23": {0, -1}, "library23": {0, -1},
 	"charge-read22": {0, -1},
 	"review22":      {0, -1}, "reconcile22": {0, -1},
@@ -171,7 +172,7 @@ func session(cmd string) error {
 		return candidateDenied
 	}
 	offline := cmd == "charge-read22"
-	extended := cmd == "extend26" || cmd == "bind24" || cmd == "library24" || cmd == "stream24"
+	extended := cmd == "extend26" || cmd == "bind24" || cmd == "library24" || cmd == "stream24" || cmd == "retire27"
 	library := extended || cmd == "bind23" || cmd == "library23"
 	dir, e := candidateDirectory()
 	if e != nil {

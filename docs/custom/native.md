@@ -92,3 +92,19 @@ For a changed admitted file, compare the previous evidence, residency, local ide
 An editor can qualify for automatic review only with a witnessed same-directory GUID temporary file, a rename onto the known target, consistent parent and file identities, an unchanged pair and a fresh remote check. Other replacements still need explicit review. Remote mutation receipts remain subject to independent verification.
 
 The five admission levels evaluate inspection, selective conversion, hydration, conditional editing and full synchronization separately. An unmet capability at a higher level need not prohibit assessment of a lower one. None of these evaluations grants production access. The disposable Windows principal and pipe exercise uses synthetic material. It does not enforce client egress or provide an independent rollback witness.
+
+## Inspection and retirement
+
+The enrolled workspace selector opens a separate inspection window. It does not start the sync scheduler, register a root or approve an adoption plan. A single-use pipe checks the peer identity and process and accepts two ordered metadata requests. The broker front derives the prefix from the enrollment, never from a pipe payload. Compare the two broker observations around the local scan. Report matching hashes separately from evidence of completeness. Restricted objects stay unverified. Pausing preserves the in-process cursor. Cancellation or a lost connection requires fresh observations. A temporary SQLite report bounds the preview. No report can grant additional capabilities.
+
+| Tier | Allowed after independent authorization | Boundaries and failure behavior |
+| --- | --- | --- |
+| A | Observe enrolled metadata and hash regular local files | Require authenticated IPC, distinct principal, enforced egress and a rollback witness. Revoke the grant or interrupt the reader to stop. Never hydrate, register or infer absence. |
+| B | Convert an explicitly authorized subset | Require root continuity, sole-copy checks, deployment evidence and no outstanding unsafe intent. Stop on identity change. Preserve the journal for recovery. |
+| C | Deliver verified content to an admitted reader | Require reliable version binding. Retire old reads before changing epochs. Keep local bytes on uncertainty. |
+| D | Submit a scoped conditional change | Require validated conditions and separate grants. Reserve first. Observe independently and hold ambiguous receipts without replay. |
+| E | Propagate complete changes | Require inventory and change evidence plus protected deletion and move semantics. Missing observations cannot grant removal. |
+
+These are negative gates. A passing hosted fixture never unlocks a deployed tier. The hosted application test uses a real reader process under a service identity, a synthetic privileged data source, process-specific outbound denial and an ACL-protected pipe. A process rule alone cannot contain child processes or protect credentials accessible under a shared user. A future witness must hold a monotonically increasing signed journal position outside both local ledgers and reject older or forked tips before issuing new grants.
+
+Removal trials require designation before creation, a later replacement, two locally preserved versions, independent current readback, a spent stale-condition challenge and a separate operation ID. Only a positive receipt plus independent absence, exact surviving membership and an attributable trash observation can advance the committed catalog. An unanswered operation cannot be dispatched again. A trash timestamp does not establish body recoverability. Preserve older records and independent backups. The desktop can display a historical remote receipt but cannot request a deletion through the sync protocol.

@@ -15,7 +15,8 @@ namespace OpenCfDrive.App;
 // arbitrary arguments or credentials cross the request side of this pipe.
 internal sealed class InspectionChannel(NamedPipeClientStream pipe, int expected) : IAsyncDisposable
 {
-    internal sealed record Item(string Path, bool Dir, long Size, long Modified, string MD5, string SHA256);
+    internal sealed record Item(string Path, bool Dir, long Size, long Modified, string MD5, string SHA256,
+        bool Restricted = false);
     internal sealed record Frame(Item[] Items, int Remaining, long Expires, int Requests);
     private sealed record Reply(string State, string ID, Dictionary<string, Item> Members, byte[]? Data,
         int Remaining, string[]? Restricted, long Expires, Metrics Stats);
@@ -126,7 +127,7 @@ internal sealed class InspectionChannel(NamedPipeClientStream pipe, int expected
                 Check(LabLocation.Resolve() == location && root.Unchanged() && pin.Unchanged());
                 gate ??= Process.Start(StartInfo(exe, "stream24")) ?? throw new IOException();
                 // Never forward a frame. Construct only this single reviewed verb.
-                await gate.StandardInput.WriteLineAsync("{\"Kind\":\"list\"}");
+                await gate.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new { Kind = "inspect", Path = location.Remote }));
                 await gate.StandardInput.FlushAsync();
                 var result = await gate.StandardOutput.ReadLineAsync(deadline.Token);
                 Check(result is { Length: > 0 and <= 131072 } &&
@@ -136,10 +137,12 @@ internal sealed class InspectionChannel(NamedPipeClientStream pipe, int expected
                 Check(r.State == "observed" && r.ID == "" && r.Data == null && r.Stats.ContentBytes == 0 &&
                     r.Members.Count <= 100 && r.Members.TryGetValue(location.Remote, out var anchor) &&
                     anchor.Path == location.Remote && anchor.Dir && root.Unchanged() && pin.Unchanged() &&
-                    (r.Restricted ?? []).All(s => !s.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)));
+                    (r.Restricted ?? []).All(s => r.Members.TryGetValue(s, out var entry) && !entry.Dir && entry.Path == s));
                 var members = r.Members.Where(p => p.Key.StartsWith(prefix, StringComparison.Ordinal))
                     .Select(p => p.Key != p.Value.Path ? throw new IOException() :
-                        p.Value with { Path = p.Key[prefix.Length..] }).OrderBy(i => i.Path, StringComparer.Ordinal).ToArray();
+                        p.Value with { Path = p.Key[prefix.Length..],
+                            Restricted = r.Restricted?.Contains(p.Key) == true })
+                    .OrderBy(i => i.Path, StringComparer.Ordinal).ToArray();
                 return new Frame(members, r.Remaining, r.Expires, r.Stats.Requests);
             }, deadline.Token);
             return 0;
@@ -179,7 +182,7 @@ internal sealed class InspectionChannel(NamedPipeClientStream pipe, int expected
                 if (!_children.TryGetValue(parent, out var list)) _children[parent] = list = [];
                 list.Add(new CloudItem { Path = i.Path, Name = parts[^1], Size = i.Size, IsDirectory = i.Dir,
                     ModifiedTime = i.Dir ? null : DateTimeOffset.FromUnixTimeMilliseconds(i.Modified),
-                    Hash = i.Dir ? null : "md5:" + i.MD5 });
+                    Hash = i.Dir || i.Restricted ? null : "md5:" + i.MD5 });
             }
         }
 
