@@ -181,7 +181,12 @@ internal sealed class NativeWorker : IAsyncDisposable
         if (_reviewed && command != "progress") _session?.Verify(_store);
         if (command == "session" && _session != null) return _session.Saved ? "Restore" : "New";
         if (command == "workspace") return Path.GetFileName(DirectoryPath)["ocfd-native20-".Length..];
-        if (_store.GetConfig(NativeRevision.Pending) != "")
+        if (_store.GetConfig(NativeRevision.Pending) != ""
+#if LIBRARY_LAB
+            && !(Direct && command == "reconnect" && _session?.Saved == true &&
+                _resume != null && !_reviewed && _store.GetConfig("AlphaPhase") == "Attached")
+#endif
+            )
         {
             const string hold = "Paused • Interrupted version update. Preserve both copies for review.";
             return command == "progress"

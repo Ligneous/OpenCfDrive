@@ -105,23 +105,73 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         Require(store.GetConfig(NativeRevision.Pending) == intent);
         store.RecordActivity(operation, "Koofr Native Lab", catalog.Binding, ActivityKind.Recovery,
             ActivityState.Running, key, reason: "Remote revision verified. Switching reader.");
-        _connection!.Disconnect();
-        _connection.Dispose();
         Verify();
         Require(CloudPlaceholderService.ReplaceResident(path, old.FileId,
             (size, old.LocalWriteUtc!.Value), data.LongLength, time) >= 0);
+        await CompleteReader(old, data, time, online, operation, intent, file, hash, publish, token);
+    }
+
+    private sealed record SwitchIntent(string proof, string file);
+    private sealed record VersionProof(string key, long FileId, string hash, string md5, long size,
+        DateTimeOffset modified, DateTimeOffset time, string nextHash, string sha, int Length,
+        string operation, string ExpectedGeneration);
+
+    // Resume only the gap between the CF metadata update and SQLite settlement.
+    // A different identity, dirty range, unobserved receipt or later remote edit
+    // cannot be repaired by discarding the intent or retrying a modification.
+    private async Task RecoverReader(string intent, CancellationToken token)
+    {
+        Verify();
+        var value = System.Text.Json.JsonSerializer.Deserialize<SwitchIntent>(intent) ?? throw new IOException();
+        var p = System.Text.Json.JsonSerializer.Deserialize<VersionProof>(value.proof) ?? throw new IOException();
+        var dir = NativeWorker.DirectoryPath;
+        Require(Path.GetDirectoryName(value.file) == dir && Path.GetExtension(value.file) == ".revision" &&
+            Guid.TryParseExact(Path.GetFileNameWithoutExtension(value.file), "N", out _) &&
+            store.GetConfig("AlphaPhase") == "Attached" && p.ExpectedGeneration == store.ExpectedGeneration &&
+            store.GetConfig("AdoptionActivated") != "" && _admission!.Contains(p.key) &&
+            store.GetPendingChanges().Count == 0 && store.PendingHold() == null &&
+            store.Continuous(store.GetConfig("desktop-roots"), false).Queue.Count == 0);
+        using var management = new LocalInventory(dir, null);
+        var old = store.GetByRemotePath(p.key) ?? throw new IOException();
+        Require(old.LocalPath == ContinuousFiles.Full(_root, p.key) && old.FileId == p.FileId &&
+            old.Size == p.size && old.Hash == p.md5 && old.InSync && old.IsPlaceholder &&
+            DateTimeOffset.TryParse(old.ModifiedUtc, out var t) && t == p.modified);
+        using var parent = LocalInventory.RecoveringRoot(_root, Path.GetDirectoryName(old.LocalPath)!, _plan!.RootId);
+        using var file = LocalInventory.Open(value.file, false);
+        Require(LocalInventory.Inspect(file, false).Size == p.Length && p.Length is > 0 and <= 33554432);
+        var data = File.ReadAllBytes(value.file);
+        Require(data.Length == p.Length &&
+            "sha256:" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(data)) == p.sha &&
+            "md5:" + Convert.ToHexStringLower(System.Security.Cryptography.MD5.HashData(data)) == p.nextHash);
+        await _reader!.DrainAsync(token);
+        Require(parent.Unchanged() && _connection!.ActiveDownloads == 0);
+        await CompleteReader(old, data, p.time, Live.IsOnline(p.key), p.operation, intent, value.file, p.hash,
+            () => Live.RecoverReader(p.key, p.time, p.hash, p.operation, data, token), token);
+    }
+
+    private async Task CompleteReader(FileRecord old, byte[] data, DateTimeOffset time, bool online,
+        string operation, string intent, string file, string hash, Func<Task> publish, CancellationToken token)
+    {
+        var key = old.RemotePath;
+        var path = old.LocalPath;
+        var nextHash = "md5:" + Convert.ToHexStringLower(System.Security.Cryptography.MD5.HashData(data));
+        var sha = "sha256:" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(data));
+        Verify();
         var state = _cloud.QueryState(path);
-        Require(state.FileId == old.FileId && state.Partial && state.InSync && state.IsPlaceholder);
+        Require(store.GetConfig(NativeRevision.Pending) == intent && state.FileId == old.FileId &&
+            state.Partial && state.InSync && state.IsPlaceholder && (state.RawAttributes & 0x80000) == 0);
         using (var check = LocalInventory.Open(path, false))
         {
             NativeAdmission.CheckIdentity(check, old.FileId, key);
             var stamp = LocalInventory.InspectOffline(check, old.FileId);
             Require(stamp.Size == data.Length && stamp.WriteTime == time.UtcDateTime.ToFileTimeUtc());
+            await publish();
+            Verify();
+            Require(LocalInventory.InspectOffline(check, old.FileId) == stamp && _cloud.QueryState(path).InSync);
             store.UpsertFile(key, path, key, old.FileId, true, false, data.Length, time, true,
                 data.Length, time.UtcDateTime, nextHash);
             store.MarkDehydrated(key);
             _admission!.Advance(old, store.GetByRemotePath(key) ?? throw new IOException());
-            await publish();
             ContinuousFiles.Node peer;
             if (online) peer = Live.OnlineNode(key) ?? throw new IOException();
             else
@@ -148,7 +198,9 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
                 new ContinuousFiles.Node(stamp, ContinuousFiles.Node.Deferred), peer);
         }
         store.SetConfig(LiveLibrary.RevisionKey(key), intent);
-        _reader.Replace(new RecallWindow(this, _initialSource!, _expected));
+        _connection!.Disconnect();
+        _connection.Dispose();
+        _reader!.Replace(new RecallWindow(this, _initialSource!, _expected));
         _connection = new SyncRootConnection(store, _reader) { NativeRangeAccepted = Accepted, MeasureFetch = Measure };
         Require(_connection.Connect(_root));
         Verify();
@@ -287,7 +339,12 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         _provider = saved.Provider;
         _plan = saved.Plan;
         _held = LocalInventory.Open(_root, true);
-        Require(store.PendingHold() == null && store.GetConfig(NativeRevision.Pending) == "" &&
+        Require(store.PendingHold() == null &&
+#if LIBRARY_LAB
+            (store.GetConfig(NativeRevision.Pending) == "" || Session?.Saved == true && NativeWorker.Direct) &&
+#else
+            store.GetConfig(NativeRevision.Pending) == "" &&
+#endif
             store.GetConfig("AdoptionActivated") != "" && store.StillCurrent(saved.Generation) &&
             CloudPlaceholderService.RootIdentity(_root) == _plan.RootId &&
             SyncRootRegistrar.RegistrationMatches(_root, _id, _provider));
@@ -328,6 +385,14 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         _reader = new NativeEpoch(new RecallWindow(this, source, _expected));
         _connection = new SyncRootConnection(store, _reader) { NativeRangeAccepted = Accepted, MeasureFetch = Measure };
         Require(_connection.Connect(_root));
+#if LIBRARY_LAB
+        if (store.GetConfig(NativeRevision.Pending) is { Length: > 0 } interrupted)
+        {
+            _registered = true;
+            _admission = proof;
+            await RecoverReader(interrupted, token);
+        }
+#endif
         var sync = CloudSyncEngine.OpenNativeLab(store, catalog.Backend, notify, proof);
 #if LIVE_LAB
         sync.Session = Live;
@@ -1005,7 +1070,8 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
     {
         try
         {
-            if (_active) _reader!.Capture().WaitForIdle(default).GetAwaiter().GetResult();
+            if (_active && store.GetConfig(NativeRevision.Pending) == "")
+                _reader!.Capture().WaitForIdle(default).GetAwaiter().GetResult();
 #if LIBRARY_LAB
             if (_retiring && !retain)
             {

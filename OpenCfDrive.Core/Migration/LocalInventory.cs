@@ -170,6 +170,14 @@ internal sealed class LocalInventory : IDisposable
         string? directory = null, Stamp? expected = null) =>
         new(directory ?? root, expected, handle => proof.InspectRoot(root, handle), root);
 
+    internal static LocalInventory RecoveringRoot(string root, string directory, string expectedId) =>
+        new(directory, null, h =>
+        {
+            var stamp = InspectCloudRoot(h);
+            if ($"{stamp.Volume:X8}{stamp.Id:X16}{stamp.Created:X16}" != expectedId) throw new IOException();
+            return stamp;
+        }, root);
+
     internal static Stamp InspectCloudRoot(SafeFileHandle handle) => InspectHandle(handle, true, true);
 
     // Only for already admitted identities. Never used by inventory discovery.

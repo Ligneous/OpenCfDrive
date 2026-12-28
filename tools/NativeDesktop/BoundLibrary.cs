@@ -371,6 +371,35 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
 
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _online = new(StringComparer.Ordinal);
     public IEnumerable<string> OnlinePaths => _online.Keys;
+    internal async Task RecoverReader(string path, DateTimeOffset time, string hash,
+        string operation, byte[] data, CancellationToken token)
+    {
+        var old = _seen[path];
+        var current = _startup ?? throw new IOException();
+        var next = current.Members[path];
+        Require(!old.Dir && !next.Dir && old != next && next.Time == time &&
+            old.Hash == hash && next.Hash == Digest(data) && data.LongLength == next.Size &&
+            Digest(JsonSerializer.SerializeToUtf8Bytes(new { Scope, old, next })) == operation);
+        var reply = await Call("get", token, path, next);
+        Require(reply.Data != null && reply.Data.SequenceEqual(data) && reply.Members[path] == next);
+        await PublishRevision(path, old, next, data, token);
+    }
+
+    private async Task PublishRevision(string path, Entry old, Entry next, byte[] data, CancellationToken token)
+    {
+            await _read.WaitAsync(token);
+            try
+            {
+                _cache.TryRemove(old, out _);
+                if (_cache.Keys.Sum(k => k.Size) + data.LongLength > 16 << 20) _cache.Clear();
+                _cache[next] = data;
+                var seen = new Dictionary<string, Entry>(_seen) { [path] = next };
+                store.SetConfig("library-snapshot", JsonSerializer.Serialize(seen));
+                _seen = seen;
+            }
+            finally { _read.Release(); }
+    }
+
     internal static string RevisionKey(string path) => "library-revision/" + Digest(Encoding.UTF8.GetBytes(path));
     internal bool Revised(string path) => store.GetConfig(RevisionKey(path)) != "";
     internal bool IsOnline(string key) => _online.ContainsKey(key);
@@ -494,20 +523,7 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
                 Require(data.LongLength == next.Size && Digest(data) == next.Hash &&
                     Convert.ToHexStringLower(MD5.HashData(data)) == next.MD5);
                 await root.Rotate(path, old.Size, old.Time, "md5:" + old.MD5, old.Hash!, data, next.Time,
-                    IsOnline(path), id, async () =>
-                    {
-                        await _read.WaitAsync(token);
-                        try
-                        {
-                            _cache.TryRemove(old, out _);
-                            if (_cache.Keys.Sum(k => k.Size) + data.LongLength > 16 << 20) _cache.Clear();
-                            _cache[next] = data;
-                            var seen = new Dictionary<string, Entry>(_seen) { [path] = next };
-                            store.SetConfig("library-snapshot", JsonSerializer.Serialize(seen));
-                            _seen = seen;
-                        }
-                        finally { _read.Release(); }
-                    }, token);
+                    IsOnline(path), id, () => PublishRevision(path, old, next, data, token), token);
                 rotated.Add(path);
                 _deferred.Remove(path);
             }
