@@ -42,8 +42,9 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
     }
 
     private sealed record Removal(string ID, Entry Before, long Dispatch, long Deleted);
-    private sealed record Reply(string State, string ID, Dictionary<string, Entry> Members, byte[]? Data, int Remaining, string[]? Restricted, int OpenObjects, int ChangesLeft, long Expires, Metrics? Stats, Removal[]? Retired);
-    internal const string Gate = "150F97BCF4B78148DED5EC96746D61D127FCA027A8911C9350928A9025B95798";
+    private sealed record Reply(string State, string ID, Dictionary<string, Entry> Members, byte[]? Data, int Remaining, string[]? Restricted, int OpenObjects, int ChangesLeft, long Expires, Metrics? Stats, Removal[]? Retired, bool WriteHold);
+    private volatile bool _writeHold;
+    internal const string Gate = "1963A15EED4ACC71C923698F82AC41D630AD1668B2F6FED1F28967FF3CB83DE0";
     private static string Digest(byte[] data) => "sha256:" + Convert.ToHexStringLower(SHA256.HashData(data));
     private static void Require(bool ok) { if (!ok) throw new IOException(); }
     private readonly SemaphoreSlim _wire = new(1);
@@ -305,7 +306,10 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
             Interlocked.Exchange(ref _expiry, result.Expires);
             if (result.Remaining <= 0) _hold = "Request budget exhausted • Keep this folder for recovery";
             var expiry = DateTimeOffset.FromUnixTimeSeconds(result.Expires).ToLocalTime();
-            Allowance = $"Lab • {result.Remaining:N0} requests • {result.OpenObjects} slots • until {expiry:MMM d HH:mm}";
+            _writeHold |= result.WriteHold;
+            Allowance = _writeHold
+                ? $"Read only • Unresolved deletion receipt • {result.Remaining:N0} requests"
+                : $"Lab • {result.Remaining:N0} requests • {result.OpenObjects} slots • until {expiry:MMM d HH:mm}";
             return result;
         }
         catch { _blocked = true; CloseBroker(); throw; }
@@ -621,6 +625,7 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
     public long Maximum => 32 << 20;
     public bool Allows(string path, bool upload, string? hash, string? previous)
     {
+        if (upload && _writeHold) return false;
         if (path.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) || _blocked || _deferred.Contains(path) || _restricted.Contains(path) || !Valid(Prefix + path) ||
             path.EndsWith(".bin", StringComparison.OrdinalIgnoreCase) || IsOnline(path) || Folders.Contains(path)) return false;
         if (Seeds.Any(x => x.Name == path) && (!upload || hash == null || previous == null)) return false;

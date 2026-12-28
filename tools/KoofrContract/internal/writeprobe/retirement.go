@@ -142,7 +142,9 @@ func (w *Workspace) ConditionalRemove(ctx context.Context, m Member) (int, error
 			return res.StatusCode, nil
 		}
 	}
-	return 0, errors.New("remove-response")
+	// Preserve only the numeric status. A non-contract response cannot
+	// establish a refusal or successful removal.
+	return res.StatusCode, errors.New("remove-response")
 }
 
 func (w *Workspace) ConfirmRemoval(ctx context.Context, rec Retirement, history []Retirement) error {

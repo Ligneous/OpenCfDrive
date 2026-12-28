@@ -46,4 +46,28 @@ func TestNewObjectRequired(t *testing.T) {
 	if j.disposalAllowed(a, request) {
 		t.Fatal("race")
 	}
+	j.head.Members[v.Path] = v
+	j.head.State, j.head.Initialized = "dispatch", true
+	j.head.Disposal.Status, j.head.Disposal.Sent = 0, 1700000000
+	j.head.Intent.Prior, j.head.Intent.Path = &v, v.Path
+	review := probe.LibraryRequest{Kind: "review-challenge", ID: a.Challenge}
+	if !j.challengeReview(review) || j.head.heldObservation(probe.LibraryRequest{Kind: "list"}) {
+		t.Fatal("unreviewed")
+	}
+	review.Path = v.Path
+	if j.challengeReview(review) {
+		t.Fatal("untrusted path")
+	}
+	review.Path = ""
+	j.head.State = "challenge-held"
+	j.head.Restricted = []string{v.Path}
+	if j.challengeReview(review) || !j.head.heldObservation(probe.LibraryRequest{Kind: "list"}) ||
+		j.disposalAllowed(a, request) || j.reserve(request) == nil {
+		t.Fatal("hold")
+	}
+	for _, kind := range []string{"get", "create", "replace", "review", "retain", "mkdir", "remove"} {
+		if j.head.heldObservation(probe.LibraryRequest{Kind: kind, Path: v.Path, Prior: &v}) {
+			t.Fatal("hold bypass", kind)
+		}
+	}
 }

@@ -126,7 +126,7 @@ internal sealed class InspectionWindow : Form
             }, progress, previewLimit: 0, cancellationToken: token);
             token.ThrowIfCancellationRequested();
             var after = await reader.Observe(token);
-            if (before.Expires != after.Expires || !before.Items.SequenceEqual(after.Items) ||
+            if (before.Expires != after.Expires || before.WriteHold != after.WriteHold || !before.Items.SequenceEqual(after.Items) ||
                 !root.Unchanged() || LabLocation.Resolve() != selection) throw new IOException();
             await reader.Finish(token);
             await host.WaitForExitAsync(token);
@@ -134,7 +134,8 @@ internal sealed class InspectionWindow : Form
             _report.Finish(summary);
             _status.Text = $"{summary.MatchedFiles} matches   •   {summary.Entries} rows   •   " +
                 $"{before.Requests + after.Requests} requests   •   {after.Remaining} left\n" +
-                $"{excluded.Count} restricted   •   Observed only. Folder completeness is unproven.\n" +
+                $"{excluded.Count} excluded   •   Incomplete evidence" +
+                (after.WriteHold ? "   •   Writes held for deletion review" : "") + "\n" +
                 (barriers.HasFlag(NativeBarrier.Principal) ? "Same-user broker. Production inspection is blocked." :
                     "Separate identity observed. Production access still disabled.");
             Display(0);

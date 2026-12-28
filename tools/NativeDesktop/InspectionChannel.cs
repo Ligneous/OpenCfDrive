@@ -17,9 +17,9 @@ internal sealed class InspectionChannel(NamedPipeClientStream pipe, int expected
 {
     internal sealed record Item(string Path, bool Dir, long Size, long Modified, string MD5, string SHA256,
         bool Restricted = false);
-    internal sealed record Frame(Item[] Items, int Remaining, long Expires, int Requests);
+    internal sealed record Frame(Item[] Items, int Remaining, long Expires, int Requests, bool WriteHold = false);
     private sealed record Reply(string State, string ID, Dictionary<string, Item> Members, byte[]? Data,
-        int Remaining, string[]? Restricted, long Expires, Metrics Stats);
+        int Remaining, string[]? Restricted, long Expires, Metrics Stats, bool WriteHold);
     private sealed record Metrics(int Requests, long ContentBytes);
 
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -156,7 +156,7 @@ internal sealed class InspectionChannel(NamedPipeClientStream pipe, int expected
                         p.Value with { Path = p.Key[prefix.Length..],
                             Restricted = r.Restricted?.Contains(p.Key) == true })
                     .OrderBy(i => i.Path, StringComparer.Ordinal).ToArray();
-                return new Frame(members, r.Remaining, r.Expires, r.Stats.Requests);
+                return new Frame(members, r.Remaining, r.Expires, r.Stats.Requests, r.WriteHold);
             }, deadline.Token);
             return 0;
         }

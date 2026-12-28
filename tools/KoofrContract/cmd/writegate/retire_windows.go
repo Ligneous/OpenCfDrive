@@ -24,9 +24,10 @@ type disposalPermit struct {
 	First, Current                     probe.Member
 }
 type disposal struct {
-	Permit disposalPermit
-	Sent   int64
-	Status int
+	Permit       disposalPermit
+	Sent         int64
+	Status       int
+	Unrecognized int `json:",omitempty"`
 }
 
 // Designation must predate creation. Neither the normal sync request nor a
@@ -85,11 +86,75 @@ func validOperation(id string) bool {
 	return true
 }
 
+// This is an observation, never a recovered receipt. Keep both operation IDs
+// consumed or ineligible and deny all new writes, including the real removal.
+func (j *libraryJournal) challengeReview(r probe.LibraryRequest) bool {
+	h := j.head
+	if h.Disposal == nil || h.State != "dispatch" || h.Disposal.Status != 0 ||
+		h.Intent.Kind != "challenge-remove" || h.Intent.Prior == nil ||
+		r.Kind != "review-challenge" || r.ID != h.Intent.ID || !validOperation(r.ID) ||
+		r.Path != "" || r.Prior != nil || r.Data != nil || r.SHA256 != "" {
+		return false
+	}
+	a := h.Disposal.Permit
+	return a.Challenge == r.ID && j.used[r.ID] && !j.used[a.Remove] &&
+		j.fresh[a.Create] == a.First && a.Current.Path == h.Intent.Path &&
+		*h.Intent.Prior == a.Current && h.Members[a.Current.Path] == a.Current &&
+		h.Disposal.Sent > 0 && h.Disposal.Sent <= time.Now().Unix()-120
+}
+
+func (j *libraryJournal) observeChallenge(ctx context.Context, previous reservation.Extension, since int64) error {
+	h := j.head
+	v := h.Disposal.Permit.Current
+	file := filepath.Join(j.dir, "retained-"+h.Intent.ID+".dpapi")
+	raw, err := readLabFile(file, 2<<20)
+	if err != nil {
+		return candidateDenied
+	}
+	backup, err := unseal(raw)
+	if err != nil || int64(len(backup)) != v.Size || probe.Hash(backup) != v.SHA256 {
+		return candidateDenied
+	}
+	cfg := previous.Candidate
+	cfg.Retired = slices.Clone(h.Retired)
+	w, err := probe.ConnectLibrary(ctx, cfg, previous.Empty, since, true)
+	if err != nil {
+		return err
+	}
+	defer w.Close()
+	before, err := w.List(ctx, h.Members)
+	if err != nil || !maps.Equal(before, h.Members) {
+		return candidateDenied
+	}
+	body, err := w.Read(ctx, v)
+	if err != nil || !bytes.Equal(body, backup) {
+		return candidateDenied
+	}
+	after, err := w.List(ctx, h.Members)
+	if err != nil || !maps.Equal(after, before) || w.Stat(ctx, v) != nil {
+		return candidateDenied
+	}
+	h.State = "challenge-held"
+	h.Restricted = append(slices.Clone(h.Restricted), v.Path)
+	if j.append(h) != nil {
+		return candidateDenied
+	}
+	return removalReceipt(j)
+}
+
 func (j *libraryJournal) retire(ctx context.Context, previous reservation.Extension, since int64, r probe.LibraryRequest) error {
 	h, m := j.head, j.meter
 	if m.increment == nil || !h.Initialized || m.pending != 0 || m.count+750 > m.maxRequests() ||
 		m.total+(250*16384)+(2<<20) > m.maxTotal() || m.content+(2<<20)+4 > m.maxContent() {
 		return candidateDenied
+	}
+	if j.challengeReview(r) {
+		defer func() {
+			if m.pending != 0 {
+				_ = m.append(-2)
+			}
+		}()
+		return j.observeChallenge(ctx, previous, since)
 	}
 	exe, e := os.Executable()
 	if e != nil {
@@ -172,6 +237,15 @@ func (j *libraryJournal) retire(ctx context.Context, previous reservation.Extens
 		}
 		code, e := w.ConditionalRemove(ctx, condition)
 		if e != nil {
+			if code > 0 {
+				next = j.head
+				d := *next.Disposal
+				d.Unrecognized = code
+				next.Disposal = &d
+				if j.append(next) != nil {
+					return candidateDenied
+				}
+			}
 			return e
 		}
 		next = j.head

@@ -46,6 +46,7 @@ type libraryJournal struct {
 	fresh map[string]probe.Member
 }
 type libraryReply struct {
+	WriteHold   bool               `json:",omitempty"`
 	Retired     []probe.Retirement `json:",omitempty"`
 	State, ID   string
 	Members     probe.Catalog
@@ -145,8 +146,17 @@ func (j *libraryJournal) load() error {
 	}
 	return nil
 }
+func (h libraryEvent) heldObservation(r probe.LibraryRequest) bool {
+	return h.State == "challenge-held" && h.Disposal != nil && h.Intent.Kind == "challenge-remove" &&
+		slices.Contains(h.Restricted, h.Intent.Path) && (r.Kind == "inspect" || r.Kind == "list" || r.Kind == "get") &&
+		!slices.Contains(h.Restricted, r.Path) && r.Validate(h.Members, h.Initialized)
+}
+
 func (j *libraryJournal) reserve(r probe.LibraryRequest) error {
 	next := j.head
+	if next.State == "challenge-held" {
+		return candidateDenied
+	}
 	if j.used[r.ID] || next.Changes >= j.meter.maxChanges() || len(r.Data) > j.meter.maxFile() || !r.Validate(next.Members, next.Initialized) || r.Kind == "list" || r.Kind == "get" || r.Kind == "inspect" {
 		return candidateDenied
 	}
@@ -260,13 +270,14 @@ func serveLibrary(cmd, dir string, image, parent pin, previous reservation.Exten
 	if cmd == "retire27" {
 		return j.retire(ctx, previous, since, r)
 	}
-	if h.Disposal != nil && (h.State != "confirmed" || r.Kind == "review" || r.Kind == "retain") {
+	held := h.heldObservation(r)
+	if !held && h.Disposal != nil && (h.State != "confirmed" || r.Kind == "review" || r.Kind == "retain") {
 		return candidateDenied
 	}
 	isolate := r.Kind == "retain" && h.Initialized && h.Intent.Kind == "create" && !h.Target.Dir &&
 		(h.State == "answered" || h.State == "restricted")
 	reconcile := (isolate || r.Kind == "review") && r.ID != "" && r.ID == h.Intent.ID && len(r.Data) == 0 && r.Path == "" && r.Prior == nil && r.SHA256 == ""
-	if !slices.Contains([]string{"bound", "confirmed", "refused", "unsent", "restricted"}, h.State) && !reconcile {
+	if !held && !slices.Contains([]string{"bound", "confirmed", "refused", "unsent", "restricted"}, h.State) && !reconcile {
 		return errors.New("review-required")
 	}
 	if reconcile && h.State == "reserved" {
@@ -319,7 +330,7 @@ func serveLibrary(cmd, dir string, image, parent pin, previous reservation.Exten
 	if pool == nil {
 		defer w.Close()
 	}
-	reply := libraryReply{State: "observed", ID: r.ID, Stats: w.Stats, Restricted: h.Restricted}
+	reply := libraryReply{State: "observed", ID: r.ID, Stats: w.Stats, Restricted: h.Restricted, WriteHold: held}
 	if m.extension != nil {
 		reply.Expires = m.extension.Until
 	}

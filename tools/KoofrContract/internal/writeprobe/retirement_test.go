@@ -33,7 +33,7 @@ func TestInspectionIsNotAWrite(t *testing.T) {
 
 func TestRetirementReceipt(t *testing.T) {
 	m := Member{Path: "folder/new.txt", Size: 7, Modified: 1700000000123, MD5: strings.Repeat("b", 32), SHA256: strings.Repeat("1", 64)}
-	for _, code := range []int{204, 409, 412, 302, 500, 0} {
+	for _, code := range []int{204, 409, 412, 400, 302, 500, 0} {
 		reserved, charged, calls := 0, 0, 0
 		c := Config{Reserve: func(n int64) error { reserved++; return nil }, Record: func(n int64) error { charged++; return nil }}
 		w := Workspace{rootPath: "/test/library23", base: "/api/v2/mounts/test/files/", p: probe{Config: c, origin: "https://example.invalid", transport: libraryTransport(func(r *http.Request) (*http.Response, error) {
@@ -54,6 +54,9 @@ func TestRetirementReceipt(t *testing.T) {
 			t.Fatal("escape")
 		}
 		got, e := w.ConditionalRemove(context.Background(), m)
+		if got != code {
+			t.Fatal("status evidence")
+		}
 		if calls != 1 || reserved != 1 || (code == 0) != (charged == 0) || (code == 204 || code == 409 || code == 412) != (e == nil) || e == nil && got != code {
 			t.Fatal("receipt", code)
 		}
