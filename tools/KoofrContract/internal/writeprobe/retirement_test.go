@@ -86,3 +86,42 @@ func TestTrashHistory(t *testing.T) {
 		t.Fatal("foreign")
 	}
 }
+
+func TestHistoricalMarkerRetention(t *testing.T) {
+	const emptyPage = `{"files":[],"mounts":{},"pageInfo":{},"retentionDays":7}`
+	const deadline = 1700000000 + 7*86400 + 60
+	var d object
+	if json.Unmarshal([]byte(emptyPage), &d) != nil {
+		t.Fatal("page")
+	}
+	p := probe{Config: Config{libraryRoot: true, scheduled: true, auditSince: 1700000000}}
+	if p.afterMarkerRetention(d, "local", deadline) {
+		t.Fatal("no terminal anchor")
+	}
+	p.agedMarker = new(int64)
+	if p.afterMarkerRetention(d, "local", deadline-1) || !p.afterMarkerRetention(d, "local", deadline) || *p.agedMarker != 7 {
+		t.Fatal("wrong window")
+	}
+	for _, bad := range []string{
+		strings.Replace(emptyPage, "7", "8", 1),
+		strings.Replace(emptyPage, "[]", "null", 1),
+		strings.Replace(emptyPage, "[]", "[{}]", 1),
+		strings.Replace(emptyPage, "{}", `{"other":{}}`, 1),
+		strings.Replace(emptyPage, `"pageInfo":{}`, `"pageInfo":{"cursor":"next"}`, 1),
+	} {
+		var item object
+		if json.Unmarshal([]byte(bad), &item) != nil || p.afterMarkerRetention(item, "local", deadline+86400) {
+			t.Fatal("unexpected page")
+		}
+	}
+	p.Root = "/test"
+	p.Retired = []Retirement{{ID: strings.Repeat("a", 32), Before: Member{Path: "file", Size: 1, Modified: 1}, Dispatch: deadline}}
+	if p.afterMarkerRetention(d, "local", deadline+10) {
+		t.Fatal("lost new evidence")
+	}
+	var fresh object
+	body := fmt.Sprintf(`{"files":[{"mountId":"local","path":"/test/library23/file","name":"file","size":1,"deleted":%d}],"mounts":{"local":{}},"pageInfo":{},"retentionDays":7}`, deadline+1)
+	if json.Unmarshal([]byte(body), &fresh) != nil || !p.afterMarkerRetention(fresh, "local", deadline+10) || p.Retired[0].Deleted == 0 {
+		t.Fatal("fresh evidence")
+	}
+}

@@ -190,6 +190,10 @@ func ConnectLibrary(ctx context.Context, c Config, prior Evidence, since int64, 
 	c.marker = &Deletion{State: 2}
 	c.scheduled = true
 	c.auditSince = since
+	if initialized {
+		// Only a library anchored to the completed historical removal.
+		c.agedMarker = new(int64)
+	}
 	p := endpoint(c)
 	t := p.transport.(*http.Transport)
 	t.DisableKeepAlives = false
@@ -206,7 +210,8 @@ func ConnectLibrary(ctx context.Context, c Config, prior Evidence, since int64, 
 	stats := &Metrics{}
 	p.transport = transport23{t, stats}
 	e, err := p.inspect(ctx, prior.Account, prior.Mount, 3)
-	if err != nil || e.Recovery != prior.Recovery || c.marker.Trash == zero {
+	if err != nil || e.Recovery != prior.Recovery || c.marker.Current <= 0 ||
+		c.marker.Trash == zero && (c.agedMarker == nil || *c.agedMarker == 0) {
 		t.CloseIdleConnections()
 		return nil, errors.New("account-or-scope")
 	}

@@ -95,6 +95,8 @@ The five admission levels evaluate inspection, selective conversion, hydration, 
 
 ## Inspection and retirement
 
+An initialized library can outlive the original removal marker. The broker verifies the settled journal chain, waits through the entire recorded dispatch window plus the reported retention period (at least seven days), and checks the original capacity and retention fingerprint. It still requires the exact parent, independent object absence, a closed trash page and every subsequent retirement record. This distinguishes an aged observation from a fresh receipt. It cannot identify why an old entry disappeared. Missing evidence for a subsequent retirement still stops the session.
+
 The enrolled workspace selector opens a separate inspection window. It does not start the sync scheduler, register a root or approve an adoption plan. A single-use pipe checks the peer identity and process and accepts two ordered metadata requests. The broker front derives the prefix from the enrollment, never from a pipe payload. Compare the two broker observations around the local scan. Report matching hashes separately from evidence of completeness. Restricted objects stay unverified. Pausing preserves the in-process cursor. Cancellation or a lost connection requires fresh observations. A temporary SQLite report bounds the preview. No report can grant additional capabilities.
 
 | Tier | Allowed after independent authorization | Boundaries and failure behavior |

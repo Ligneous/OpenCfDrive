@@ -48,6 +48,7 @@ type Config struct {
 	Progress                              func(bool, int)
 	session                               *Inventory
 	auditSince                            int64
+	agedMarker                            *int64
 	marker                                *Deletion
 	Retired                               []Retirement
 	scheduled                             bool

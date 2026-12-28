@@ -29,6 +29,36 @@ func retainedMarker(rows []object, root, mount string, records []Retirement) (ob
 	if len(rows) != len(records)+1 || len(rows) > 100 {
 		return nil, false
 	}
+	return matchRetirements(rows, root, mount, records)
+}
+
+// The signed historical dispatch window and original recovery policy are
+// checked by LibraryAnchor and ConnectLibrary. Absence past retention is
+// compatible with expiry. It cannot confirm a new removal or prove its cause.
+func (p probe) afterMarkerRetention(d object, mount string, now int64) bool {
+	days := value[int64](d["retentionDays"])
+	if !p.libraryRoot || !p.scheduled || p.agedMarker == nil || p.auditSince <= 0 ||
+		days < 7 || days > 3650 || now-86400*days-60 < p.auditSince ||
+		*p.agedMarker != 0 && *p.agedMarker != days || len(d) != 4 {
+		return false
+	}
+	rows := value[[]object](d["files"])
+	page := value[object](d["pageInfo"])
+	mounts := value[object](d["mounts"])
+	if rows == nil || len(rows) != len(p.Retired) || len(rows) > 99 || page == nil ||
+		!(len(page) == 0 || len(page) == 1 && string(page["cursor"]) == "null") ||
+		mounts == nil || len(rows) == 0 && len(mounts) != 0 ||
+		len(rows) > 0 && (len(mounts) != 1 || mounts[mount] == nil) {
+		return false
+	}
+	if _, ok := matchRetirements(rows, p.Root, mount, p.Retired); !ok {
+		return false
+	}
+	*p.agedMarker = days
+	return true
+}
+
+func matchRetirements(rows []object, root, mount string, records []Retirement) (object, bool) {
 	taken := make([]bool, len(rows))
 	seen := map[string]bool{}
 	for k, rec := range records {
@@ -69,7 +99,7 @@ func retainedMarker(rows []object, root, mount string, records []Retirement) (ob
 			return row, true
 		}
 	}
-	return nil, false
+	return nil, len(rows) == len(records)
 }
 
 // The only caller supplies a pre-reserved, independently backed up version.

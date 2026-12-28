@@ -43,7 +43,7 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
 
     private sealed record Removal(string ID, Entry Before, long Dispatch, long Deleted);
     private sealed record Reply(string State, string ID, Dictionary<string, Entry> Members, byte[]? Data, int Remaining, string[]? Restricted, int OpenObjects, int ChangesLeft, long Expires, Metrics? Stats, Removal[]? Retired);
-    internal const string Gate = "96874E361AC983A0B36F9DE41C0E68E379F4B397CC989C9CA27D84AB3510AD4C";
+    internal const string Gate = "150F97BCF4B78148DED5EC96746D61D127FCA027A8911C9350928A9025B95798";
     private static string Digest(byte[] data) => "sha256:" + Convert.ToHexStringLower(SHA256.HashData(data));
     private static void Require(bool ok) { if (!ok) throw new IOException(); }
     private readonly SemaphoreSlim _wire = new(1);
