@@ -44,6 +44,18 @@ internal sealed class ContinuousSync : IDisposable
         return (change.Path, source, change.Prior, operation);
     }
 
+    internal static bool ReviewedUpload(SqliteMetadataStore store, string scope, string key, Node source, Node prior)
+    {
+        var saved = store.GetConfig(SaveKey(key));
+        var db = store.Continuous(store.GetConfig("desktop-roots"), false);
+        if (saved.Length == 0 || !db.Files.TryGetValue(key, out var item)) return false;
+        var pair = JsonSerializer.Deserialize<Pair>(item);
+        var review = JsonSerializer.Deserialize<Replacement>(saved);
+        return review != null && pair != null && review.Scope == scope && review.Path == key &&
+            review.Before == pair && review.After == source && pair.Remote == prior &&
+            pair.Local.SameBytes(prior) && !SameObject(pair.Local.Stamp, source.Stamp);
+    }
+
     internal static void SettleUpload(SqliteMetadataStore store, string scope,
         (string Path, Node Source, Node? Prior, string Operation) pending, Node remote, string snapshot)
     {

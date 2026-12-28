@@ -195,6 +195,9 @@ internal sealed class NativeWorker : IAsyncDisposable
         if (_resume != null && !_reviewed)
         {
 #if LIBRARY_LAB
+            if (Direct && command == "reconnect" && _store.PendingHold() is
+                { Direction: GuardDirection.Outgoing, State: GuardState.Uncertain, Completed: 0 })
+                return "Review upload";
             if (command is "retain-denied" or "review-receipt" && _session?.Saved == true)
             {
                 _session.Verify(_store);

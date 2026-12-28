@@ -126,12 +126,23 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
         using var owner = SqliteMetadataStore.OwnRoot(NativeWorker.LocalPath);
         using var lease = store.AcquireAdoption();
         var job = ContinuousSync.PendingUpload(store);
-        Require(Valid(job.Path) && !IsOnline(job.Path) && !Seeds.Any(p => p.Name == job.Path));
+        var adopted = Seeds.Any(p => p.Name == job.Path);
+        Require(Valid(job.Path) && !IsOnline(job.Path) && store.GetConfig(NativeAdmission.ArrivalKey(job.Path)) == "");
+        // Only a reviewed replacement with the original queue proof and an
+        // unchanged ordinary source may settle an interrupted adopted save.
+        if (adopted)
+            Require(!retain && NativeWorker.Direct && store.GetConfig("AlphaPhase") == "Attached" &&
+                job.Prior != null && ContinuousSync.ReviewedUpload(store, Scope, job.Path, job.Source, job.Prior));
+        using var parent = NativeWorker.Direct ? LocalInventory.RecoveringRoot(NativeWorker.LocalPath,
+            Path.GetDirectoryName(ContinuousFiles.Full(NativeWorker.LocalPath, job.Path))!, resume.Plan.RootId) : null;
         using var held = ContinuousFiles.Lock(ContinuousFiles.Full(NativeWorker.LocalPath, job.Path), job.Source);
         await ContinuousFiles.Verify(held, job.Source, token);
         var before = JsonSerializer.Deserialize<Dictionary<string, Entry>>(store.GetConfig("library-snapshot"))
             ?? throw new IOException();
+        if (adopted) Require(before.TryGetValue(job.Path, out var old) && old.Hash == job.Prior!.Hash &&
+            old.Size == job.Prior.Size && parent!.Unchanged());
         var reply = await Call(retain ? "retain" : "review", token, id: job.Operation);
+        Require(parent == null || parent.Unchanged());
         Require(Matches(before, reply.Members, job.Path) &&
             reply.Members[job.Path].Hash == job.Source.Hash && reply.Members[job.Path].Size == job.Source.Size &&
             store.StillCurrent(resume.Generation) && ContinuousSync.PendingUpload(store) == job);

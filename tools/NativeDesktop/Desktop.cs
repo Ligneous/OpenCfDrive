@@ -711,6 +711,20 @@ internal sealed class NativeSettings : Form
                 {
                     var resumed = await _link.Send("reconnect");
 #if LIBRARY_LAB
+                    if (resumed == "Review upload")
+                    {
+                        if (MessageBox.Show(this,
+                            "An upload was interrupted. Check its receipt and read back the test file without resending it? " +
+                            "Keep this folder and both copies until verification succeeds.",
+                            "Upload needs verification", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                            MessageBoxDefaultButton.Button2) != DialogResult.Yes ||
+                            await _link.Send("review-receipt") != "Reviewed • Independently confirmed")
+                        {
+                            _status.Text = "Paused • Unconfirmed upload. Keep both copies.";
+                            return;
+                        }
+                        resumed = await _link.Send("reconnect");
+                    }
                     if (resumed == "Disconnecting")
                     {
                         var retiring = _link;
