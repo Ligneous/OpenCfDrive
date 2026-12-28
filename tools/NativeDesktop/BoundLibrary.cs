@@ -29,21 +29,33 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
     private volatile string? _hold;
     internal string? Hold => _hold ?? (Interlocked.Read(ref _expiry) is > 0 and var end &&
         DateTimeOffset.UtcNow.ToUnixTimeSeconds() >= end ? "Lab authorization expired • Preserve files and renew" : null);
-    internal string Report(bool bound, bool pending) => JsonSerializer.Serialize(new
+    internal string Report(bool bound, bool pending)
     {
-        Calls = _recent.ToArray(), CacheHits = Interlocked.Read(ref _hits),
-        Missing = NativeReadiness.Missing(catalog.Backend.Features,
-            _broker is { HasExited: false } peer && NativeReadiness.SeparatePrincipal(peer), bound, pending).ToString()
-    });
+        var missing = NativeReadiness.Missing(catalog.Backend.Features,
+            _broker is { HasExited: false } peer && NativeReadiness.SeparatePrincipal(peer), bound, pending);
+        return JsonSerializer.Serialize(new
+        {
+            Calls = _recent.ToArray(), CacheHits = Interlocked.Read(ref _hits), Missing = missing.ToString(),
+            Barriers = Enum.GetValues<NativeTier>().ToDictionary(x => x.ToString(),
+                x => NativeReadiness.Blocking(x, missing).ToString())
+        });
+    }
 
     private sealed record Reply(string State, string ID, Dictionary<string, Entry> Members, byte[]? Data, int Remaining, string[]? Restricted, int OpenObjects, int ChangesLeft, long Expires, Metrics? Stats);
-    private const string Gate = "B7F36D28304F0A307AD5FCD71162EC58DBBEE6BB49C4AA9B8D5FF9B445FC16E2";
+    private const string Gate = "186C00DFDB5A074BF9A838D197BC8854312601B966554080EF2B299E171179CE";
     private static string Digest(byte[] data) => "sha256:" + Convert.ToHexStringLower(SHA256.HashData(data));
     private static void Require(bool ok) { if (!ok) throw new IOException(); }
     private readonly SemaphoreSlim _wire = new(1);
     private readonly SemaphoreSlim _read = new(1);
     private volatile Dictionary<string, Entry> _seen = new();
-    private readonly Dictionary<Entry, byte[]> _cache = [];
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<Entry, byte[]> _cache = new();
+    internal bool HasBody(string path, string hash) => _seen.TryGetValue(path, out var entry) &&
+        entry.Hash == hash && _cache.ContainsKey(entry);
+    internal byte[] Preimage(string path, string hash)
+    {
+        Require(HasBody(path, hash));
+        return _cache[_seen[path]];
+    }
     private long _next;
     private int _interval = 90;
     private Reply? _startup;
@@ -66,10 +78,10 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
     internal static readonly (string Name, string Text)[] Seeds = ReadSelection();
     private static (string, string)[] ReadSelection()
     {
-        // Only the dedicated package's adjacent synthetic selection can
-        // seed this temporary root. Never traverse a user's sync folder.
-        var dir = Prefix == "" ? Path.Combine(AppContext.BaseDirectory, "adopt") :
-            ContinuousFiles.Full(Path.Combine(AppContext.BaseDirectory, "pairs"), Prefix.TrimEnd('/'));
+        // Immutable seed evidence stays outside the chosen root. Older
+        // packages may still use an adjacent fixture for regression.
+        var dir = LabLocation.Resolve()?.Proof ?? (Prefix == "" ? Path.Combine(AppContext.BaseDirectory, "adopt") :
+            ContinuousFiles.Full(Path.Combine(AppContext.BaseDirectory, "pairs"), Prefix.TrimEnd('/')));
         var selection = new List<(string Name, string Text)>();
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         long bytes = 0;
@@ -114,12 +126,23 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
         using var owner = SqliteMetadataStore.OwnRoot(NativeWorker.LocalPath);
         using var lease = store.AcquireAdoption();
         var job = ContinuousSync.PendingUpload(store);
-        Require(Valid(job.Path) && !IsOnline(job.Path) && !Seeds.Any(p => p.Name == job.Path));
+        var adopted = Seeds.Any(p => p.Name == job.Path);
+        Require(Valid(job.Path) && !IsOnline(job.Path) && store.GetConfig(NativeAdmission.ArrivalKey(job.Path)) == "");
+        // Only a reviewed replacement with the original queue proof and an
+        // unchanged ordinary source may settle an interrupted adopted save.
+        if (adopted)
+            Require(!retain && NativeWorker.Direct && store.GetConfig("AlphaPhase") == "Attached" &&
+                job.Prior != null && ContinuousSync.ReviewedUpload(store, Scope, job.Path, job.Source, job.Prior));
+        using var parent = NativeWorker.Direct ? LocalInventory.RecoveringRoot(NativeWorker.LocalPath,
+            Path.GetDirectoryName(ContinuousFiles.Full(NativeWorker.LocalPath, job.Path))!, resume.Plan.RootId) : null;
         using var held = ContinuousFiles.Lock(ContinuousFiles.Full(NativeWorker.LocalPath, job.Path), job.Source);
         await ContinuousFiles.Verify(held, job.Source, token);
         var before = JsonSerializer.Deserialize<Dictionary<string, Entry>>(store.GetConfig("library-snapshot"))
             ?? throw new IOException();
+        if (adopted) Require(before.TryGetValue(job.Path, out var old) && old.Hash == job.Prior!.Hash &&
+            old.Size == job.Prior.Size && parent!.Unchanged());
         var reply = await Call(retain ? "retain" : "review", token, id: job.Operation);
+        Require(parent == null || parent.Unchanged());
         Require(Matches(before, reply.Members, job.Path) &&
             reply.Members[job.Path].Hash == job.Source.Hash && reply.Members[job.Path].Size == job.Source.Size &&
             store.StillCurrent(resume.Generation) && ContinuousSync.PendingUpload(store) == job);
@@ -180,6 +203,8 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
         finally { process.Dispose(); }
     }
 
+    private readonly HashSet<string> _deferred = new(StringComparer.OrdinalIgnoreCase);
+    internal volatile int ReviewCount;
     private readonly HashSet<string> _restricted = new(StringComparer.OrdinalIgnoreCase);
     private async Task<Reply> Call(string kind, CancellationToken token, string path = "",
         Entry? prior = null, string id = "", byte[]? data = null)
@@ -236,7 +261,14 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
             var result = JsonSerializer.Deserialize<Reply>(response!) ?? throw new IOException();
             Require(result.State == (kind == "retain" ? "restricted" : id == "" ? "observed" : "confirmed") && result.ID == id &&
                 result.Members.Count <= 100 && result.Members.All(p => Valid(p.Key) && p.Key == p.Value.Path));
-            if (Prefix != "")
+            if (kind == "get")
+            {
+                Require(prior != null && result.Members.Count == 1 &&
+                    result.Members.TryGetValue(remote, out var body) &&
+                    (body with { Path = path }) == prior);
+                result = result with { Members = new() { [path] = prior! } };
+            }
+            else if (Prefix != "")
             {
                 Require(result.Members.TryGetValue(Prefix.TrimEnd('/'), out var folder) && folder.Dir);
                 var children = result.Members.Where(p => p.Key.StartsWith(Prefix, StringComparison.Ordinal))
@@ -289,8 +321,7 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
         foreach (var (path, old) in prior)
         {
             var next = current.GetValueOrDefault(path);
-            if (next == old || next != null && !Seeds.Any(x => x.Name == path) &&
-                !IsOnline(path) && store.GetConfig(NativeAdmission.ArrivalKey(path)) == "") continue;
+            if (next == old || next != null && !old.Dir && !next.Dir) continue;
             _blocked = true;
             _hold = next == null ? "Remote evidence missing • Preserve local data" :
                 "Remote version changed • Reader rebinding needs review";
@@ -309,7 +340,13 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
         var members = result.Members;
         Require(Folders.All(name => members.TryGetValue(name, out var dir) && dir.Dir));
         var baseline = initial ? null : JsonSerializer.Deserialize<Dictionary<string, Entry>>(store.GetConfig("library-snapshot"));
-        if (baseline != null) CheckPins(baseline, members);
+        if (baseline != null)
+        {
+            // Reopen the sealed local version first. The scheduler reconciles
+            // independently observed newer entries after reader activation.
+            CheckPins(baseline, members);
+            members = baseline;
+        }
         foreach (var (name, text) in Seeds)
         {
             var file = members[name];
@@ -346,6 +383,37 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
 
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _online = new(StringComparer.Ordinal);
     public IEnumerable<string> OnlinePaths => _online.Keys;
+    internal async Task RecoverReader(string path, DateTimeOffset time, string hash,
+        string operation, byte[] data, CancellationToken token)
+    {
+        var old = _seen[path];
+        var current = _startup ?? throw new IOException();
+        var next = current.Members[path];
+        Require(!old.Dir && !next.Dir && old != next && next.Time == time &&
+            old.Hash == hash && next.Hash == Digest(data) && data.LongLength == next.Size &&
+            Digest(JsonSerializer.SerializeToUtf8Bytes(new { Scope, old, next })) == operation);
+        var reply = await Call("get", token, path, next);
+        Require(reply.Data != null && reply.Data.SequenceEqual(data) && reply.Members[path] == next);
+        await PublishRevision(path, old, next, data, token);
+    }
+
+    private async Task PublishRevision(string path, Entry old, Entry next, byte[] data, CancellationToken token)
+    {
+        await _read.WaitAsync(token);
+        try
+        {
+            _cache.TryRemove(old, out _);
+            if (_cache.Keys.Sum(k => k.Size) + data.LongLength > 16 << 20) _cache.Clear();
+            _cache[next] = data;
+            var seen = new Dictionary<string, Entry>(_seen) { [path] = next };
+            store.SetConfig("library-snapshot", JsonSerializer.Serialize(seen));
+            _seen = seen;
+        }
+        finally { _read.Release(); }
+    }
+
+    internal static string RevisionKey(string path) => "library-revision/" + Digest(Encoding.UTF8.GetBytes(path));
+    internal bool Revised(string path) => store.GetConfig(RevisionKey(path)) != "";
     internal bool IsOnline(string key) => _online.ContainsKey(key);
     public ContinuousFiles.Node? OnlineNode(string name)
     {
@@ -360,7 +428,7 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
 
     internal async Task<(byte[] Data, string Pin)> ReadWindow(string path, CancellationToken token)
     {
-        Require(IsOnline(path));
+        Require(IsOnline(path) || Revised(path));
         var version = _seen[path];
         var bytes = await Fetch(version, token);
         Require(_seen[path] == version && !_blocked);
@@ -369,7 +437,7 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
 
     internal async Task<byte[]> OnlineBytes(string path, CancellationToken token)
     {
-        Require(IsOnline(path));
+        Require(IsOnline(path) || Revised(path));
         var entry = _seen[path];
         return await Fetch(entry, token);
     }
@@ -412,7 +480,7 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
         var result = await Call("list", token);
         Require(Matches(_seen, result.Members) && result.Members[key].Hash == Digest(data));
         await _read.WaitAsync(token);
-        try { _cache.Remove(_seen[key]); }
+        try { _cache.TryRemove(_seen[key], out _); }
         finally { _read.Release(); }
     }
 
@@ -437,6 +505,8 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
         var rows = result.Members;
         CheckPins(before, rows);
         Require(before.Keys.All(rows.ContainsKey));
+        _deferred.RemoveWhere(path => rows.TryGetValue(path, out var latest) && before.GetValueOrDefault(path) == latest);
+        ReviewCount = _deferred.Count;
         if (Matches(rows, before))
         {
             if (previous == "") Commit(result);
@@ -445,12 +515,40 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
         }
         try
         {
+            var rotated = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var (path, old) in before)
+            {
+                var next = rows[path];
+                if (old == next || old.Dir || !IsOnline(path) && !Seeds.Any(s => s.Name == path)) continue;
+                // Get the complete revision before retiring the old connection.
+                // A partial, locally changed or pinned file must pass the same fence.
+                var id = Digest(JsonSerializer.SerializeToUtf8Bytes(new { Scope, old, next }));
+                if (!root.CanRotate(path, old.Size, old.Time, "md5:" + old.MD5, old.Hash!) || next.Size == 0)
+                {
+                    store.RecordActivity(id, SqliteMetadataStore.ContinuousBackend, Scope, ActivityKind.Conflict,
+                        ActivityState.Blocked, path, source: OpenCfDrive.Core.Control.ActivitySource.Remote,
+                        reason: "Keep local copy. Changed or pinned during remote update.");
+                    _deferred.Add(path);
+                    ReviewCount = _deferred.Count;
+                    rows[path] = old;
+                    continue;
+                }
+                var resultBody = await Call("get", token, path, next);
+                var data = resultBody.Data ?? throw new IOException();
+                Require(data.LongLength == next.Size && Digest(data) == next.Hash &&
+                    Convert.ToHexStringLower(MD5.HashData(data)) == next.MD5);
+                await root.Rotate(path, old.Size, old.Time, "md5:" + old.MD5, old.Hash!, data, next.Time,
+                    IsOnline(path), id, () => PublishRevision(path, old, next, data, token), token);
+                rotated.Add(path);
+                _deferred.Remove(path);
+                ReviewCount = _deferred.Count;
+            }
             _seen = rows;
             foreach (var (key, entry) in rows.OrderBy(p => p.Key.Length))
             {
                 using var directory = new LocalInventory(NativeWorker.RemotePath, null);
                 var old = before.GetValueOrDefault(key);
-                if (old == entry) continue;
+                if (old == entry || rotated.Contains(key)) continue;
                 Require(!IsOnline(key) && !Seeds.Any(x => x.Name == key) && directory.Unchanged() &&
                     store.StillCurrent(store.ExpectedGeneration) && store.PendingHold() == null);
                 var target = ContinuousFiles.Full(NativeWorker.RemotePath, key);
@@ -508,7 +606,7 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
     public long Maximum => 32 << 20;
     public bool Allows(string path, bool upload, string? hash, string? previous)
     {
-        if (_blocked || _restricted.Contains(path) || !Valid(Prefix + path) ||
+        if (path.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) || _blocked || _deferred.Contains(path) || _restricted.Contains(path) || !Valid(Prefix + path) ||
             path.EndsWith(".bin", StringComparison.OrdinalIgnoreCase) || IsOnline(path) || Folders.Contains(path)) return false;
         if (Seeds.Any(x => x.Name == path) && (!upload || hash == null || previous == null)) return false;
         var current = _seen.GetValueOrDefault(path);

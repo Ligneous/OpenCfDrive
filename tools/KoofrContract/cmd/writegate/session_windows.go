@@ -30,6 +30,7 @@ type usage struct {
 }
 type meter22 struct {
 	extension             *allowance24
+	increment             *increment26
 	locks                 *prefixLocks
 	dir                   string
 	valid                 func() bool
@@ -57,7 +58,7 @@ func (m *meter22) scan(allowInterrupted bool) error {
 	start := 0
 	if m.locks != nil && m.locks.ready {
 		saved := m.locks.tip
-		if saved.policy != digest(m.extension) || saved.origin != m.parent || len(files) < saved.count*2 || saved.dir != m.dir {
+		if saved.policy != m.limitsDigest() || saved.origin != m.parent || len(files) < saved.count*2 || saved.dir != m.dir {
 			return candidateDenied
 		}
 		m.parent, m.count, m.content, m.total = saved.parent, saved.count, saved.content, saved.total
@@ -90,9 +91,15 @@ func (m *meter22) scan(allowInterrupted bool) error {
 			}
 		}
 		m.parent = digest(row)
+		if a := m.increment; a != nil && i+1 == a.Count*2 && (m.parent != a.Traffic || m.content != a.Content || m.total != a.Total) {
+			return candidateDenied
+		}
 		if m.extension != nil && i+1 == m.extension.Count*2 && (m.parent != m.extension.Traffic || m.total != m.extension.Total || m.content != m.extension.Content) {
 			return candidateDenied
 		}
+	}
+	if m.increment != nil && m.count < m.increment.Count {
+		return candidateDenied
 	}
 	if m.extension != nil && m.count < m.extension.Count {
 		return candidateDenied
@@ -145,7 +152,7 @@ func (m *meter22) record(n int64) error {
 }
 
 var commands = map[string][2]int{
-	"bind24": {0, -1}, "library24": {0, -1}, "stream24": {0, -1}, "bind23": {0, -1}, "library23": {0, -1},
+	"extend26": {0, -1}, "bind24": {0, -1}, "library24": {0, -1}, "stream24": {0, -1}, "bind23": {0, -1}, "library23": {0, -1},
 	"charge-read22": {0, -1},
 	"review22":      {0, -1}, "reconcile22": {0, -1},
 	"extend22": {0, -1}, "observe22": {0, -1}, "prepare22": {1, -1}, "seed22": {2, -1}, "empty22": {3, -1}, "accent22": {4, -1},
@@ -164,7 +171,7 @@ func session(cmd string) error {
 		return candidateDenied
 	}
 	offline := cmd == "charge-read22"
-	extended := cmd == "bind24" || cmd == "library24" || cmd == "stream24"
+	extended := cmd == "extend26" || cmd == "bind24" || cmd == "library24" || cmd == "stream24"
 	library := extended || cmd == "bind23" || cmd == "library23"
 	dir, e := candidateDirectory()
 	if e != nil {
@@ -302,6 +309,11 @@ func session(cmd string) error {
 			meter.locks = &active24.locks
 		}
 		if e = loadAllowance24(dir, &meter, cmd, grant, image, b); e != nil {
+			return e
+		}
+	}
+	if extended {
+		if e = meter.loadIncrement(dir, cmd); e != nil {
 			return e
 		}
 	}

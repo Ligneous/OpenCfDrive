@@ -10,6 +10,16 @@ public sealed class ContinuousTests : IDisposable
 {
     private readonly DirectoryInfo _lab = Directory.CreateTempSubdirectory("continuous-contract-");
     [Fact]
+    public void AtomicSaveCorrelationRequiresAnUnambiguousSiblingName()
+    {
+        var nonce = Guid.NewGuid().ToString("N");
+        Assert.Equal("draft.md", ContinuousSync.SaveDestination($"draft.md.{nonce}.tmp"));
+        Assert.Equal("文本.txt", ContinuousSync.SaveDestination($"文本.txt.{nonce}.tmp"));
+        foreach (var name in new[] { "draft.md.tmp", "other", $"../test.{nonce}.tmp", $"draft.{nonce}.tmpx" })
+            Assert.Null(ContinuousSync.SaveDestination(name));
+    }
+
+    [Fact]
     public void EvenStrongBackendEvidenceCannotElevateTheDesktop()
     {
         using var self = System.Diagnostics.Process.GetCurrentProcess();
@@ -21,6 +31,19 @@ public sealed class ContinuousTests : IDisposable
             OpenCfDrive.Core.Backends.ConditionSupport.VerifiedAtomic), true, true, false);
         Assert.True(missing.HasFlag(NativeBarrier.Egress | NativeBarrier.IpcPolicy | NativeBarrier.Inventory |
             NativeBarrier.AntiRollback | NativeBarrier.Deployment | NativeBarrier.SoleCopy | NativeBarrier.ChangeFeed));
+    }
+
+    [Fact]
+    public void MissingMoveOrListingProofDoesNotGrantOrPreventInspection()
+    {
+        var missing = NativeBarrier.Inventory | NativeBarrier.ConditionalWrite | NativeBarrier.ImmutableRead;
+        Assert.Equal((NativeBarrier)0, NativeReadiness.Blocking(NativeTier.Inspect, missing));
+        Assert.Equal((NativeBarrier)0, NativeReadiness.Blocking(NativeTier.Adopt, missing));
+        Assert.Equal(NativeBarrier.ImmutableRead, NativeReadiness.Blocking(NativeTier.Hydrate, missing));
+        Assert.Equal(NativeBarrier.ConditionalWrite, NativeReadiness.Blocking(NativeTier.Edit, missing));
+        Assert.Equal(missing, NativeReadiness.Blocking(NativeTier.Bidirectional, missing));
+        foreach (var tier in Enum.GetValues<NativeTier>())
+            Assert.Equal(NativeBarrier.Principal, NativeReadiness.Blocking(tier, NativeBarrier.Principal));
     }
 
     [Theory]
@@ -102,6 +125,37 @@ public sealed class ContinuousTests : IDisposable
         Assert.Equal(2, reopened.Activities(kind: ActivityKind.RemoteAdd).Count);
         Assert.Single(reopened.Activities(kind: ActivityKind.Download));
         Assert.Empty(reopened.Activities(kind: ActivityKind.Release));
+    }
+
+    [Fact]
+    public void ReplacingAPartialVersionStartsAnIndependentHydration()
+    {
+        var db = Open();
+        var scope = db.GetBinding();
+        var time = DateTimeOffset.UtcNow;
+        FileRecord Version(long size, string hash)
+        {
+            db.UpsertFile("sample", Path.Combine(Local, "sample"), "sample", 42, true, false, size, time,
+                true, size, time.UtcDateTime, hash);
+            db.MarkDehydrated("sample");
+            return db.GetByRemotePath("sample")!;
+        }
+        var old = Version(10, "prior");
+        db.ObserveLabResidency(old, scope, 0, false, 8);
+        db.ObserveLabResidency(old, scope, 5, false);
+        var next = Version(11, "next");
+        db.SetConfig(NativeRevision.Pending, "switch");
+        Assert.Throws<InvalidOperationException>(() => db.ArmRevisionRead(old, scope, "switch"));
+        Assert.Throws<InvalidOperationException>(() => db.ArmRevisionRead(next, scope, "other"));
+        db.ArmRevisionRead(next, scope, "switch");
+        Assert.Throws<InvalidOperationException>(() => db.ObserveLabResidency(old, scope, 5, true));
+        db.ObserveLabResidency(next, scope, 11, true);
+        var reopened = Open();
+        var completed = Assert.Single(reopened.Activities(kind: ActivityKind.Download, state: ActivityState.Succeeded));
+        Assert.Equal(11, completed.Transferred);
+        Assert.Single(reopened.Activities(kind: ActivityKind.Release));
+        Assert.NotEqual(completed.OperationId,
+            Assert.Single(reopened.Activities(kind: ActivityKind.Download, state: ActivityState.Running)).OperationId);
     }
 
     [Fact]

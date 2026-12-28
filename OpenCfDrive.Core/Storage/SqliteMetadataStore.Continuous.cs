@@ -153,6 +153,36 @@ public sealed partial class SqliteMetadataStore
         tx.Commit();
     }
 
+    // A replacement is neither a release nor a remote creation. Arm a
+    // distinct operation before reconnecting without inventing either event.
+    internal void ArmRevisionRead(FileRecord row, string scope, string intent)
+    {
+        if (intent.Length == 0 || row.FileId == 0 || row.Size <= 0 || row.LocalWriteUtc == null ||
+            row.Hash == null || !row.InSync || !row.IsPlaceholder) throw ChangedPlan();
+        using var db = OpenGuard();
+        using var cmd = db.CreateCommand();
+        var binding = Evidence(new { scope, row.FileId, row.Size, row.Hash, row.LocalWriteUtc });
+        cmd.CommandText = """
+            INSERT OR REPLACE INTO Config(Key,Value)
+            SELECT $key,$value FROM Files
+            WHERE RemotePath=$path AND FileId=$id AND Size=$size AND Hash=$hash AND LocalWriteUtc=$stamp
+            AND IsPlaceholder=1 AND InSync=1 AND IsHydrated=0
+            AND (SELECT Binding FROM SyncScope WHERE Id=1)=$scope
+            AND (SELECT Value FROM Config WHERE Key=$pending)=$intent;
+            """;
+        cmd.Parameters.AddWithValue("$key", "native-read/" + row.RemotePath);
+        cmd.Parameters.AddWithValue("$value", $"{binding}/{Guid.NewGuid():N}/0");
+        cmd.Parameters.AddWithValue("$path", row.RemotePath);
+        cmd.Parameters.AddWithValue("$id", row.FileId);
+        cmd.Parameters.AddWithValue("$size", row.Size);
+        cmd.Parameters.AddWithValue("$hash", row.Hash);
+        cmd.Parameters.AddWithValue("$stamp", row.LocalWriteUtc.Value.Ticks);
+        cmd.Parameters.AddWithValue("$scope", scope);
+        cmd.Parameters.AddWithValue("$pending", CloudFiles.NativeRevision.Pending);
+        cmd.Parameters.AddWithValue("$intent", intent);
+        if (cmd.ExecuteNonQuery() != 1) throw ChangedPlan();
+    }
+
     // Keep a single operation for all verified range callbacks following
     // a release, even across a process restart. A partial transfer never
     // promotes the row to hydrated. Do not compute reclaimed bytes from EOF.

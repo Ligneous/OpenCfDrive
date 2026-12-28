@@ -89,4 +89,24 @@ func TestLibraryPathsAndConditions(t *testing.T) {
 			t.Fatal(fmt.Errorf("unexpected catalog"))
 		}
 	}
+	catalog["other"] = Member{Path: "other", Dir: true}
+	body := fmt.Sprintf(`{"files":[{"name":"bytes.bin","type":"file","size":42,"hash":"%s","modified":1700000000000}]}`, row.MD5)
+	calls := 0
+	w.p.transport = libraryTransport(func(q *http.Request) (*http.Response, error) {
+		calls++
+		if q.Method != "GET" || q.URL.Query().Get("path") != "/test/library23/folder" {
+			t.Fatal("escaped")
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, ContentLength: int64(len(body)), Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	if rows, e := w.Parent(context.Background(), catalog, row.Path); e != nil || calls != 1 || rows[row.Path] != row {
+		t.Fatal("parent", e)
+	}
+	catalog["folder/missing"] = Member{Path: "folder/missing"}
+	if _, e := w.Parent(context.Background(), catalog, row.Path); e == nil {
+		t.Fatal("omission")
+	}
+	if _, e := w.Parent(context.Background(), catalog, "folder/../bad"); e == nil || calls != 2 {
+		t.Fatal("traversal")
+	}
 }

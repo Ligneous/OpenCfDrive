@@ -82,3 +82,13 @@ The worker reports negative checks using its actual broker process token, backen
 | Deployment | Disposable installation exercises | Direct-root upgrade, reconnect and removal under faults |
 
 Evaluate a separate broker identity and narrowly scoped [pipe access](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights), restricted client [AppContainer](https://learn.microsoft.com/en-us/windows/win32/secauthz/appcontainer-isolation) compatibility and enforceable [network policy](https://learn.microsoft.com/en-us/windows/win32/fwp/windows-filtering-platform-start-page) on disposable systems first. Test denial of secret access and direct egress, broker shutdown and removal of test-only policies. Same-user protection cannot establish those guarantees.
+
+## Directory and reader continuity
+
+An external directory selection must match the enrolled path, volume and directory identity, paired reference tree and permitted remote prefix. A folder picker alone grants no access. The local enrollment binds the user context and does not isolate processes running as the same user. Preview rows are read in pages. Keep reference data and recovery records outside the root.
+
+For a changed admitted file, compare the previous evidence, residency, local identity and queue. Verify the complete new body, preserve the previous resident bytes, drain the reader epoch and journal intent before invalidation. The replacement must keep the file identity. Advance the admission and continuous baseline before enabling a fresh reader. A pending transition blocks normal restart. Keep local edits, pinned data and unprovable partial revisions for review. A missing member is never an instruction to remove data.
+
+An editor can qualify for automatic review only with a witnessed same-directory GUID temporary file, a rename onto the known target, consistent parent and file identities, an unchanged pair and a fresh remote check. Other replacements still need explicit review. Remote mutation receipts remain subject to independent verification.
+
+The five admission levels evaluate inspection, selective conversion, hydration, conditional editing and full synchronization separately. An unmet capability at a higher level need not prohibit assessment of a lower one. None of these evaluations grants production access. The disposable Windows principal and pipe exercise uses synthetic material. It does not enforce client egress or provide an independent rollback witness.

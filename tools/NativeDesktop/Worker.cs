@@ -56,6 +56,7 @@ internal sealed class NativeWorker : IAsyncDisposable
     internal static bool Direct => Selection.Length > 0;
     private static string Selected()
     {
+        if (LabLocation.Resolve() is { } registered) return registered.Local;
         if (!MigrationPreflight.ValidName(Selection) || Selection.Length > 80 || Selection.Contains('/') ||
             Selection.Contains('\\') || LiveLibrary.Prefix == "") throw new IOException();
         return Path.Combine(AppContext.BaseDirectory, "Existing", Selection);
@@ -140,6 +141,21 @@ internal sealed class NativeWorker : IAsyncDisposable
         catch (ContinuousFiles.PlaceholderReplacedException)
         {
             _healthy = false;
+#if LIBRARY_LAB
+            if (Direct && _sync != null)
+            {
+                try
+                {
+                    if (await _sync.AutoSave(_lab.Live.RevalidateSelection, token))
+                    {
+                        _replaced = false;
+                        _scheduler.RequestLocalRun();
+                        return;
+                    }
+                }
+                catch (IOException) { /* Keep the independent review path. */ }
+            }
+#endif
             if (!_replaced)
                 _store.RecordActivity(Guid.NewGuid().ToString("N"), Label, Scope, ActivityKind.Pause,
                     ActivityState.Blocked, "catalog", reason: Replaced);
@@ -165,7 +181,12 @@ internal sealed class NativeWorker : IAsyncDisposable
         if (_reviewed && command != "progress") _session?.Verify(_store);
         if (command == "session" && _session != null) return _session.Saved ? "Restore" : "New";
         if (command == "workspace") return Path.GetFileName(DirectoryPath)["ocfd-native20-".Length..];
-        if (_store.GetConfig(NativeRevision.Pending) != "")
+        if (_store.GetConfig(NativeRevision.Pending) != ""
+#if LIBRARY_LAB
+            && !(Direct && command == "reconnect" && _session?.Saved == true &&
+                _resume != null && !_reviewed && _store.GetConfig("AlphaPhase") == "Attached")
+#endif
+            )
         {
             const string hold = "Paused • Interrupted version update. Preserve both copies for review.";
             return command == "progress"
@@ -174,6 +195,9 @@ internal sealed class NativeWorker : IAsyncDisposable
         if (_resume != null && !_reviewed)
         {
 #if LIBRARY_LAB
+            if (Direct && command == "reconnect" && _store.PendingHold() is
+                { Direction: GuardDirection.Outgoing, State: GuardState.Uncertain, Completed: 0 })
+                return "Review upload";
             if (command is "retain-denied" or "review-receipt" && _session?.Saved == true)
             {
                 _session.Verify(_store);
@@ -299,6 +323,8 @@ internal sealed class NativeWorker : IAsyncDisposable
 #if LIBRARY_LAB
             if (_lab.Live.Hold is { } reason)
                 snapshot = new DesktopProgress(reason, Blocked: true);
+            else if (!snapshot.Blocked && !snapshot.Active && !_paused && _lab.Live.ReviewCount > 0)
+                snapshot = snapshot with { Status = $"{_lab.Live.ReviewCount} remote changes held • Review activity. Other items continue." };
             else if (!snapshot.Blocked && !snapshot.Active && !_paused && _lab.Live.Allowance.Length > 0)
                 snapshot = snapshot with { Status = _lab.Live.Allowance };
 #endif
@@ -491,6 +517,7 @@ internal sealed class NativeWorker : IAsyncDisposable
 #endif
         if (!Path.IsPathFullyQualified(DirectoryPath)) return 2;
 #if LIBRARY_LAB
+        if (LabLocation.Locations.Length > 0 && !Direct) throw new IOException();
         if (Direct && (!persistent || reconnect)) throw new IOException();
         using var anchor = Direct ? new LocalInventory(Path.GetDirectoryName(LocalPath)!, null) : null;
         if (Direct)
@@ -554,3 +581,46 @@ internal sealed class NativeWorker : IAsyncDisposable
         _gate.Dispose();
     }
 }
+
+#if LIBRARY_LAB
+// Independent enrollment. The picker can select a registered location,
+// never grant itself a new scope. Profiles contain no account credential.
+internal sealed record LabLocation(string Local, string Remote, string Identity, string Proof)
+{
+    internal static readonly LabLocation[] Locations = Read();
+    private static LabLocation[] Read()
+    {
+        var file = Path.Combine(AppContext.BaseDirectory, "Management", "locations.dat");
+        if (!File.Exists(file)) return [];
+        using var parent = new OpenCfDrive.Core.Migration.LocalInventory(Path.GetDirectoryName(file)!, null);
+        using var pin = OpenCfDrive.Core.Migration.LocalInventory.Open(file, false);
+        if (OpenCfDrive.Core.Migration.LocalInventory.Inspect(pin, false).Size > 65536) throw new IOException();
+        var bytes = System.Security.Cryptography.ProtectedData.Unprotect(File.ReadAllBytes(file),
+            "NativeDirectory26"u8.ToArray(), System.Security.Cryptography.DataProtectionScope.CurrentUser);
+        var rows = System.Text.Json.JsonSerializer.Deserialize<LabLocation[]>(bytes) ?? throw new IOException();
+        if (rows.Length is 0 or > 32 || !parent.Unchanged()) throw new IOException();
+        foreach (var row in rows)
+        {
+            static bool Safe(string path) => Path.IsPathFullyQualified(path) &&
+                Path.GetFullPath(path) == path && path.Length > 3 && path[1] == ':' &&
+                !path.EndsWith('\\') && new DriveInfo(Path.GetPathRoot(path)!).DriveType == DriveType.Fixed;
+            if (!Safe(row.Local) || !Safe(row.Proof) || row.Identity.Length != 40 ||
+                row.Remote.Length == 0 || !row.Remote.Split('/').All(OpenCfDrive.Core.Migration.MigrationPreflight.ValidName))
+                throw new IOException();
+            foreach (var other in new[] { row.Proof, Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory) })
+                if ((row.Local + "\\").StartsWith(other + "\\", StringComparison.OrdinalIgnoreCase) ||
+                    (other + "\\").StartsWith(row.Local + "\\", StringComparison.OrdinalIgnoreCase)) throw new IOException();
+        }
+        return rows;
+    }
+    internal static LabLocation? Resolve()
+    {
+        if (Locations.Length == 0) return null;
+        var row = Locations.Single(p => p.Local == Environment.GetEnvironmentVariable("OCFD_ALPHA_LOCAL") &&
+            p.Remote == Environment.GetEnvironmentVariable("OCFD_TEST_SUBTREE"));
+        if (OpenCfDrive.Core.CloudFiles.CloudPlaceholderService.RootIdentity(row.Local) != row.Identity)
+            throw new IOException();
+        return row;
+    }
+}
+#endif

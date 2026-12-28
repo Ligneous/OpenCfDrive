@@ -27,6 +27,19 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  native-boundary:
+    name: Native restricted IPC and protected storage
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - shell: pwsh
+        env:
+          LAB_RUNNER: ${{ runner.environment }}
+        run: ./tools/NativeDesktop/install/VerifyBoundary.ps1
   native-installed:
     name: Native synthetic installation and reconnect
     runs-on: windows-latest
