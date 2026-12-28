@@ -27,6 +27,7 @@ public sealed class PreflightScaleTests(ITestOutputHelper output) : IDisposable
     }
 
     [Theory]
+    [InlineData(10, 1000)]
     [InlineData(10, 10000)]
     [InlineData(100, 10000)]
     [InlineData(1, 100000)]
@@ -41,7 +42,12 @@ public sealed class PreflightScaleTests(ITestOutputHelper output) : IDisposable
         using var store = new ReportStore();
         var report = await MigrationPreflight.ScanAsync(_root, source, store.Append, previewLimit: 16);
         store.Finish(report);
+        var scanMs = clock.ElapsedMilliseconds;
+        var firstPage = store.Read(null, "", 0);
         var last = store.Read(Finding.RemoteOnly, "", long.MaxValue);
+        Assert.Equal(50, firstPage.Rows.Count);
+        Assert.Equal((report.Entries - 1) / 50, last.Index);
+        output.WriteLine($"Scan+SQLite ms={scanMs}, first+last pages ms={clock.ElapsedMilliseconds - scanMs}");
         Assert.Equal(report.Entries, last.Total);
         var needle = $"d0/i{perFolder - 1}";
         Assert.Equal(needle, Assert.Single(store.Read(null, needle, 0).Rows).RemotePath);

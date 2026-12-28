@@ -38,8 +38,29 @@ internal enum NativeBarrier
     RootContinuity = 256, Pending = 512, Deployment = 1024, SoleCopy = 2048
 }
 
+internal enum NativeTier { Inspect, Adopt, Hydrate, Edit, Bidirectional }
+
 internal static class NativeReadiness
 {
+    // Independent gates, not a cascade from the most privileged mode.
+    // Inventory is required for destructive absence inference only.
+    internal static NativeBarrier Blocking(NativeTier level, NativeBarrier missing)
+    {
+        var read = NativeBarrier.Principal | NativeBarrier.Egress | NativeBarrier.IpcPolicy |
+            NativeBarrier.AntiRollback;
+        var root = read | NativeBarrier.SoleCopy | NativeBarrier.RootContinuity |
+            NativeBarrier.Pending | NativeBarrier.Deployment;
+        return missing & (level switch
+        {
+            NativeTier.Inspect => read,
+            NativeTier.Adopt => root,
+            NativeTier.Hydrate => root | NativeBarrier.ImmutableRead,
+            NativeTier.Edit => root | NativeBarrier.ConditionalWrite,
+            NativeTier.Bidirectional => (NativeBarrier)(-1),
+            _ => throw new ArgumentOutOfRangeException(nameof(level))
+        });
+    }
+
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool OpenProcessToken(Microsoft.Win32.SafeHandles.SafeProcessHandle process,
         uint access, out SafeAccessTokenHandle token);
@@ -213,6 +234,22 @@ internal sealed class NativeAdmission
             throw new IOException();
         _arrivals.Add(row.RemotePath, row);
     }
+    internal void Advance(FileRecord prior, FileRecord next)
+    {
+        var key = prior.RemotePath;
+        if (Initial || prior.FileId != next.FileId || prior.LocalPath != next.LocalPath ||
+            key != next.RemotePath || !next.IsPlaceholder || !next.InSync || next.Hash == null ||
+            Row(key).FileId != prior.FileId || Row(key).Hash != prior.Hash) throw new IOException();
+        using var handle = LocalInventory.Open(next.LocalPath, false);
+        CheckIdentity(handle, next.FileId, key);
+        if (!_arrivals.ContainsKey(key)) { _rows[key] = next; return; }
+        string Seal(FileRecord row) => SqliteMetadataStore.Evidence(new { _approval, _rootId,
+            row.FileId, row.Hash, row.LocalWriteUtc, row.Size, row.RemotePath, _store.ExpectedGeneration });
+        if (_store.GetConfig(ArrivalKey(key)) != Seal(prior)) throw new IOException();
+        _store.SetConfig(ArrivalKey(key), Seal(next));
+        _arrivals[key] = next;
+    }
+
     // A truncate-in-place save can strip the placeholder tag without
     // replacing the NTFS object. A replacement needs separate review.
     internal bool SameAdoptedFile(string path, LocalInventory.Stamp stamp)

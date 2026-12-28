@@ -10,6 +10,16 @@ public sealed class ContinuousTests : IDisposable
 {
     private readonly DirectoryInfo _lab = Directory.CreateTempSubdirectory("continuous-contract-");
     [Fact]
+    public void AtomicSaveCorrelationRequiresAnUnambiguousSiblingName()
+    {
+        var nonce = Guid.NewGuid().ToString("N");
+        Assert.Equal("draft.md", ContinuousSync.SaveDestination($"draft.md.{nonce}.tmp"));
+        Assert.Equal("文本.txt", ContinuousSync.SaveDestination($"文本.txt.{nonce}.tmp"));
+        foreach (var name in new[] { "draft.md.tmp", "other", $"../test.{nonce}.tmp", $"draft.{nonce}.tmpx" })
+            Assert.Null(ContinuousSync.SaveDestination(name));
+    }
+
+    [Fact]
     public void EvenStrongBackendEvidenceCannotElevateTheDesktop()
     {
         using var self = System.Diagnostics.Process.GetCurrentProcess();
@@ -21,6 +31,19 @@ public sealed class ContinuousTests : IDisposable
             OpenCfDrive.Core.Backends.ConditionSupport.VerifiedAtomic), true, true, false);
         Assert.True(missing.HasFlag(NativeBarrier.Egress | NativeBarrier.IpcPolicy | NativeBarrier.Inventory |
             NativeBarrier.AntiRollback | NativeBarrier.Deployment | NativeBarrier.SoleCopy | NativeBarrier.ChangeFeed));
+    }
+
+    [Fact]
+    public void MissingMoveOrListingProofDoesNotGrantOrPreventInspection()
+    {
+        var missing = NativeBarrier.Inventory | NativeBarrier.ConditionalWrite | NativeBarrier.ImmutableRead;
+        Assert.Equal((NativeBarrier)0, NativeReadiness.Blocking(NativeTier.Inspect, missing));
+        Assert.Equal((NativeBarrier)0, NativeReadiness.Blocking(NativeTier.Adopt, missing));
+        Assert.Equal(NativeBarrier.ImmutableRead, NativeReadiness.Blocking(NativeTier.Hydrate, missing));
+        Assert.Equal(NativeBarrier.ConditionalWrite, NativeReadiness.Blocking(NativeTier.Edit, missing));
+        Assert.Equal(missing, NativeReadiness.Blocking(NativeTier.Bidirectional, missing));
+        foreach (var tier in Enum.GetValues<NativeTier>())
+            Assert.Equal(NativeBarrier.Principal, NativeReadiness.Blocking(tier, NativeBarrier.Principal));
     }
 
     [Theory]

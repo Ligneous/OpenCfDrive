@@ -56,10 +56,60 @@ internal static class NativeDesktop
 #endif
     }
 #if LIBRARY_LAB
+    private static bool ChooseLocation()
+    {
+        using var form = new Form { Text = "OpenCfDrive   /   Test workspace", ClientSize = new Size(680, 435),
+            StartPosition = FormStartPosition.CenterScreen, BackColor = Theme.Page, AutoScaleMode = AutoScaleMode.Dpi,
+            Font = new Font("Segoe UI", 10), MinimumSize = new Size(490, 355) };
+        var table = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, Padding = new(18), AutoScroll = true };
+        table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        var local = new ComboBox { Dock = DockStyle.Top, DropDownStyle = ComboBoxStyle.DropDownList,
+            AccessibleName = "Enrolled folder", DropDownWidth = 750 };
+        var remote = new ComboBox { Dock = DockStyle.Top, DropDownStyle = ComboBoxStyle.DropDownList,
+            AccessibleName = "Remote lab folder" };
+        var choose = Theme.Button("Browse…");
+        var open = Theme.Button("Open settings");
+        local.SelectedIndexChanged += (_, _) =>
+        {
+            remote.Items.Clear();
+            foreach (var r in LabLocation.Locations.Where(p => p.Local == (string?)local.SelectedItem))
+                remote.Items.Add(r.Remote);
+            if (remote.Items.Count > 0) remote.SelectedIndex = 0;
+        };
+        foreach (var path in LabLocation.Locations.Select(r => r.Local).Distinct()) local.Items.Add(path);
+        local.SelectedIndex = 0;
+        choose.Click += (_, _) =>
+        {
+            using var dialog = new FolderBrowserDialog { InitialDirectory = (string)local.SelectedItem!,
+                ShowNewFolderButton = false, Description = "Choose an enrolled test directory", UseDescriptionForTitle = true };
+            if (dialog.ShowDialog(form) != DialogResult.OK) return;
+            var index = local.FindStringExact(dialog.SelectedPath);
+            if (index >= 0) local.SelectedIndex = index;
+            else MessageBox.Show(form, "This directory is outside the approved experiment. No scan started.");
+        };
+        table.Controls.Add(Theme.Text("Existing folder   /   Keep files in place"));
+        table.Controls.Add(local);
+        table.Controls.Add(choose);
+        table.Controls.Add(Theme.Text("Dedicated Koofr test account   /   Approved folder"));
+        table.Controls.Add(remote);
+        table.Controls.Add(Theme.Hint("A   Inspect     B   Adopt matches     C   Read on demand"));
+        table.Controls.Add(Theme.Hint("D   Test creates and conditional edits only     E   Delete and move disabled"));
+        table.Controls.Add(Theme.Text("Production access is off. Edits here can upload real test data."));
+        table.Controls.Add(open);
+        form.Controls.Add(table);
+        open.DialogResult = DialogResult.OK;
+        form.AcceptButton = open;
+        if (form.ShowDialog() != DialogResult.OK) return false;
+        Environment.SetEnvironmentVariable("OCFD_ALPHA_LOCAL", (string)local.SelectedItem!);
+        Environment.SetEnvironmentVariable("OCFD_TEST_SUBTREE", (string)remote.SelectedItem!);
+        return LabLocation.Resolve() != null;
+    }
+
     private static bool SelectWorkspace()
     {
         Environment.SetEnvironmentVariable("OCFD_TEST_SUBTREE", null);
         Environment.SetEnvironmentVariable("OCFD_ALPHA_LOCAL", null);
+        if (LabLocation.Locations.Length != 0) return ChooseLocation();
         var root = Path.Combine(AppContext.BaseDirectory, "pairs");
         if (!Directory.Exists(root)) return true;
         using var dialog = new Form { Text = "OpenCfDrive   /   Test workspace", StartPosition = FormStartPosition.CenterScreen,
@@ -705,10 +755,12 @@ internal sealed class NativeSettings : Form
 #if LIBRARY_LAB
                 if (NativeWorker.Direct && !_scanned && result.StartsWith("Review required", StringComparison.Ordinal))
                 {
-                    var text = File.ReadAllText(Path.Combine(NativeWorker.DirectoryPath, "Review.txt"));
+
                     using var review = new Form { Text = result, Size = new Size(700, 430), StartPosition = FormStartPosition.CenterParent };
-                    review.Controls.Add(new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true,
-                        ScrollBars = ScrollBars.Both, Text = text, ForeColor = ForeColor, BackColor = Theme.Card });
+                    var panel = new TableLayoutPanel { Dock = DockStyle.Fill, AutoScroll = true, ColumnCount = 1 };
+                    panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+                    NativePlan.AddPages(panel);
+                    review.Controls.Add(panel);
                     review.ShowDialog(this);
                 }
 #endif
@@ -803,6 +855,33 @@ internal sealed class NativePlan : Form
     private readonly Font _title;
     private readonly Font _heading;
 
+#if LIBRARY_LAB
+    internal static void AddPages(TableLayoutPanel panel)
+    {
+        var output = new TextBox { Dock = DockStyle.Top, Height = 155, ReadOnly = true, Multiline = true,
+            ScrollBars = ScrollBars.Both, WordWrap = false, BackColor = Theme.Card, ForeColor = panel.ForeColor,
+            AccessibleName = "File and directory findings" };
+        var prev = Theme.Button("Previous");
+        var next = Theme.Button("Next");
+        var label = Theme.Text("");
+        int page = 0;
+        string FileAt(int index) => Path.Combine(NativeWorker.DirectoryPath, $"findings-{index}.txt");
+        void ShowPage()
+        {
+            using var file = OpenCfDrive.Core.Migration.LocalInventory.Open(FileAt(page), false);
+            if (OpenCfDrive.Core.Migration.LocalInventory.Inspect(file, false).Size > 262144) throw new IOException();
+            output.Text = File.ReadAllText(FileAt(page));
+            label.Text = $"Page {page + 1}";
+            prev.Enabled = page > 0;
+            next.Enabled = File.Exists(FileAt(page + 1));
+        }
+        prev.Click += (_, _) => { page--; ShowPage(); };
+        next.Click += (_, _) => { page++; ShowPage(); };
+        panel.Controls.Add(output);
+        panel.Controls.Add(Theme.ButtonRow(prev, label, next));
+        ShowPage();
+    }
+#endif
     internal NativePlan(string scan)
     {
         Text = "Review adoption plan";
@@ -832,6 +911,10 @@ internal sealed class NativePlan : Form
             files.Controls.Add(bytes);
             files.Controls.Add(Theme.Text("Matched", Theme.Good));
         }
+#if LIBRARY_LAB
+        if (NativeWorker.Direct) AddPages(body);
+        else
+#endif
         body.Controls.Add(files);
         body.Controls.Add(Theme.Heading("Start the isolated lab", _heading));
 #if PORTABLE_CFAPI

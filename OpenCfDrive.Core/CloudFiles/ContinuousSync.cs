@@ -54,6 +54,20 @@ internal sealed class ContinuousSync : IDisposable
             pending.Operation, pending.Prior != null, snapshot);
     }
 
+    internal static void RebaseRevision(SqliteMetadataStore store, string scope, string path,
+        long id, string previous, Node local, Node remote)
+    {
+        var db = store.Continuous(store.GetConfig("desktop-roots"), false);
+        if (db.Queue.Count != 0 || store.PendingHold() != null ||
+            store.GetConfig(NativeRevision.Pending) == "" || local.Hash != Node.Deferred ||
+            unchecked((long)local.Stamp.Id) != id || local.Size != remote.Size ||
+            !db.Files.TryGetValue(path, out var raw) || JsonSerializer.Deserialize<Pair>(raw) is not { } old ||
+            old.Remote.Hash != previous || unchecked((long)old.Local.Stamp.Id) != id ||
+            old.Local.Hash != Node.Deferred && !old.Local.SameBytes(old.Remote)) throw new IOException();
+        store.PrepareContinuous(db, new Dictionary<string, string?> { [path] =
+            JsonSerializer.Serialize(new Pair(local, remote)) }, [], [], scope);
+    }
+
     internal static void ReviewSave(SqliteMetadataStore store, string scope, Node local, Node prior, Func<Node> update)
     {
         var proof = JsonSerializer.Serialize(new Change("note.txt", true, local, prior));
@@ -117,6 +131,13 @@ internal sealed class ContinuousSync : IDisposable
                 _watch.Add(watcher);
                 // Events only accelerate a full rescan. No notification can
                 // supply a trusted path, proof of deletion or transfer result.
+                if (root == _files.Local && _admitted != null)
+                {
+                    watcher.Created += (_, e) => RememberTemp(e.FullPath);
+                    watcher.Changed += (_, e) => RememberTemp(e.FullPath);
+                    watcher.Renamed += (_, e) => NoteRename(e);
+                    watcher.Error += (_, _) => _writes.Clear();
+                }
                 watcher.Created += (_, _) => request();
                 watcher.Deleted += (_, _) => request();
                 watcher.Changed += (_, _) => request();
@@ -191,6 +212,71 @@ internal sealed class ContinuousSync : IDisposable
         finally { lock (_control) _inFlight = null; }
     }
 
+    private sealed record SaveWitness(string Destination, LocalInventory.Stamp Old, LocalInventory.Stamp Temp,
+        LocalInventory.Stamp Parent, long When);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SaveWitness> _writes = new();
+
+    // Only a newly created sibling named after its destination qualifies.
+    // A watcher provides correlation, never the content or the authorization.
+    internal static string? SaveDestination(string name)
+    {
+        if (name.Length < 38 || !name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)) return null;
+        var i = name.LastIndexOf('.', name.Length - 5);
+        if (i < 1 || !Guid.TryParseExact(name[(i + 1)..^4], "N", out _)) return null;
+        return MigrationPreflight.ValidName(name[..i]) ? name[..i] : null;
+    }
+
+    private void RememberTemp(string path)
+    {
+        if (_admitted == null || _admitted.Initial || _writes.Count >= 128 ||
+            SaveDestination(Path.GetFileName(path)) is not { } target) return;
+        try
+        {
+            var folder = Path.GetDirectoryName(path)!;
+            var prior = Path.Combine(folder, target);
+            var key = Path.GetRelativePath(_files.Local, prior).Replace('\\', '/');
+            if (!_admitted.Contains(key) || Session?.AdmitsResidentSave(key) != true) return;
+            using var parent = LocalInventory.BoundRoot(_files.Local, _admitted, folder);
+            using var dir = LocalInventory.Open(folder, true);
+            var d = folder == _files.Local ? _admitted.InspectRoot(folder, dir) : LocalInventory.Inspect(dir, true);
+            using var h = LocalInventory.Open(path, false);
+            var temp = LocalInventory.Inspect(h, false);
+            using var old = LocalInventory.Open(prior, false);
+            var state = new CloudPlaceholderService().QueryState(prior);
+            if (state.Partial || state.IsPlaceholder && !state.InSync) return;
+            var stamp = state.IsPlaceholder ? LocalInventory.InspectResident(old, state.FileId) : LocalInventory.Inspect(old, false);
+            if (!parent.Unchanged() || temp.Volume != stamp.Volume || temp.Id == stamp.Id ||
+                Math.Abs((DateTime.UtcNow - DateTime.FromFileTimeUtc(temp.Created)).TotalSeconds) > 10) return;
+            _writes[path] = new(key, stamp, temp, d, Environment.TickCount64);
+        }
+        catch (Exception) { _writes.TryRemove(path, out _); }
+    }
+
+    private void NoteRename(RenamedEventArgs args)
+    {
+        if (_writes.TryRemove(args.OldFullPath, out var save) &&
+            args.FullPath == ContinuousFiles.Full(_files.Local, save.Destination))
+            _writes[save.Destination] = save;
+    }
+
+    internal async Task<bool> AutoSave(Func<CancellationToken, Task> revalidate, CancellationToken token)
+    {
+        if (_admitted == null || _writes.IsEmpty) return false;
+        await ReviewReplacement(false, token);
+        if (_candidate is not { } c || !_writes.TryRemove(c.Path, out var witness) ||
+            Environment.TickCount64 - witness.When > 30000 || c.Before.Local.Stamp != witness.Old ||
+            !SameObject(witness.Temp, c.After.Stamp) || c.After.Hash == c.Before.Remote.Hash) return false;
+        var folder = Path.GetDirectoryName(ContinuousFiles.Full(_files.Local, c.Path))!;
+        using var pin = LocalInventory.BoundRoot(_files.Local, _admitted, folder);
+        using var dir = LocalInventory.Open(folder, true);
+        var stamp = folder == _files.Local ? _admitted.InspectRoot(folder, dir) : LocalInventory.Inspect(dir, true);
+        if (!SameObject(witness.Parent, stamp)) return false;
+        await revalidate(token);
+        if (!pin.Unchanged()) return false;
+        await ReviewReplacement(true, token, automatic: true);
+        return true;
+    }
+
     // A path match cannot authorize an editor's replace-by-rename. Capture
     // both identities and both hashes, then re-open and compare them again
     // on the explicit review action. The old adoption seal remains intact.
@@ -198,7 +284,7 @@ internal sealed class ContinuousSync : IDisposable
     private Replacement? _candidate;
     private static string SaveKey(string path) => "native-reviewed-save/" + Digest(path);
 
-    internal async Task<string> ReviewReplacement(bool accept, CancellationToken token)
+    internal async Task<string> ReviewReplacement(bool accept, CancellationToken token, bool automatic = false)
     {
         var admission = _admitted ?? throw new IOException();
         admission.Verify(token);
@@ -243,7 +329,8 @@ internal sealed class ContinuousSync : IDisposable
         admission.Verify(token);
         _store.SetConfig(SaveKey(current.Path), JsonSerializer.Serialize(current));
         _store.RecordActivity(Guid.NewGuid().ToString("N"), Backend, _scope, ActivityKind.Review,
-            ActivityState.Waiting, current.Path, source: ActivitySource.User, reason: "Replacement reviewed. Awaiting reconciliation.");
+            ActivityState.Waiting, current.Path, source: automatic ? ActivitySource.Engine : ActivitySource.User,
+            reason: automatic ? "Editor save verified. Awaiting readback." : "Replacement reviewed. Awaiting reconciliation.");
         return "Reviewed • Waiting for reconciliation";
     }
 
