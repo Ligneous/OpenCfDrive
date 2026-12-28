@@ -57,13 +57,14 @@
     <Compile Include="../tools/NativeDesktop/LabRoot.cs;../tools/NativeDesktop/HostedVerifier.cs;../tools/NativeDesktop/LabSession.cs" />
   </ItemGroup>
   <PropertyGroup Condition="'$(LiveLab)' == 'true' and '$(CfLab)' == 'true'">
+    <DefineConstants Condition="'$(InspectionCheck)' == 'true'">$(DefineConstants);INSPECTION_CI</DefineConstants>
     <DefineConstants>$(DefineConstants);LIVE_LAB</DefineConstants>
     <DefineConstants Condition="'$(LibraryLab)' == 'true'">$(DefineConstants);LIBRARY_LAB</DefineConstants>
     <DefineConstants Condition="'$(ReadOnlyVisit)' == 'true'">$(DefineConstants);READ_ONLY_VISIT</DefineConstants>
   </PropertyGroup>
   <ItemGroup Condition="'$(LiveLab)' == 'true' and '$(CfLab)' == 'true'">
     <Compile Include="../tools/NativeDesktop/LiveLibrary.cs" Condition="'$(LibraryLab)' != 'true'" />
-    <Compile Include="../tools/NativeDesktop/BoundLibrary.cs" Condition="'$(LibraryLab)' == 'true'" />
+    <Compile Include="../tools/NativeDesktop/BoundLibrary.cs;../tools/NativeDesktop/Inspection*.cs" Condition="'$(LibraryLab)' == 'true'" />
   </ItemGroup>
   <Target Name="CheckCfLab" BeforeTargets="PrepareForBuild" Condition="'$(CfLab)' == 'true'">
     <Error Condition="'$(NativeDesktopLab)' != 'true' or '$(HostedNative)' == 'true' or '$(ScopedRecall)' == 'true'" Text="Incompatible lab targets." />

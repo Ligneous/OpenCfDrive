@@ -16,6 +16,14 @@ internal static class NativeDesktop
 #else
         try
         {
+#if LIBRARY_LAB
+            if (args is ["--inspection-host", var name, var parent])
+                return InspectionChannel.Host(name, int.Parse(parent)).GetAwaiter().GetResult();
+#if INSPECTION_CI
+            if (args is ["--inspection-check", var mode, var endpoint])
+                return InspectionCheck.Run(mode, endpoint).GetAwaiter().GetResult();
+#endif
+#endif
             if (args is ["--worker"]) return NativeWorker.Run().GetAwaiter().GetResult();
 #if PORTABLE_CFAPI
             if (args is ["--reconnect"]) return NativeWorker.Run(reconnect: true, persistent: true).GetAwaiter().GetResult();
@@ -95,10 +103,20 @@ internal static class NativeDesktop
         table.Controls.Add(Theme.Hint("A   Inspect     B   Adopt matches     C   Read on demand"));
         table.Controls.Add(Theme.Hint("D   Test creates and conditional edits only     E   Delete and move disabled"));
         table.Controls.Add(Theme.Text("Production access is off. Edits here can upload real test data."));
-        table.Controls.Add(open);
+        var inspect = Theme.Button("Read-only preflight");
+        var actions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Top };
+        actions.Controls.AddRange([inspect, open]);
+        inspect.Click += (_, _) =>
+        {
+            Environment.SetEnvironmentVariable("OCFD_ALPHA_LOCAL", (string)local.SelectedItem!);
+            Environment.SetEnvironmentVariable("OCFD_TEST_SUBTREE", (string)remote.SelectedItem!);
+            using var preview = new InspectionWindow();
+            preview.ShowDialog(form);
+        };
+        table.Controls.Add(actions);
         form.Controls.Add(table);
         open.DialogResult = DialogResult.OK;
-        form.AcceptButton = open;
+        form.AcceptButton = inspect;
         if (form.ShowDialog() != DialogResult.OK) return false;
         Environment.SetEnvironmentVariable("OCFD_ALPHA_LOCAL", (string)local.SelectedItem!);
         Environment.SetEnvironmentVariable("OCFD_TEST_SUBTREE", (string)remote.SelectedItem!);
