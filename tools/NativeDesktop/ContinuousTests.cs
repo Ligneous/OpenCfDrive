@@ -128,6 +128,37 @@ public sealed class ContinuousTests : IDisposable
     }
 
     [Fact]
+    public void ReplacingAPartialVersionStartsAnIndependentHydration()
+    {
+        var db = Open();
+        var scope = db.GetBinding();
+        var time = DateTimeOffset.UtcNow;
+        FileRecord Version(long size, string hash)
+        {
+            db.UpsertFile("sample", Path.Combine(Local, "sample"), "sample", 42, true, false, size, time,
+                true, size, time.UtcDateTime, hash);
+            db.MarkDehydrated("sample");
+            return db.GetByRemotePath("sample")!;
+        }
+        var old = Version(10, "prior");
+        db.ObserveLabResidency(old, scope, 0, false, 8);
+        db.ObserveLabResidency(old, scope, 5, false);
+        var next = Version(11, "next");
+        db.SetConfig(NativeRevision.Pending, "switch");
+        Assert.Throws<InvalidOperationException>(() => db.ArmRevisionRead(old, scope, "switch"));
+        Assert.Throws<InvalidOperationException>(() => db.ArmRevisionRead(next, scope, "other"));
+        db.ArmRevisionRead(next, scope, "switch");
+        Assert.Throws<InvalidOperationException>(() => db.ObserveLabResidency(old, scope, 5, true));
+        db.ObserveLabResidency(next, scope, 11, true);
+        var reopened = Open();
+        var completed = Assert.Single(reopened.Activities(kind: ActivityKind.Download, state: ActivityState.Succeeded));
+        Assert.Equal(11, completed.Transferred);
+        Assert.Single(reopened.Activities(kind: ActivityKind.Release));
+        Assert.NotEqual(completed.OperationId,
+            Assert.Single(reopened.Activities(kind: ActivityKind.Download, state: ActivityState.Running)).OperationId);
+    }
+
+    [Fact]
     public void PartialRangeIsNotAFinishedDownloadAndSurvivesReopen()
     {
         var store = Open();

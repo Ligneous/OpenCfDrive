@@ -323,6 +323,8 @@ internal sealed class NativeWorker : IAsyncDisposable
 #if LIBRARY_LAB
             if (_lab.Live.Hold is { } reason)
                 snapshot = new DesktopProgress(reason, Blocked: true);
+            else if (!snapshot.Blocked && !snapshot.Active && !_paused && _lab.Live.ReviewCount > 0)
+                snapshot = snapshot with { Status = $"{_lab.Live.ReviewCount} remote changes held • Review activity. Other items continue." };
             else if (!snapshot.Blocked && !snapshot.Active && !_paused && _lab.Live.Allowance.Length > 0)
                 snapshot = snapshot with { Status = _lab.Live.Allowance };
 #endif

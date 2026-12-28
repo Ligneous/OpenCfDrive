@@ -204,6 +204,7 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
     }
 
     private readonly HashSet<string> _deferred = new(StringComparer.OrdinalIgnoreCase);
+    internal volatile int ReviewCount;
     private readonly HashSet<string> _restricted = new(StringComparer.OrdinalIgnoreCase);
     private async Task<Reply> Call(string kind, CancellationToken token, string path = "",
         Entry? prior = null, string id = "", byte[]? data = null)
@@ -398,17 +399,17 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
 
     private async Task PublishRevision(string path, Entry old, Entry next, byte[] data, CancellationToken token)
     {
-            await _read.WaitAsync(token);
-            try
-            {
-                _cache.TryRemove(old, out _);
-                if (_cache.Keys.Sum(k => k.Size) + data.LongLength > 16 << 20) _cache.Clear();
-                _cache[next] = data;
-                var seen = new Dictionary<string, Entry>(_seen) { [path] = next };
-                store.SetConfig("library-snapshot", JsonSerializer.Serialize(seen));
-                _seen = seen;
-            }
-            finally { _read.Release(); }
+        await _read.WaitAsync(token);
+        try
+        {
+            _cache.TryRemove(old, out _);
+            if (_cache.Keys.Sum(k => k.Size) + data.LongLength > 16 << 20) _cache.Clear();
+            _cache[next] = data;
+            var seen = new Dictionary<string, Entry>(_seen) { [path] = next };
+            store.SetConfig("library-snapshot", JsonSerializer.Serialize(seen));
+            _seen = seen;
+        }
+        finally { _read.Release(); }
     }
 
     internal static string RevisionKey(string path) => "library-revision/" + Digest(Encoding.UTF8.GetBytes(path));
@@ -504,6 +505,8 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
         var rows = result.Members;
         CheckPins(before, rows);
         Require(before.Keys.All(rows.ContainsKey));
+        _deferred.RemoveWhere(path => rows.TryGetValue(path, out var latest) && before.GetValueOrDefault(path) == latest);
+        ReviewCount = _deferred.Count;
         if (Matches(rows, before))
         {
             if (previous == "") Commit(result);
@@ -526,6 +529,7 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
                         ActivityState.Blocked, path, source: OpenCfDrive.Core.Control.ActivitySource.Remote,
                         reason: "Keep local copy. Changed or pinned during remote update.");
                     _deferred.Add(path);
+                    ReviewCount = _deferred.Count;
                     rows[path] = old;
                     continue;
                 }
@@ -537,6 +541,7 @@ internal sealed class LiveLibrary(SqliteMetadataStore store, NativeSample catalo
                     IsOnline(path), id, () => PublishRevision(path, old, next, data, token), token);
                 rotated.Add(path);
                 _deferred.Remove(path);
+                ReviewCount = _deferred.Count;
             }
             _seen = rows;
             foreach (var (key, entry) in rows.OrderBy(p => p.Key.Length))

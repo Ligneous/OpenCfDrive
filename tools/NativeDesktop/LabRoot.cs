@@ -197,6 +197,7 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
             ContinuousSync.RebaseRevision(store, catalog.Binding, key, old.FileId, hash,
                 new ContinuousFiles.Node(stamp, ContinuousFiles.Node.Deferred), peer);
         }
+        store.ArmRevisionRead(store.GetByRemotePath(key) ?? throw new IOException(), catalog.Binding, intent);
         store.SetConfig(LiveLibrary.RevisionKey(key), intent);
         _connection!.Disconnect();
         _connection.Dispose();
