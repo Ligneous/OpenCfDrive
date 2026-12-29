@@ -155,7 +155,14 @@ internal static class Metadata
         ConnectCallback=async (context,token)=>
         {
             Require(context.DnsEndPoint.Host==Endpoint && context.DnsEndPoint.Port==443);
-            var ip=IPAddress.Parse(grant.Addresses[0]);
+            var attempts = context.InitialRequestMessage.Options;
+            lock (attempts)
+            {
+                var attempted = new HttpRequestOptionsKey<bool>("connection-attempted");
+                Require(!attempts.TryGetValue(attempted,out _));
+                attempts.Set(attempted,true);
+            }
+            var ip=IPAddress.Parse(grant.Addresses.Single());
             var socket = new Socket(ip.AddressFamily,SocketType.Stream,ProtocolType.Tcp);
             try { await socket.ConnectAsync(ip,443,token); return new NetworkStream(socket,true); }
             catch { socket.Dispose(); throw; }

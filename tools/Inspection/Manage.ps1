@@ -2,11 +2,16 @@
 #Requires -RunAsAdministrator
 # Administrative, one active inspection per install. Only the installer owns
 # policy and code. An ordinary interactive user never needs the install token.
-param([Parameter(Mandatory)][ValidateSet('Install','Revoke','Remove','Check')][string]$Action,
+param([Parameter(Mandatory)][ValidateSet('Install','Revoke','Remove','Check','FinishFixture')][string]$Action,
       [string]$Package,[string]$ManifestHash,[switch]$Fixture,[string]$Delegation,[string]$GrantHash,
       [string]$ReaderSid,[string]$LocalRoot)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
+trap {
+    # Surface only the failing command location to a non-interactive installer.
+    [Console]::Error.WriteLine("Deployment refused at line $($_.InvocationInfo.ScriptLineNumber)")
+    exit (10000 + $_.InvocationInfo.ScriptLineNumber)
+}
 $base=Join-Path $env:ProgramFiles 'OpenCfDrive.Inspection29'
 $hostName='OCFDInspection29'
 $issuerName='OCFDInspectionIssuer29'
@@ -18,6 +23,7 @@ $marker="$base\installed.json"
 function Set-Access($path,$readers,$writer) {
     $acl=[Security.AccessControl.DirectorySecurity]::new()
     $acl.SetAccessRuleProtection($true,$false)
+    $acl.SetOwner($admins)
     foreach ($principal in $admins,$system) {
         $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($principal,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
     }
@@ -51,11 +57,19 @@ function Stop-Owned {
     }
     if ($Action -eq 'Remove') {
         foreach ($rule in Get-NetFirewallRule -Name "$($owner.prefix)-*" -ErrorAction SilentlyContinue) {
-            if (($rule | Get-NetFirewallApplicationFilter).Program -notin $exe,$readerExe) { throw 'Foreign program rule' }
+            if ($rule.Name.Substring($owner.prefix.Length+1) -notin 'Reader','Fixture','Outside','Ports','UDP','Issuer' -or
+                [Environment]::ExpandEnvironmentVariables(($rule | Get-NetFirewallApplicationFilter).Program) -notin $exe,$readerExe) { throw 'Foreign program rule' }
             Remove-NetFirewallRule -Name $rule.Name
         }
         # Leave all evidence and encrypted material offline. Never recursively
         # delete a tree containing reports or service-writable files.
+        foreach ($folder in 'Private','Vault','Challenges','Issuer') {
+            $owned=Join-Path $base $folder
+            if (Test-Path -LiteralPath $owned) {
+                if ((Get-Item -LiteralPath $owned).Attributes -band 1024) { throw 'Unsafe state' }
+                Set-Access $owned @() $null
+            }
+        }
         Set-Access $base @() $null
         Move-Item -LiteralPath $base -Destination "$base.retired-$($owner.id)"
     }
@@ -65,11 +79,43 @@ if ($Action -eq 'Check') {
     Get-Service -Name $hostName,$issuerName | Select-Object Name,Status
     return
 }
+function Complete-Fixture {
+    $rsa=[Security.Cryptography.RSA]::Create()
+    try {
+        $n=0
+        $rsa.ImportSubjectPublicKeyInfo([IO.File]::ReadAllBytes("$base\Private\public.der"),[ref]$n)
+        if ($rsa.KeySize -ne 3072) { throw 'Key size' }
+        $value=[Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
+        $fp=[IO.File]::Open("$base\Vault\secret",'CreateNew','Write','None')
+        try { $fp.Write($rsa.Encrypt($value,[Security.Cryptography.RSAEncryptionPadding]::OaepSHA256)); $fp.Flush($true) }
+        finally { $fp.Dispose() }
+    } finally { if($value){[Array]::Clear($value,0,$value.Length)}; $rsa.Dispose() }
+    [void](New-Item -ItemType File "$base\enabled")
+}
+if ($Action -eq 'FinishFixture') {
+    $owner=Get-Content $marker -Raw|ConvertFrom-Json
+    $s=Get-Content "$base\scope.json" -Raw|ConvertFrom-Json
+    if (!$s.Fixture -or $s.Binding -ne $owner.id -or $owner.prefix -ne "OCFD29-$($owner.id)" -or
+        !(Test-Path "$base\initialize") -or (Test-Path "$base\revoked") -or (Test-Path "$base\enabled") -or
+        $s.BrokerHash -ne (Get-FileHash $exe).Hash -or $s.ReaderHash -ne (Get-FileHash $readerExe).Hash -or
+        $s.BrokerModule -ne (Get-FileHash "$base\Host\InspectionHost.dll").Hash -or
+        $s.ReaderModule -ne (Get-FileHash "$base\Reader\InspectionReader.dll").Hash -or
+        (Get-Service $hostName).Status -ne 'Stopped' -or !(Test-Path "$base\Private\key.dpapi") -or
+        !(Test-Path "$base\Private\public.der")) { throw 'Not a recoverable fixture' }
+    foreach ($kind in 'Reader','Fixture') {
+        if ((Get-NetFirewallRule -PolicyStore ActiveStore -Name "$($owner.prefix)-$kind").Enabled -ne 'True') { throw 'Inactive rule' }
+    }
+    Move-Item -LiteralPath "$base\initialize" -Destination "$base\initialized"
+    Complete-Fixture
+    return
+}
 if (Test-Path $base) { throw 'Prior installation or incomplete setup' }
 if (Get-Service -Name $hostName,$issuerName -ErrorAction SilentlyContinue) { throw 'Service name occupied' }
 if ((Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object { !$_.Enabled })) { throw 'Active firewall required' }
 if ($ManifestHash -notmatch '^[0-9A-F]{64}$' -or (Get-FileHash "$Package\manifest.json").Hash -ne $ManifestHash) { throw 'Unknown release' }
-$files=Get-Content "$Package\manifest.json" -Raw | ConvertFrom-Json
+$manifest=[IO.File]::ReadAllBytes("$Package\manifest.json")
+if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($manifest)) -ne $ManifestHash) { throw 'Changed manifest' }
+$files=[Text.Encoding]::UTF8.GetString($manifest) | ConvertFrom-Json
 $reader=[Security.Principal.SecurityIdentifier]::new($ReaderSid)
 if (!$Fixture -and $reader.Value -notmatch '^S-1-5-21-') { throw 'Interactive user required' }
 if ($Fixture) {
@@ -97,7 +143,7 @@ Set-Access $base @() $null
 Write-Policy $marker @{prefix=$prefix;id=$id;servicesPreviouslyAbsent=$true;directoryPreviouslyAbsent=$true;rulesPreviouslyAbsent=$true}
 foreach ($role in 'Reader','Host','Enroll','Private','Vault','Reports','Challenges','Issuer') { [void](New-Item -ItemType Directory "$base\$role") }
 foreach ($entry in $files) {
-    if ($entry.path -notmatch '^(Host|Reader|Enroll)/[a-z0-9_.-]+\.(exe|json|dll)$') { throw 'Unexpected package member' }
+    if ($entry.path -match '\.\.' -or $entry.path -notmatch '^(Host|Reader|Enroll)/[a-z0-9_.-]+\.(exe|json|dll)$') { throw 'Unexpected package member' }
     $dst=Join-Path $base $entry.path
     [IO.File]::Copy((Join-Path $Package $entry.path),$dst,$false)
     if ((Get-FileHash $dst).Hash -ne $entry.hash) { throw 'Package mismatch' }
@@ -145,33 +191,32 @@ function Add-Block($label,$program,$fields) {
 }
 Add-Block Reader $readerExe @{}
 if ($Fixture) { Add-Block Fixture $exe @{} }
-else {
+# Install the same address/port filters against a documentation address in
+# the fixture. The extra all-traffic block remains active for that run.
+if ($grant.Addresses.Count -ne 1) { throw 'No route' }
+& {
     $ip=[Net.IPAddress]::Parse($grant.Addresses[0])
     if ($ip.AddressFamily -ne 'InterNetwork' -or $grant.Addresses.Count -ne 1) { throw 'Expected a single IPv4 endpoint' }
+    if (!$Fixture -and $ip -notin [Net.Dns]::GetHostAddresses('app.koofr.net')) { throw 'Address binding changed' }
     $octets=$ip.GetAddressBytes()
     if ($octets[3] -in 0,255) { throw 'Cannot represent endpoint complement' }
     $head=$octets[0..2] -join '.'
-    Add-Block Outside $exe @{RemoteAddress=@("0.0.0.1-$head.$($octets[3]-1)","$head.$($octets[3]+1)-255.255.255.254","::/0")}
+    Add-Block Outside $exe @{RemoteAddress=@("0.0.0.1-$head.$($octets[3]-1)","$head.$($octets[3]+1)-255.255.255.254","::/1","8000::/1")}
     Add-Block Ports $exe @{Protocol='TCP';RemotePort=@('1-442','444-65535')}
     Add-Block UDP $exe @{Protocol='UDP'}
     Add-Block Issuer $exe @{Service=$issuerName}
 }
 [void](New-Item -ItemType File "$base\initialize")
-[void](New-Item -ItemType File "$base\enabled")
-Start-Service $hostName
+# The one-shot key generator can stop before Start-Service observes Running.
+$setupService=Get-Service $hostName
+$setupService.Start()
 (Get-Service $hostName).WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30))
 if (!(Test-Path "$base\Private\public.der")) { throw 'Service key unavailable' }
 Move-Item -LiteralPath "$base\initialize" -Destination "$base\initialized"
 if (!$Fixture) {
     $ui=Start-Process -FilePath "$base\Enroll\InspectionEnroll.exe" -WorkingDirectory "$base\Enroll" -Wait -PassThru
     if ($ui.ExitCode -ne 0 -or !(Test-Path "$base\Vault\secret")) { throw 'Enrollment incomplete' }
+    [void](New-Item -ItemType File "$base\enabled")
     return
 }
-$rsa=[Security.Cryptography.RSA]::Create()
-try {
-    $n=0
-    $rsa.ImportSubjectPublicKeyInfo([IO.File]::ReadAllBytes("$base\Private\public.der"),[ref]$n)
-    $value=[Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
-    [IO.File]::WriteAllBytes("$base\Vault\secret",$rsa.Encrypt($value,[Security.Cryptography.RSAEncryptionPadding]::OaepSHA256))
-} finally { if($value){[Array]::Clear($value,0,$value.Length)}; $rsa.Dispose() }
-Write-Output 'Installed a single-use inspection pair. Launch the protected Reader as the approved user.'
+Complete-Fixture

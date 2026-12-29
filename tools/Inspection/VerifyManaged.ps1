@@ -42,6 +42,17 @@ try {
     Move-Item "$base\Issuer\$id.permit" "$base\Issuer\first.permit"
     Invoke-ReaderCheck 1
     if (Test-Path "$base\Private\$id") { throw 'Witness bypass' }
+    $original=[IO.File]::ReadAllBytes("$base\scope.json")
+    $policy=Get-Content "$base\scope.json" -Raw | ConvertFrom-Json
+    $policy.Until=[DateTimeOffset]::UtcNow.AddSeconds(-1).ToUnixTimeSeconds()
+    [IO.File]::WriteAllText("$base\scope.json",($policy|ConvertTo-Json))
+    Invoke-ReaderCheck 1
+    [IO.File]::WriteAllBytes("$base\scope.json",$original)
+    $image="$base\Reader\InspectionReader.dll"
+    $module=[IO.File]::ReadAllBytes($image)
+    [IO.File]::WriteAllBytes($image,[byte[]]($module + [byte]0))
+    Invoke-ReaderCheck 1
+    [IO.File]::WriteAllBytes($image,$module)
     & $script -Action Revoke
     Invoke-ReaderCheck 1
     Write-Output 'Consumed permit, rollback, unavailable permit and revocation rejected.'

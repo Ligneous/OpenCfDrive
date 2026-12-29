@@ -145,7 +145,15 @@ internal sealed class InspectionWindow : Form
         {
             ActiveControl=consent;
             file = Directory.EnumerateFiles(Scan.Reports,$"scan-{scope.Binding}-root-*.db").MaxBy(x => x);
-            if (file != null) await Page(0);
+            if (file != null)
+            {
+                await Page(0);
+                if (scope.WitnessSid != null)
+                {
+                    consent.Enabled=false;
+                    status.Text += "   •   Prior attempt retained. A new grant is required.";
+                }
+            }
             else status.Text="Review the enrolled folders before starting.";
             if (!capture) return;
             // Automated acceptance uses the independently issued scan grant directly.
@@ -195,7 +203,9 @@ internal sealed class InspectionWindow : Form
             pause.Enabled=cancel.Enabled=false;
             pause.Text="Pause";
             consent.Checked=false;
-            remote.Enabled=consent.Enabled=true;
+            remote.Enabled=consent.Enabled=scope.WitnessSid==null;
+            if (scope.WitnessSid!=null && Result!=0)
+                status.Text="Incomplete. Retain this report and request an independent review. Never reuse a spent permit.";
         }
         if (Result==0) await Page(0);
     }

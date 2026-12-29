@@ -68,6 +68,17 @@ internal static class Program
                 return 0;
             }
 #endif
+#if MANAGED
+            // Explicit, unattended consumption of a single operator-delegated
+            // test-account grant. The issuer and broker still validate every run.
+            if (args is ["--observe-approved"] && !scope.Fixture && scope.WitnessSid != null)
+            {
+                ApplicationConfiguration.Initialize();
+                using var once = new InspectionWindow(scope,true);
+                Application.Run(once);
+                return once.Result;
+            }
+#endif
             if (args.Length > 0 && args is not ["--capture"]) return 2;
             if (args.Length == 1)
             {

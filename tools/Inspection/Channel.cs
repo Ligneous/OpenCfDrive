@@ -25,7 +25,7 @@ internal sealed record Scope(string Binding, long Until, string Root, string Clo
             !Path.IsPathFullyQualified(s.Root) || s.Root != Path.GetFullPath(s.Root) || s.Root[1] != ':' ||
             s.Root.Length <= 3 || string.IsNullOrWhiteSpace(s.Cloud)) throw new UnauthorizedAccessException();
 #if MANAGED
-        if (!File.Exists(Path.Combine(Home,"enabled")) || s.Portable || s.Image != null || s.WitnessSid == null || s.WitnessSid == s.BrokerSid ||
+        if ((!File.Exists(Path.Combine(Home,"enabled")) && !(broker && !witness && File.Exists(Path.Combine(Home,"initialize")))) || s.Portable || s.Image != null || s.WitnessSid == null || s.WitnessSid == s.BrokerSid ||
             s.WitnessSid == s.ReaderSid || s.ReaderHash?.Length != 64 || s.BrokerHash?.Length != 64 ||
             s.GrantHash?.Length != 64 || s.Limit is < 1 or > 480 || s.VolumeId == null ||
             !string.Equals(Environment.ProcessPath, s.Executable(broker), StringComparison.OrdinalIgnoreCase) ||
