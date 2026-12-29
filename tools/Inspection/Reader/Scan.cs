@@ -34,6 +34,8 @@ internal static class Scan
         await pipe.ConnectAsync(10000, stop);
         if (!Scope.GetNamedPipeServerProcessId(pipe.SafePipeHandle, out uint pid) || pid == 0 ||
             (broker != null && pid != broker.Id)) throw new IOException();
+        if (!scope.Portable && pipe.GetAccessControl().GetOwner(typeof(SecurityIdentifier))?.Value != scope.BrokerSid)
+            throw new UnauthorizedAccessException();
         byte[] nonce = await Scope.Receive(pipe,stop);
         if (nonce.Length != 32) throw new IOException();
         await Scope.Send(pipe, [1, ..nonce], stop);

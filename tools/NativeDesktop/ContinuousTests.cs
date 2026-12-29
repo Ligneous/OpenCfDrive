@@ -9,6 +9,30 @@ namespace OpenCfDrive.Tests;
 public sealed class ContinuousTests : IDisposable
 {
     private readonly DirectoryInfo _lab = Directory.CreateTempSubdirectory("continuous-contract-");
+
+    [Fact]
+    public async Task BusySnapshotDropsPartialObservationsAndRechecksIdentity()
+    {
+        using var files = new ContinuousFiles(_lab.FullName, true);
+        string path = Path.Combine(files.Local, "editing.txt");
+        File.WriteAllText(path, "draft");
+        using (var blocked = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            await Assert.ThrowsAsync<OpenCfDrive.Core.Migration.LocalInventory.BusyFile>(
+                () => files.Snapshot(files.Local, default));
+        }
+        Task<Dictionary<string, ContinuousFiles.Node>> scan;
+        using (var blocked = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            scan = files.Snapshot(files.Local, default);
+            Assert.False(scan.IsCompleted);
+            blocked.Write("revised"u8);
+        }
+        var snapshot = await scan;
+        Assert.Equal("revised", File.ReadAllText(path));
+        Assert.Equal(7, snapshot["editing.txt"].Size);
+        Assert.Empty(Directory.GetFileSystemEntries(files.Remote));
+    }
     [Fact]
     public void AtomicSaveCorrelationRequiresAnUnambiguousSiblingName()
     {

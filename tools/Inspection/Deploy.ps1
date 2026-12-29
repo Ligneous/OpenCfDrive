@@ -55,9 +55,10 @@ try {
         $exe = "$base/$role/Inspection$role.exe"
         if ((Get-FileHash $exe).Hash -ne (Get-FileHash "$stage/$role/Inspection$role.exe").Hash) { throw 'Package mismatch' }
     }
-    foreach ($dir in 'Reports','Sample','Private') { [void](New-Item -Type Directory "$base/$dir") }
+    foreach ($dir in 'Reports','Sample','Private','Issuer') { [void](New-Item -Type Directory "$base/$dir") }
     Set-InspectionAcl "$base/Reports" @() $reader
     Set-InspectionAcl "$base/Private" @() $broker
+    Set-InspectionAcl "$base/Issuer" @($broker) $null
     Set-InspectionAcl "$base/Host" @($broker) $null
     Set-InspectionAcl "$base/Reader" @($reader) $null
     [IO.File]::WriteAllText("$base/Sample/example.txt",'abc')
@@ -73,6 +74,27 @@ try {
     }
     $server = Start-InspectionJob Host $broker
     $client = Start-InspectionJob Reader $reader '--exercise'
+    # The installer principal exclusively owns the issuance record. Never recreate
+    # a missing ticket after a timeout or grant the same ID a second nonce.
+    $ticket = "$base/Private/$id.used"
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while (!(Test-Path -LiteralPath $ticket) -or (Get-Item $ticket).Length -ne 32) {
+        if ($clock.Elapsed.TotalSeconds -gt 20) { throw 'No broker reservation' }
+        Start-Sleep -Milliseconds 100
+    }
+    if ((Get-Item $ticket).Attributes -band 1024) { throw 'Unsafe ticket' }
+    $inputFile = [IO.File]::Open($ticket,'Open','Read','ReadWrite')
+    try {
+        $challenge = [byte[]]::new(32)
+        $inputFile.ReadExactly($challenge,0,32)
+        if ($inputFile.ReadByte() -ne -1) { throw 'Invalid ticket' }
+    } finally { $inputFile.Dispose() }
+    $issue = [IO.File]::Open("$base/Issuer/$id.issuing",'CreateNew','Write','None')
+    try {
+        $issue.Write($challenge,0,32)
+        $issue.Flush($true)
+    } finally { $issue.Dispose() }
+    [IO.File]::Move("$base/Issuer/$id.issuing","$base/Issuer/$id.permit")
     Wait-InspectionJob $server 0
     Wait-InspectionJob $client 0
     if (!(Test-Path "$base/Private/$id.used") -or !(Test-Path "$base/Private/canary")) { throw 'Missing state' }
@@ -80,6 +102,13 @@ try {
     $client = Start-InspectionJob Reader $reader '--exercise'
     Wait-InspectionJob $server 1
     Wait-InspectionJob $client 1
+    # Roll back only the synthetic broker marker, retaining the original for comparison.
+    Move-Item -LiteralPath $ticket -Destination "$base/Issuer/original.used"
+    $server = Start-InspectionJob Host $broker
+    $client = Start-InspectionJob Reader $reader '--exercise'
+    Wait-InspectionJob $server 7
+    Wait-InspectionJob $client 1
+    if ((Get-FileHash $ticket).Hash -eq (Get-FileHash "$base/Issuer/original.used").Hash) { throw 'Reused challenge' }
     [void](New-Item -Type File "$base/revoked")
     Wait-InspectionJob (Start-InspectionJob Host $broker) 1
     Wait-InspectionJob (Start-InspectionJob Reader $reader '--exercise') 1

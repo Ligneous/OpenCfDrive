@@ -18,6 +18,7 @@ internal static class Program
             var stop = timer.Token;
             var acl = new PipeSecurity();
             acl.SetAccessRuleProtection(true, false);
+            acl.SetOwner(new SecurityIdentifier(s.BrokerSid));
             acl.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
                 PipeAccessRights.FullControl, AccessControlType.Deny));
             acl.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(s.BrokerSid),
@@ -41,18 +42,45 @@ internal static class Program
             // Installed grants are single-use, including a crash after consuming one.
             // Portable sessions have a separate sealed cumulative budget in the adapter.
             using var ticket = new FileStream(Path.Combine(state, s.Binding +
-                (s.Portable ? Convert.ToHexString(nonce) : "") + ".used"), FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                (s.Portable ? Convert.ToHexString(nonce) : "") + ".used"), FileMode.CreateNew, FileAccess.Write, FileShare.Read);
             ticket.Write(nonce);
             ticket.Flush(true);
+            if (!s.Portable)
+            {
+                // Independent issuer commits at most one fresh host nonce per grant.
+                // An old permit cannot serve a restarted or rolled-back host.
+                var permit = Path.Combine(Scope.Home, "Issuer", s.Binding + ".permit");
+                using var window = CancellationTokenSource.CreateLinkedTokenSource(stop);
+                window.CancelAfter(TimeSpan.FromSeconds(30));
+                while (!File.Exists(permit)) await Task.Delay(100, window.Token);
+                if (!File.ReadAllBytes(permit).SequenceEqual(nonce)) return 7;
+                s.Check(true);
+            }
             if (s.Image == null)
             {
                 if (s.Portable) return 3;
                 // Disposable installation exercise. No account or network transport.
                 var canary = ProtectedData.Protect(RandomNumberGenerator.GetBytes(32), null, DataProtectionScope.CurrentUser);
                 File.WriteAllBytes(Path.Combine(state, "canary"), canary);
-                await Scope.Send(pipe, JsonSerializer.SerializeToUtf8Bytes(
-                    new Member("example.txt", false, 3, 1, "900150983cd24fb0d6963f7d28e17f72", false)), stop);
-                await Scope.Send(pipe, JsonSerializer.SerializeToUtf8Bytes(new Receipt(s.Binding, 1, 0, 0)), stop);
+                const string digest = "900150983cd24fb0d6963f7d28e17f72";
+                int sent = 0;
+                async Task Emit(Member item)
+                {
+                    if (sent % 512 == 0) s.Check(true);
+                    await Scope.Send(pipe, JsonSerializer.SerializeToUtf8Bytes(item), stop);
+                    sent++;
+                }
+                await Emit(new Member("example.txt", false, 3, 1, digest, false));
+                await Emit(new Member("Folder", true, 0, 1, "", false));
+                await Emit(new Member("folder", true, 0, 1, "", false));
+                await Emit(new Member("Folder/file", false, 3, 1, digest, false));
+                await Emit(new Member("cafe\u0301", false, 3, 1, digest, false));
+                await Emit(new Member("caf\u00e9", false, 3, 1, digest, false));
+                await Emit(new Member("unknown", false, 0, 1, "", false));
+                for (int i = 0; i < 100000; i++)
+                    await Emit(new Member($"nested/{i/1024:D4}/{i:D8}", false, 64L<<20, 1, digest, false));
+                s.Check(true);
+                await Scope.Send(pipe, JsonSerializer.SerializeToUtf8Bytes(new Receipt(s.Binding, sent, 0, 0)), stop);
                 return 0;
             }
 

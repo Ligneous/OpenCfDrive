@@ -35,8 +35,12 @@ internal static class Program
             {
                 using var report = new Report(Scan.NewFile(scope.Binding), default, true);
                 Scan.Compare(scope, report, default).GetAwaiter().GetResult();
-                if (report.Page(1, "", 0).Rows.Count != 1) return 8;
+                if (report.Page(1, "", 0).Rows.Count != 1 ||
+                    report.Page(4, "nested", 99900).Rows.Count != 100 ||
+                    report.Page(6, "", 0).Rows.Count != 3 ||
+                    report.Page(5, "", 0).Rows.Count != 1) return 8;
                 foreach (var path in new[] { Scope.Policy, Path.Combine(Scope.Home,"Host","InspectionHost.exe"),
+                    Path.Combine(Scope.Home,"Issuer",scope.Binding+".permit"),
                     Path.Combine(Scope.Home,"Private",scope.Binding+".used") })
                 {
                     try { using var output = File.OpenWrite(path); return 9; }
@@ -53,6 +57,12 @@ internal static class Program
             }
 #endif
             if (args.Length > 0 && args is not ["--capture"]) return 2;
+            if (args.Length == 1)
+            {
+                if (!scope.Portable) return 2;
+                var permit = Path.Combine(Scope.Home, "Private", scope.Binding + ".capture");
+                File.Move(permit, permit + ".spent");
+            }
             ApplicationConfiguration.Initialize();
             using var window = new InspectionWindow(scope, args.Length == 1);
             Application.Run(window);
