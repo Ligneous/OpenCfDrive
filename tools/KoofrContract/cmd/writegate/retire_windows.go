@@ -27,7 +27,8 @@ type disposal struct {
 	Permit       disposalPermit
 	Sent         int64
 	Status       int
-	Unrecognized int `json:",omitempty"`
+	Unrecognized int    `json:",omitempty"`
+	Failure      string `json:",omitempty"`
 }
 
 // Designation must predate creation. Neither the normal sync request nor a
@@ -237,14 +238,17 @@ func (j *libraryJournal) retire(ctx context.Context, previous reservation.Extens
 		}
 		code, e := w.ConditionalRemove(ctx, condition)
 		if e != nil {
-			if code > 0 {
-				next = j.head
-				d := *next.Disposal
-				d.Unrecognized = code
-				next.Disposal = &d
-				if j.append(next) != nil {
-					return candidateDenied
-				}
+			next = j.head
+			d := *next.Disposal
+			d.Unrecognized = code
+			d.Failure = "unknown"
+			switch e.Error() {
+			case "remove-response", "remove-transport", "remove-body", "remove-headers", "remove-accounting":
+				d.Failure = e.Error()
+			}
+			next.Disposal = &d
+			if j.append(next) != nil {
+				return candidateDenied
 			}
 			return e
 		}

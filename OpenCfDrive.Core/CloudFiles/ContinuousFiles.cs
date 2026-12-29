@@ -81,6 +81,21 @@ internal sealed class ContinuousFiles : IDisposable
     internal async Task<Dictionary<string, Node>> Snapshot(string root, CancellationToken token,
         Func<string, LocalInventory.Stamp, bool>? approvedSave = null)
     {
+        // Retry only the read phase. Discard every partial observation and release
+        // handles before waiting. Never retry a mutation or reinterpret access denied.
+        for (int attempt = 0; ; attempt++)
+        {
+            try { return await SnapshotOnce(root, token, approvedSave); }
+            catch (LocalInventory.BusyFile) when (attempt < 3)
+            {
+                await Task.Delay(25 << attempt, token);
+            }
+        }
+    }
+
+    private async Task<Dictionary<string, Node>> SnapshotOnce(string root, CancellationToken token,
+        Func<string, LocalInventory.Stamp, bool>? approvedSave)
+    {
         var all = new Dictionary<string, Node>(StringComparer.OrdinalIgnoreCase);
         var forms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         long bytes = 0;
@@ -92,6 +107,7 @@ internal sealed class ContinuousFiles : IDisposable
                 : new LocalInventory(Path.Combine(root, path), expected);
             foreach (var entry in folder.Children(path, token))
             {
+                if (entry.Busy) throw new LocalInventory.BusyFile();
                 if (_admitted != null && root == Local && _admitted.Contains(entry.Path) &&
                     !(entry.Snapshot is { } ordinary && !entry.Directory && approvedSave?.Invoke(entry.Path, ordinary) == true))
                 {

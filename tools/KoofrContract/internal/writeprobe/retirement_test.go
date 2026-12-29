@@ -63,6 +63,19 @@ func TestRetirementReceipt(t *testing.T) {
 	}
 }
 
+func TestTruncatedAcknowledgementIsNotAReceipt(t *testing.T) {
+	m := Member{Path: "test.txt", Size: 7, Modified: 1700000000123, MD5: strings.Repeat("b", 32), SHA256: strings.Repeat("1", 64)}
+	charges := 0
+	c := Config{Reserve: func(int64) error { return nil }, Record: func(int64) error { charges++; return nil }}
+	w := Workspace{base: "/api/v2/mounts/test/files/", p: probe{Config: c, origin: "https://example.invalid", transport: libraryTransport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 409, Body: io.NopCloser(strings.NewReader("")), ContentLength: 5}, nil
+	})}}
+	status, err := w.ConditionalRemove(context.Background(), m)
+	if charges != 1 || status != 409 || err == nil || err.Error() != "remove-body" {
+		t.Fatal("truncated receipt lost its status or was classified as refusal")
+	}
+}
+
 func TestTrashHistory(t *testing.T) {
 	var rows []object
 	parse := func(stamp int64) object {

@@ -16,7 +16,11 @@ internal sealed class LocalInventory : IDisposable
     private readonly string _path;
     private readonly Stamp _start;
     internal readonly record struct Stamp(uint Volume, ulong Id, long Size, long WriteTime, long Created);
-    internal sealed record Item(string Path, bool Directory, long? Size, Stamp? Snapshot);
+    internal sealed record Item(string Path, bool Directory, long? Size, Stamp? Snapshot)
+    {
+        internal bool Busy { get; init; }
+    }
+    internal sealed class BusyFile : IOException { }
 
     public LocalInventory(string path, Stamp? expected) : this(path, expected, null) { }
 
@@ -75,6 +79,7 @@ internal sealed class LocalInventory : IDisposable
         var path = relative.Length == 0 ? entry.Name : relative + "/" + entry.Name;
         var directory = entry is DirectoryInfo;
         Stamp? snapshot = null;
+        bool busy = false;
         if (Safe(entry.Attributes) && MigrationPreflight.ValidName(entry.Name))
         {
             try
@@ -84,10 +89,11 @@ internal sealed class LocalInventory : IDisposable
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
+                busy = e is BusyFile;
                 // Preserve the name as unknown. Inaccessibility is never absence.
             }
         }
-        return new Item(path, directory, directory ? null : snapshot?.Size ?? (entry as FileInfo)?.Length, snapshot);
+        return new Item(path, directory, directory ? null : snapshot?.Size ?? (entry as FileInfo)?.Length, snapshot) { Busy = busy };
     }
 
     public static bool Current(string root, Item file)
@@ -110,6 +116,7 @@ internal sealed class LocalInventory : IDisposable
         // ReOpenFile rejects OPEN_NO_RECALL. The initial open uses it and rejects
         // every offline or reparse object before this same-object reopen.
         using var handle = ReOpenFile(metadata, 0x80000000u, FileShare.Read, OpenReparsePoint);
+        if (handle.IsInvalid && Marshal.GetLastPInvokeError() is 32 or 33) throw new BusyFile();
         if (handle.IsInvalid || Inspect(handle, false) != file.Snapshot)
             throw new IOException("File changed.");
         using var digest = IncrementalHash.CreateHash(new HashAlgorithmName(algorithm.ToUpperInvariant()));
@@ -158,7 +165,9 @@ internal sealed class LocalInventory : IDisposable
             directory ? FileShare.ReadWrite : FileShare.Read, IntPtr.Zero, FileMode.Open,
             OpenReparsePoint | OpenNoRecall | BackupSemantics, IntPtr.Zero);
         if (!handle.IsInvalid) return handle;
+        int error = Marshal.GetLastPInvokeError();
         handle.Dispose();
+        if (error is 32 or 33) throw new BusyFile();
         throw new IOException("Cannot open safely.");
     }
 
@@ -224,11 +233,11 @@ internal sealed class LocalInventory : IDisposable
         public uint Volume, SizeHigh, SizeLow, Links, IdHigh, IdLow;
     }
 
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     private static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share,
         IntPtr security, FileMode creation, uint flags, IntPtr template);
 
-    [DllImport("kernel32.dll")]
+    [DllImport("kernel32.dll", SetLastError = true)]
     private static extern SafeFileHandle ReOpenFile(SafeFileHandle original, uint access, FileShare share, uint flags);
 
     [DllImport("kernel32.dll")]

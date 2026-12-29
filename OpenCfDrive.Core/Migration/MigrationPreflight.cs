@@ -6,25 +6,16 @@ using OpenCfDrive.Core.Models;
 namespace OpenCfDrive.Core.Migration;
 
 /// <summary>Compare observed metadata and stable local bytes. No synchronization or adoption.</summary>
-public static class MigrationPreflight
+public static partial class MigrationPreflight
 {
     internal const int DirectoryLimit = 100_000;
     private const int MaxDepth = 128;
-    private static readonly char[] Invalid = Path.GetInvalidFileNameChars();
+
     private sealed record Folder(string Path, LocalInventory.Stamp? Local, bool Remote, int Depth, bool Observe = false);
     private sealed class Group
     {
         public List<LocalInventory.Item> Local { get; } = [];
         public List<CloudItem> Remote { get; } = [];
-    }
-
-    internal static bool ValidName(string name)
-    {
-        if (name.Length is 0 or > 255 || name[^1] is '.' or ' ' || name.IndexOfAny(Invalid) >= 0)
-            return false;
-        var stem = name.Split('.', 2)[0].TrimEnd(' ').ToUpperInvariant();
-        return stem is not ("CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$") &&
-            !(stem.Length == 4 && stem[..3] is "COM" or "LPT" && "123456789¹²³".Contains(stem[3]));
     }
 
     public static Task<PreflightReport> ScanAsync(string localRoot, IRemoteInventory remote,
