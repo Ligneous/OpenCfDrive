@@ -82,7 +82,12 @@ func observeOnly(dir string, image, parent pin, prior reservation.Extension, m *
 	defer cancel()
 	cfg := prior.Candidate
 	cfg.Retired = slices.Clone(j.head.Retired)
-	w, e := probe.ConnectLibrary(ctx, cfg, prior.Empty, since, true, &probe.LibraryPool{})
+	var w *probe.Workspace
+	if observationVerb == "metadata" {
+		w, e = probe.ConnectInspection(ctx, cfg, prior.Empty, a.Folder)
+	} else {
+		w, e = probe.ConnectLibrary(ctx, cfg, prior.Empty, since, true, &probe.LibraryPool{})
+	}
 	if e != nil {
 		return candidateDenied
 	}
