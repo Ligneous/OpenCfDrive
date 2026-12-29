@@ -1,3 +1,4 @@
+#if !MANAGED
 using System.Diagnostics;
 using System.IO.Pipes;
 using System.Security.AccessControl;
@@ -124,3 +125,4 @@ internal static class Program
         catch { return 1; }
     }
 }
+#endif

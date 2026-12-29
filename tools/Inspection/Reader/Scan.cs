@@ -24,18 +24,27 @@ internal static class Scan
         else report.Scan(scope);
         scope.Check(false);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-        timeout.CancelAfter(TimeSpan.FromMinutes(4));
+        timeout.CancelAfter(TimeSpan.FromMinutes(scope.WitnessSid != null ? 20 : 4));
         var stop = timeout.Token;
+#if MANAGED
+        Peer.AllowQuery(scope.BrokerSid);
+        using var control = new System.ServiceProcess.ServiceController("OCFDInspection29");
+        control.Start();
+#endif
         using var broker = scope.Portable ? Process.Start(new ProcessStartInfo(
             Path.Combine(Scope.Home,"Host","InspectionHost.exe"), Environment.ProcessId.ToString())
             { CreateNoWindow = true, UseShellExecute = false }) : null;
         using var pipe = new NamedPipeClientStream(".", scope.Pipe, PipeDirection.InOut, PipeOptions.Asynchronous,
             TokenImpersonationLevel.Identification);
         await pipe.ConnectAsync(10000, stop);
+        long connected = DateTime.UtcNow.ToFileTimeUtc();
         if (!Scope.GetNamedPipeServerProcessId(pipe.SafePipeHandle, out uint pid) || pid == 0 ||
             (broker != null && pid != broker.Id)) throw new IOException();
         if (!scope.Portable && pipe.GetAccessControl().GetOwner(typeof(SecurityIdentifier))?.Value != scope.BrokerSid)
             throw new UnauthorizedAccessException();
+#if MANAGED
+        using var host = Peer.Verify(scope,pid,true,connected);
+#endif
         byte[] nonce = await Scope.Receive(pipe,stop);
         if (nonce.Length != 32) throw new IOException();
         await Scope.Send(pipe, [1, ..nonce], stop);
@@ -48,7 +57,8 @@ internal static class Scan
             {
                 var receipt = doc.Deserialize<Receipt>()!;
                 if (receipt.Binding != scope.Binding || receipt.Count != count || receipt.Requests < 0 || nested && parents != 1 ||
-                    scope.Image != null && (receipt.Requests == 0 || receipt.Remaining < 500)) throw new IOException();
+                    (scope.Image != null || scope.WitnessSid != null) && (receipt.Requests == 0 || receipt.Remaining < 500) ||
+                    scope.WitnessSid != null && receipt.Requests > scope.Limit) throw new IOException();
                 scope.Check(false);
                 report.Compare(receipt);
                 return;

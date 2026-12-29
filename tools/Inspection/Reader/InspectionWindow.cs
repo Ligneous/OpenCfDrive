@@ -90,7 +90,9 @@ internal sealed class InspectionWindow : Form
         layout.Controls.Add(local);
         layout.Controls.Add(Bar(browse,remote,consent,start,pause,cancel));
         var until = DateTimeOffset.FromUnixTimeSeconds(scope.Until);
-        layout.Controls.Add(new Label { AutoSize = true, Text=$"{(scope.Portable ? "Test account" : "Managed inspection")}    •    Ends {until.UtcDateTime:u}    •    Incomplete coverage. Never infer deletion.",
+        string mode = scope.Portable ? "Portable lab • test account • shared user" :
+            $"Managed • {(scope.Fixture ? "synthetic" : "test account")} • broker SID • one permit ≤ {scope.Limit} requests";
+        layout.Controls.Add(new Label { AutoSize = true, Text=$"{mode}    •    Ends {until.UtcDateTime:u}    •    Production A blocked",
             ForeColor=Color.FromArgb(136,79,6), Padding=new(0,4,0,5) });
         status.MinimumSize = new Size(0,32);
         layout.Controls.Add(status);
@@ -101,7 +103,7 @@ internal sealed class InspectionWindow : Form
         var next=ActionButton("Next");
         layout.Controls.Add(Bar(search,filter,find,prev,position,next,export));
         layout.Controls.Add(grid);
-        layout.Controls.Add(new Label { Text="Matches compare size and MD5 at observation time. Online, unsafe and unavailable items stay unverified.",
+        layout.Controls.Add(new Label { Text="Observed size and MD5 only. Incomplete coverage cannot prove deletion. Online and unsafe files remain unverified.",
             AutoSize=true, Padding=new(0,9,0,0) });
         grid.RowTemplate.Height = Font.Height + 13;
         grid.DefaultCellStyle.SelectionBackColor = Color.FromArgb(14,103,109);
@@ -143,7 +145,15 @@ internal sealed class InspectionWindow : Form
         {
             ActiveControl=consent;
             file = Directory.EnumerateFiles(Scan.Reports,$"scan-{scope.Binding}-root-*.db").MaxBy(x => x);
-            if (file != null) await Page(0);
+            if (file != null)
+            {
+                await Page(0);
+                if (scope.WitnessSid != null)
+                {
+                    consent.Enabled=false;
+                    status.Text += "   •   Prior attempt retained. A new grant is required.";
+                }
+            }
             else status.Text="Review the enrolled folders before starting.";
             if (!capture) return;
             // Automated acceptance uses the independently issued scan grant directly.
@@ -193,7 +203,9 @@ internal sealed class InspectionWindow : Form
             pause.Enabled=cancel.Enabled=false;
             pause.Text="Pause";
             consent.Checked=false;
-            remote.Enabled=consent.Enabled=true;
+            remote.Enabled=consent.Enabled=scope.WitnessSid==null;
+            if (scope.WitnessSid!=null && Result!=0)
+                status.Text="Incomplete. Retain this report and request an independent review. Never reuse a spent permit.";
         }
         if (Result==0) await Page(0);
     }

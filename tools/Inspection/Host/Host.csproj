@@ -7,8 +7,11 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWindowsForms>true</UseWindowsForms>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <DefineConstants Condition="'$(ManagedInspection)'=='true'">$(DefineConstants);MANAGED</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../Channel.cs" Link="Channel.cs" />
+    <PackageReference Condition="'$(ManagedInspection)'=='true'" Include="System.ServiceProcess.ServiceController" Version="10.0.0" />
+    <Compile Condition="'$(ManagedInspection)'=='true'" Include="../Peer.cs" Link="Peer.cs" />
   </ItemGroup>
 </Project>
