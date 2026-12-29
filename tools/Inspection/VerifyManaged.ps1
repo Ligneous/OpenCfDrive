@@ -1,0 +1,59 @@
+$ErrorActionPreference='Stop'
+$PSNativeCommandUseErrorActionPreference=$true
+if ($env:LAB_RUNNER -ne 'github-hosted' -or $env:GITHUB_ACTIONS -ne 'true' -or $env:GITHUB_EVENT_NAME -ne 'pull_request') {
+    throw 'Disposable Windows only'
+}
+$package=Join-Path $env:RUNNER_TEMP ([Guid]::NewGuid().ToString('N'))
+$base=Join-Path $env:ProgramFiles 'OpenCfDrive.Inspection29'
+if (Test-Path $base) { throw 'Existing installation' }
+$task="Reader-$([guid]::NewGuid())"
+$script="$PSScriptRoot/Manage.ps1"
+$hash=& "$PSScriptRoot/Package.ps1" -Destination $package -TestProbes
+function Invoke-ReaderCheck($expected) {
+    $before=(Get-ScheduledTaskInfo $task).LastRunTime
+    Start-ScheduledTask $task
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        Start-Sleep -Milliseconds 300
+        $info=Get-ScheduledTaskInfo $task
+        if ($watch.Elapsed.TotalSeconds -gt 45) { throw 'Reader did not exit' }
+    } while ((Get-ScheduledTask $task).State -in 'Queued','Running' -or $info.LastRunTime -eq $before)
+    if ($info.LastTaskResult -ne $expected) { throw "Reader exit $($info.LastTaskResult) expected $expected" }
+    foreach ($name in 'OCFDInspection29','OCFDInspectionIssuer29') {
+        (Get-Service $name).WaitForStatus('Stopped',[TimeSpan]::FromSeconds(20))
+    }
+}
+try {
+    & $script -Action Install -Package $package -ManifestHash $hash -Fixture -ReaderSid S-1-5-19
+    $id=(Get-Content "$base\scope.json" -Raw|ConvertFrom-Json).Binding
+    $action=New-ScheduledTaskAction -Execute "$base\Reader\InspectionReader.exe" -Argument '--exercise'
+    $principal=New-ScheduledTaskPrincipal -UserId S-1-5-19 -LogonType ServiceAccount
+    [void](Register-ScheduledTask -TaskName $task -Action $action -Principal $principal)
+    Invoke-ReaderCheck 0
+    $count=@(Get-ChildItem "$base\Private\$id" -Filter '*.received').Count
+    if ($count -ne 14) { throw 'Wrong receipt count' }
+    Write-Output 'Virtual accounts, protected secret, mutually identified IPC and metadata receipt verified.'
+    Invoke-ReaderCheck 1
+    Move-Item "$base\Challenges\$id.used" "$base\Issuer\first.used"
+    Move-Item "$base\Private\$id" "$base\Issuer\first.audit"
+    Invoke-ReaderCheck 1
+    if (Test-Path "$base\Private\$id") { throw 'Restored broker dispatched requests' }
+    Move-Item "$base\Challenges\$id.used" "$base\Issuer\second.used"
+    Move-Item "$base\Issuer\$id.permit" "$base\Issuer\first.permit"
+    Invoke-ReaderCheck 1
+    if (Test-Path "$base\Private\$id") { throw 'Witness bypass' }
+    & $script -Action Revoke
+    Invoke-ReaderCheck 1
+    Write-Output 'Consumed permit, rollback, unavailable permit and revocation rejected.'
+}
+catch {
+    Get-Service -Name OCFDInspection* -ErrorAction SilentlyContinue | Select-Object Name,Status
+    Get-ChildItem $base -Recurse -File -ErrorAction SilentlyContinue | Group-Object Extension | Select-Object Name,Count
+    Get-Content "$base\Reports\failure.txt" -ErrorAction SilentlyContinue
+    throw
+}
+finally {
+    if (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName $task -Confirm:$false }
+    if (Test-Path "$base\installed.json") { & $script -Action Remove }
+    if ((Test-Path $base) -or (Get-Service OCFDInspection* -ErrorAction SilentlyContinue)) { throw 'Installation cleanup incomplete' }
+}

@@ -8,9 +8,12 @@
     <UseWindowsForms>true</UseWindowsForms>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <DefineConstants Condition="'$(DeploymentCheck)'=='true'">$(DefineConstants);DEPLOYMENT_CHECK</DefineConstants>
+    <DefineConstants Condition="'$(ManagedInspection)'=='true'">$(DefineConstants);MANAGED</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../Channel.cs" Link="Channel.cs" />
+    <Compile Condition="'$(ManagedInspection)'=='true'" Include="../Peer.cs" Link="Peer.cs" />
+    <PackageReference Condition="'$(ManagedInspection)'=='true'" Include="System.ServiceProcess.ServiceController" Version="10.0.0" />
     <Compile Include="../../../OpenCfDrive.Core/Migration/LocalInventory.cs" Link="LocalInventory.cs" />
     <Compile Include="../../../OpenCfDrive.Core/Migration/SafeName.cs" Link="SafeName.cs" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.15" />

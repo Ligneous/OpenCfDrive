@@ -13,11 +13,13 @@ internal static class Program
     {
         try
         {
+#if !MANAGED
             if (args is ["--scale", "100000" or "1000000"])
             {
                 Scan.Scale(int.Parse(args[1]));
                 return 0;
             }
+#endif
             var scope = Scope.Load(false);
             if (!scope.Portable)
             {
@@ -35,18 +37,28 @@ internal static class Program
             {
                 using var report = new Report(Scan.NewFile(scope.Binding), default, true);
                 Scan.Compare(scope, report, default).GetAwaiter().GetResult();
-                if (report.Page(1, "", 0).Rows.Count != 1 ||
+                if (scope.WitnessSid != null)
+                {
+                    if (!scope.Fixture || report.Page(1,"",0).Rows.Count != 1 ||
+                        report.Page(4,"large",0).Rows.Count != 1) return 8;
+                    foreach (var name in new[]{"Vault/grant.json","Vault/secret","Issuer/"+scope.Binding+".permit"})
+                    {
+                        try { File.ReadAllBytes(Path.Combine(Scope.Home,name)); return 13; }
+                        catch (UnauthorizedAccessException) { }
+                    }
+                }
+                else if (report.Page(1, "", 0).Rows.Count != 1 ||
                     report.Page(4, "nested", 99900).Rows.Count != 100 ||
                     report.Page(6, "", 0).Rows.Count != 3 ||
                     report.Page(5, "", 0).Rows.Count != 1) return 8;
                 foreach (var path in new[] { Scope.Policy, Path.Combine(Scope.Home,"Host","InspectionHost.exe"),
                     Path.Combine(Scope.Home,"Issuer",scope.Binding+".permit"),
-                    Path.Combine(Scope.Home,"Private",scope.Binding+".used") })
+                    Path.Combine(Scope.Home,scope.WitnessSid == null ? "Private" : "Challenges",scope.Binding+".used") })
                 {
                     try { using var output = File.OpenWrite(path); return 9; }
                     catch (UnauthorizedAccessException) { }
                 }
-                try { File.ReadAllBytes(Path.Combine(Scope.Home,"Private","canary")); return 10; }
+                try { File.ReadAllBytes(Path.Combine(Scope.Home,scope.WitnessSid == null ? "Private" : "Challenges",scope.Binding+".used")); return 10; }
                 catch (UnauthorizedAccessException) { }
                 try { Process.Start(new ProcessStartInfo("whoami.exe") {UseShellExecute=false}); return 11; }
                 catch (System.ComponentModel.Win32Exception e) when (e.NativeErrorCode is 5 or 367 or 1260) { }
