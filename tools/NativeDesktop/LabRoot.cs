@@ -872,19 +872,28 @@ internal sealed class LabRoot(SqliteMetadataStore store, NativeSample catalog)
         return $"Partial • {ranges[1]} of {_expected.Length} bytes";
     }
 
-    internal async Task<string> Recall(CancellationToken token)
+    internal async Task<string> Recall(CancellationToken token, bool cached = false)
     {
         var path = Path.Combine(_root, Original);
         var expected = _expected;
         var source = _revision ?? catalog.Backend;
+        // The explicit cold-recall diagnostic must exercise the full upstream
+        // fetch even if a previous version check has already warmed this pin.
+        if (!cached) source.EvictVerified(Original);
+        var hits = source.BytesFromCache;
         var count = source.BytesReceived;
         var released = await Release(token);
         if (!released.StartsWith("Released", StringComparison.Ordinal)) return released;
         var restored = await Task.Run(() => File.ReadAllBytes(path));
         await _reader!.Capture().WaitForIdle(token);
         Verify();
-        Require(restored.SequenceEqual(expected) && !_cloud.QueryState(path).Partial &&
-            source.BytesReceived - count == expected.Length);
+        Require(restored.SequenceEqual(expected) && !_cloud.QueryState(path).Partial);
+        if (cached)
+        {
+            Require(source.BytesReceived == count && source.BytesFromCache - hits == expected.Length);
+            return $"Cached • Verified {expected.Length:N0} bytes via CFAPI";
+        }
+        Require(source.BytesReceived - count == expected.Length && source.BytesFromCache == hits);
         return $"Restored • Verified {expected.Length:N0} bytes via CFAPI";
     }
 

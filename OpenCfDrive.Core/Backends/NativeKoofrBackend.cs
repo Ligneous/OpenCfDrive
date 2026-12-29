@@ -28,6 +28,11 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
     private CachedFile? Lookup(string path, NativeMember pin) =>
         _verified.Find(f => f.Path == path && f.Pin == pin);
 
+    internal void EvictVerified(string path)
+    {
+        lock (_leases) _verified.RemoveAll(f => f.Path == path);
+    }
+
     private void Remember(string path, NativeMember pin, byte[] bytes)
     {
         _verified.RemoveAll(f => f.Path == path);

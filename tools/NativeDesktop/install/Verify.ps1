@@ -61,6 +61,7 @@ try {
     Assert-LabMessage scan 'Matched 3'
     Assert-LabMessage approve 'Verified 3'
     Assert-LabMessage recall Restored
+    Assert-LabMessage cached-recall Cached
     Assert-LabMessage free-samples 'Released 2'
     if ([IO.File]::ReadAllText("$work/LabLocal/original") -cne ('x' * 65536) -or
         [IO.File]::ReadAllText("$work/LabLocal/résumé.txt") -cne 'example') { throw 'Failed to recall both samples' }
