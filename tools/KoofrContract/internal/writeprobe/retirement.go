@@ -126,12 +126,15 @@ func (w *Workspace) ConditionalRemove(ctx context.Context, m Member) (int, error
 	}
 	defer res.Body.Close()
 	body, e := io.ReadAll(io.LimitReader(res.Body, 16384))
-	if w.p.Record(int64(len(body))) != nil || e != nil || ctx.Err() != nil || len(body) >= 16384 || res.Uncompressed || len(res.Trailer) > 0 || res.ContentLength >= 0 && res.ContentLength != int64(len(body)) {
-		return 0, invalid
+	if w.p.Record(int64(len(body))) != nil {
+		return res.StatusCode, errors.New("remove-accounting")
+	}
+	if e != nil || ctx.Err() != nil || len(body) >= 16384 || res.Uncompressed || len(res.Trailer) > 0 || res.ContentLength >= 0 && res.ContentLength != int64(len(body)) {
+		return res.StatusCode, errors.New("remove-body")
 	}
 	for _, name := range []string{"Content-Encoding", "Content-Range", "Location", "Link", "Trailer"} {
 		if len(res.Header.Values(name)) > 0 {
-			return 0, invalid
+			return res.StatusCode, errors.New("remove-headers")
 		}
 	}
 	switch res.StatusCode {

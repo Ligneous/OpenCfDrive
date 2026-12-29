@@ -125,6 +125,12 @@ func readPins() (pin, error) {
 }
 
 func run(cmd string) error {
+	if observationBuild {
+		if cmd != observationVerb || os.Getenv("CI") != "" || os.Getenv("GITHUB_ACTIONS") != "" {
+			return candidateDenied
+		}
+		return session("library24")
+	}
 	if sessionCommand(cmd) && os.Getenv("CI") == "" && os.Getenv("GITHUB_ACTIONS") == "" {
 		if cmd == "stream24" {
 			return streamLibrary24()
@@ -384,7 +390,7 @@ func main() {
 	}
 	if err := run(os.Args[1]); err != nil {
 		// Only the observer's closed diagnostic vocabulary may be printed.
-		if !errors.Is(err, candidateDenied) {
+		if !observationBuild && !errors.Is(err, candidateDenied) {
 			fmt.Println("stopped; reconcile before any further request", err.Error())
 		} else {
 			fmt.Println("stopped; reconcile before any further request")

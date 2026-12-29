@@ -133,6 +133,9 @@ func Observe(ctx context.Context, c Config, account [32]byte, mount string, coun
 }
 
 func (p probe) get(ctx context.Context, label, target string, content bool) ([]byte, error) {
+	if metadataOnly && (content || !strings.HasPrefix(target, "/api/")) {
+		return nil, invalid
+	}
 	req, err := http.NewRequestWithContext(ctx, "GET", p.origin+target, nil)
 	if err != nil || req.URL.RequestURI() != target || req.URL.Scheme != "https" || ctx.Err() != nil {
 		return nil, invalid

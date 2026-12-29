@@ -27,6 +27,23 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  inspection:
+    name: Metadata inspection deployment
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - shell: pwsh
+        env:
+          LAB_RUNNER: ${{ runner.environment }}
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+        run: ./tools/Inspection/Deploy.ps1
   native-boundary:
     name: Native restricted IPC and protected storage
     if: github.event_name == 'pull_request'
@@ -160,6 +177,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -mod=readonly -count=1 -tags writelab ./cmd/writegate ./internal/reservation ./internal/writeprobe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $metadata = Join-Path $env:RUNNER_TEMP 'inspection-metadata.exe'
+          go build -mod=readonly -tags writelab,metadata28 -o $metadata ./cmd/writegate
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $symbols = go tool nm $metadata
+          if ($LASTEXITCODE -ne 0 -or !($symbols -match 'main.observeOnly') -or
+              ($symbols -match 'main\.serveLibrary|writeprobe.*Workspace.*\.(ConditionalRemove|Send|Read)$')) {
+              throw 'Unexpected inspection dispatch surface'
+          }
           dotnet run --project ../WriteSchedule -p:AdoptionLab=true -- --check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet run --project ../MetadataVault -- --check

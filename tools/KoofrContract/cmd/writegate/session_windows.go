@@ -280,7 +280,7 @@ func session(cmd string) error {
 	c.Reserve = meter.reserve
 	c.Record = meter.record
 	runner := reservation.Extension{Initial: reservation.Initial{Directory: filepath.Join(dir, "initial"), Build: old.Image, Binding: grant.Enrollment, Candidate: c, Empty: old.Empty}, Image: image.Image, Policy: image.Policy, Traffic: meter.parent}
-	if cmd == "extend22" {
+	if !observationBuild && cmd == "extend22" {
 		v, _ := json.Marshal(grant)
 		sealed, e := seal(v)
 		if e != nil || create(addition, sealed) != nil || os.Mkdir(slots, 0700) != nil || runner.Initialize() != nil {
@@ -344,7 +344,7 @@ func session(cmd string) error {
 			Grant, Image, Policy, Hold, Usage [32]byte
 			Count                             int
 		}
-		if cmd == "review22" {
+		if !observationBuild && cmd == "review22" {
 			head, err := runner.PendingHead()
 			if err != nil || meter.pending != 16384 {
 				return candidateDenied
@@ -372,6 +372,9 @@ func session(cmd string) error {
 			return candidateDenied
 		}
 		runner.Review = review.Hold
+	}
+	if observationBuild {
+		return observeOnly(dir, image, parent, runner, &meter)
 	}
 	if offline {
 		return meter.chargeMissingRead(dir, image, reviewer, runner.TerminalReceipt)
