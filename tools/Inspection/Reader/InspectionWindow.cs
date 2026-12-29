@@ -89,11 +89,17 @@ internal sealed class InspectionWindow : Form
         };
         layout.Controls.Add(local);
         layout.Controls.Add(Bar(browse,remote,consent,start,pause,cancel));
+#if OFFLINE_INSPECTION
+        layout.Controls.Add(new Label { AutoSize = true,
+            Text="Offline mixed library    /    Synthetic metadata only    /    No account or network access",
+            ForeColor=Color.FromArgb(136,79,6), Padding=new(0,4,0,5) });
+#else
         var until = DateTimeOffset.FromUnixTimeSeconds(scope.Until);
         string mode = scope.Portable ? "Portable lab • test account • shared user" :
             $"Managed • {(scope.Fixture ? "synthetic" : "test account")} • broker SID • one permit ≤ {scope.Limit} requests";
         layout.Controls.Add(new Label { AutoSize = true, Text=$"{mode}    •    Ends {until.UtcDateTime:u}    •    Production A blocked",
             ForeColor=Color.FromArgb(136,79,6), Padding=new(0,4,0,5) });
+#endif
         status.MinimumSize = new Size(0,32);
         layout.Controls.Add(status);
         filter.Items.AddRange(Report.States);

@@ -47,6 +47,8 @@ jobs:
           ./tools/Inspection/VerifyManaged.ps1
           ./tools/Inspection/Deploy.ps1
           dotnet run -c Release --project tools/Inspection/TraversalCheck
+          dotnet build -c Release tools/Inspection/Host -p:OfflineInspection=true
+          dotnet build -c Release tools/Inspection/Reader -p:OfflineInspection=true
   native-boundary:
     name: Native restricted IPC and protected storage
     if: github.event_name == 'pull_request'

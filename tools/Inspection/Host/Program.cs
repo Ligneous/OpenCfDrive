@@ -57,6 +57,26 @@ internal static class Program
                 if (!File.ReadAllBytes(permit).SequenceEqual(nonce)) return 7;
                 s.Check(true);
             }
+#if OFFLINE_INSPECTION
+            // A local manifest only. Neither an adapter image nor a network
+            // transport is compiled into this target.
+            int sent = 0;
+            var sample = Path.Combine(Scope.Home, "inventory.jsonl");
+            if ((File.GetAttributes(sample) & FileAttributes.ReparsePoint) != 0) return 3;
+            using var input = File.OpenRead(sample);
+            if (input.Length > 8 << 20) return 3;
+            using var reader = new StreamReader(input);
+            while (await reader.ReadLineAsync(stop) is { } line)
+            {
+                if (++sent > 20000 || line.Length > 16384) return 3;
+                if (sent % 256 == 0) s.Check(true);
+                var item = JsonSerializer.Deserialize<Member>(line) ?? throw new InvalidDataException();
+                await Scope.Send(pipe, JsonSerializer.SerializeToUtf8Bytes(item), stop);
+            }
+            s.Check(true);
+            await Scope.Send(pipe, JsonSerializer.SerializeToUtf8Bytes(new Receipt(s.Binding, sent, 0, 0)), stop);
+            return 0;
+#else
             if (s.Image == null)
             {
                 if (s.Portable) return 3;
@@ -121,6 +141,7 @@ internal static class Program
                 last.Count != count || last.Requests <= 0 || last.Remaining < 500) return 6;
             await Scope.Send(pipe, JsonSerializer.SerializeToUtf8Bytes(last), stop);
             return 0;
+#endif
         }
         catch { return 1; }
     }
