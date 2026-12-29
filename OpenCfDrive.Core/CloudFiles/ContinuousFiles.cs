@@ -62,8 +62,11 @@ internal sealed class ContinuousFiles : IDisposable
         catch { Dispose(); throw; }
     }
 
+    internal (int Slots, long Bytes)? Headroom { get; private set; }
+
     internal void Check(int reserveEntries = 0, long reserveBytes = 0)
     {
+        Headroom = null;
         for (int i = 0; i < _handles.Count; i++)
             if (i == 0 && _admitted != null) _admitted.InspectRoot(Local, _handles[i]);
             else LocalInventory.Inspect(_handles[i], true);
@@ -78,6 +81,7 @@ internal sealed class ContinuousFiles : IDisposable
             if (++count > 4096 || (retained = checked(retained + file.Size.Value)) > 512 * MiB)
                 throw new RetentionLimit();
         }
+        Headroom = (4096 - count, 512 * MiB - retained);
     }
 
     internal async Task<Dictionary<string, Node>> Snapshot(string root, CancellationToken token,

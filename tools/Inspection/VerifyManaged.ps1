@@ -6,10 +6,19 @@ if ($env:LAB_RUNNER -ne 'github-hosted' -or $env:GITHUB_ACTIONS -ne 'true' -or $
 $package=Join-Path $env:RUNNER_TEMP ([Guid]::NewGuid().ToString('N'))
 $base=Join-Path $env:ProgramFiles 'OpenCfDrive.Inspection29'
 if (Test-Path $base) { throw 'Existing installation' }
-$task="Reader-$([guid]::NewGuid())"
 $script="$PSScriptRoot/Manage.ps1"
 $hash=& "$PSScriptRoot/Package.ps1" -Destination $package -TestProbes
 function Invoke-ReaderCheck($expected) {
+    # LastRunTime can repeat for two fast denials in the same second.
+    $task="Reader-$([guid]::NewGuid())"
+    [void](Register-ScheduledTask -TaskName $task -Action $action -Principal $principal)
+    try {
+        Test-ReaderExit $task $expected
+    } finally {
+        Unregister-ScheduledTask -TaskName $task -Confirm:$false
+    }
+}
+function Test-ReaderExit($task,$expected) {
     $before=(Get-ScheduledTaskInfo $task).LastRunTime
     Start-ScheduledTask $task
     $watch=[Diagnostics.Stopwatch]::StartNew()
@@ -28,10 +37,13 @@ try {
     $id=(Get-Content "$base\scope.json" -Raw|ConvertFrom-Json).Binding
     $action=New-ScheduledTaskAction -Execute "$base\Reader\InspectionReader.exe" -Argument '--exercise'
     $principal=New-ScheduledTaskPrincipal -UserId S-1-5-19 -LogonType ServiceAccount
-    [void](Register-ScheduledTask -TaskName $task -Action $action -Principal $principal)
     Invoke-ReaderCheck 0
     $count=@(Get-ChildItem "$base\Private\$id" -Filter '*.received').Count
     if ($count -ne 14) { throw 'Wrong receipt count' }
+    $slots = Get-ChildItem "$base\Private\$id" -Filter '*.reserved' | ForEach-Object {
+        (Get-Content $_.FullName -Raw | ConvertFrom-Json).slots
+    }
+    if (($slots | Measure-Object -Sum).Sum -ne 20) { throw 'Incorrect response reservation' }
     Write-Output 'Virtual accounts, protected secret, mutually identified IPC and metadata receipt verified.'
     Invoke-ReaderCheck 1
     Move-Item "$base\Challenges\$id.used" "$base\Issuer\first.used"
@@ -67,7 +79,6 @@ catch {
     throw
 }
 finally {
-    if (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName $task -Confirm:$false }
     if (Test-Path "$base\installed.json") { & $script -Action Remove }
     if ((Test-Path $base) -or (Get-Service OCFDInspection* -ErrorAction SilentlyContinue)) { throw 'Installation cleanup incomplete' }
 }

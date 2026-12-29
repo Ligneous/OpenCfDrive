@@ -8,7 +8,8 @@ using System.Text.Json;
 using static Tree;
 
 internal sealed record Grant(string Binding, long Until, int Limit, int Remaining, string Account, string Email,
-    string Mount, string Root, string[] Addresses, string[] Restricted, string Anchor);
+    string Mount, string Root, string[] Addresses, string[] Restricted, string Anchor,
+    string? ApprovedRoot = null, int ListingSlots = 1);
 
 internal static class Metadata
 {
@@ -20,11 +21,19 @@ internal static class Metadata
         var bytes = File.ReadAllBytes(policy);
         Require(Convert.ToHexString(SHA256.HashData(bytes)) == scope.GrantHash);
         var g = JsonSerializer.Deserialize<Grant>(bytes)!;
+        // The sealed policy chooses a subtree. The Reader cannot supply a parent,
+        // alter the target or buy larger responses with unreserved bytes.
+        var anchor = g.ApprovedRoot;
+        bool authorized = anchor == null
+            ? g.Root[1..].Split('/') is [_, "library23", _, ..]
+            : anchor.StartsWith("/ocfd-lab-",StringComparison.Ordinal) && anchor[1..].Split('/') is [_, _, ..] &&
+              anchor[1..].Split('/').All(Valid) &&
+              (g.Root == anchor || g.Root.StartsWith(anchor + "/",StringComparison.Ordinal));
         Require(g.Binding == scope.Binding && g.Until == scope.Until && g.Limit == scope.Limit &&
             g.Remaining is >=500 and <=10240 && g.Anchor.Length == 64 && g.Account.Length == 64 &&
             g.Mount.Length is >0 and <=128 && g.Mount.All(c=>char.IsAsciiLetterOrDigit(c) || c is '_' or '-') &&
             g.Root.StartsWith("/ocfd-lab-",StringComparison.Ordinal) &&
-            g.Root[1..].Split('/') is [_, "library23", _, ..] && g.Root[1..].Split('/').All(Valid) &&
+            authorized && g.Root[1..].Split('/').All(Valid) && g.ListingSlots is >=1 and <=64 &&
             g.Email.IndexOfAny([':', '\r', '\n']) < 0 && g.Addresses.Length is >0 and <=16);
         string state = Path.Combine(Scope.Home,"Private",g.Binding);
         Directory.CreateDirectory(state);
@@ -37,7 +46,7 @@ internal static class Metadata
             using var http = new HttpClient(scope.Fixture ? new Synthetic(g) : Handler(g),
                 disposeHandler:true) { Timeout=TimeSpan.FromSeconds(25) };
             string prefix = "/api/v2/mounts/" + g.Mount;
-            int calls = 0;
+            int calls = 0, reserved = 0;
             async Task<byte[]> Get(string route, string? key = null)
             {
                 string uri = route switch
@@ -61,11 +70,15 @@ internal static class Metadata
                 byte[] basic = [..Encoding.UTF8.GetBytes(g.Email+":"),..password];
                 request.Headers.Authorization = new AuthenticationHeaderValue("Basic",Convert.ToBase64String(basic));
                 CryptographicOperations.ZeroMemory(basic);
-                Require(++calls <= g.Limit);
+                int slots = route == "list" ? g.ListingSlots : 1;
+                Require(reserved <= g.Limit - slots);
+                reserved += slots;
+                calls++;
+                int ceiling = slots * 16384;
                 check();
                 string stem = Path.Combine(state,calls.ToString("D4"));
                 void Audit(string kind,object row) => InspectionService.WriteOnce(stem+kind,JsonSerializer.SerializeToUtf8Bytes(row));
-                Audit(".reserved",new {route,utc=DateTimeOffset.UtcNow});
+                Audit(".reserved",new {route,slots,reserved,utc=DateTimeOffset.UtcNow});
                 Require(Scope.Hash(secret)==secretHash && Scope.Hash(policy)==scope.GrantHash);
                 check();
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -74,9 +87,9 @@ internal static class Metadata
                 Audit(".status",new {status=(int)response.StatusCode});
                 var h = response.Content.Headers;
                 Require(response.StatusCode == HttpStatusCode.OK && h.ContentType?.MediaType == "application/json" &&
-                    h.ContentLength is null or <16384 && h.ContentRange == null && h.ContentEncoding.Count == 0 &&
+                    (h.ContentLength == null || h.ContentLength < ceiling) && h.ContentRange == null && h.ContentEncoding.Count == 0 &&
                     !new[]{"Location","Link","Trailer","Content-Range","Content-Encoding"}.Any(k=>response.Headers.NonValidated.Contains(k)||h.NonValidated.Contains(k)));
-                var buffer = new byte[16384];
+                var buffer = new byte[ceiling];
                 using var stream = await response.Content.ReadAsStreamAsync(deadline.Token);
                 int n = await stream.ReadAtLeastAsync(buffer,buffer.Length,false,deadline.Token);
                 Require(n < buffer.Length && (h.ContentLength==null || h.ContentLength==n) && !response.TrailingHeaders.Any());
