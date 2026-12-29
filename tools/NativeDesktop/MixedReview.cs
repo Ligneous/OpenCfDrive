@@ -35,6 +35,8 @@ internal sealed class MixedReview : Form
         layout.Controls.Add(new Label{Text="Synthetic folders only   /   Plan preview   /   No registration or file transfers",AutoSize=true});
         layout.Controls.Add(_summary);
         layout.Controls.Add(_root);
+        _rows.BackColor=Theme.Card;
+        _rows.ForeColor=SystemColors.WindowText;
         _rows.Columns.Add("Include   /   Finding",185);
         _rows.Columns.Add("Relative path",405);
         _rows.Columns.Add("Evidence",260);
@@ -45,7 +47,7 @@ internal sealed class MixedReview : Form
         _keep.Click+=(_,_)=>{foreach(ListViewItem row in _rows.SelectedItems) row.Checked=false;};
         _save.Click+=async (_,_)=>await Save();
         _rows.ItemCheck+=(_,e)=>{
-            if(_sealed || _rows.Items[e.Index].Tag is not string) e.NewValue=e.CurrentValue;
+            if(_sealed || (_busy && _library != null) || _rows.Items[e.Index].Tag is not string) e.NewValue=e.CurrentValue;
         };
         _rows.ItemChecked+=(_,_)=>{if(!_busy && !_sealed) UpdateCount();};
         layout.Controls.Add(Theme.ButtonRow(_save,_keep,close));
@@ -72,7 +74,6 @@ internal sealed class MixedReview : Form
             var rows=new List<PreflightRow>();
             var report=await MigrationPreflight.ScanAsync(library.Root,library,rows.Add,cancellationToken:token);
             if(report.Partial) throw new IOException();
-            _library=library;
             _root.Text=library.Work;
             _summary.Text=$"{report.MatchedFiles:N0} matches   /   {report.Counts[Finding.Different]} different   /   " +
                 $"{report.Counts[Finding.Conflict]} conflicts   /   {report.Counts[Finding.Unknown]} unverified   /   {report.LocalDirectories} folders";
@@ -84,11 +85,12 @@ internal sealed class MixedReview : Form
                 var item=new ListViewItem(new[]{row.Finding.ToString(),path,row.Reason})
                 {
                     Tag=eligible?path:null, Checked=eligible, ToolTipText=path,
-                    ForeColor=eligible?SystemColors.WindowText:SystemColors.GrayText
+                    ForeColor=eligible?SystemColors.WindowText:Theme.Subtle
                 };
                 _rows.Items.Add(item);
             }
             _rows.EndUpdate();
+            _library=library;
             _busy=false;
             _keep.Enabled=true;
             UpdateCount();
@@ -103,7 +105,6 @@ internal sealed class MixedReview : Form
         if(chosen.Count==0) return;
         _busy=true;
         _save.Enabled=_keep.Enabled=false;
-        _rows.Enabled=false;
         _status.Text="Rechecking selected files...";
         try
         {
