@@ -24,7 +24,7 @@ internal sealed class Synthetic(Grant grant) : HttpMessageHandler
             "info" when key==grant.Root+"/large.txt"=>large,
             _=>throw new InvalidDataException()
         };
-        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK){Content=JsonContent.Create(response)});
+        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK){Content=JsonContent.Create(response, options:new System.Text.Json.JsonSerializerOptions())});
     }
 }
 #endif
