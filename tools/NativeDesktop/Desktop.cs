@@ -30,6 +30,7 @@ internal static class NativeDesktop
             if (args is ["--session"]) return NativeWorker.Run(persistent: true).GetAwaiter().GetResult();
 #endif
 #if HOSTED_NATIVE
+            if (args is ["--verify-mixed"]) return HostedMixed.Run().GetAwaiter().GetResult();
             if (args is ["--verify-scale"]) return HostedScale.Run().GetAwaiter().GetResult();
             if (args is ["--verify-hosted"])
             {

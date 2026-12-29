@@ -103,6 +103,8 @@ jobs:
             if (!$desktop.WaitForExit(120000) -or $desktop.ExitCode -ne 0) { throw "Native desktop failed at step $($desktop.ExitCode)" }
             $scale = Start-Process "$out/app/OpenCfDriveNativeLab.exe" -ArgumentList '--verify-scale' -WindowStyle Hidden -PassThru
             if (!$scale.WaitForExit(300000) -or $scale.ExitCode -ne 0) { throw "Native scale failed at step $($scale.ExitCode)" }
+            $mixed = Start-Process "$out/app/OpenCfDriveNativeLab.exe" -ArgumentList '--verify-mixed' -WindowStyle Hidden -PassThru
+            if (!$mixed.WaitForExit(300000) -or $mixed.ExitCode -ne 0) { throw "Mixed selection failed at step $($mixed.ExitCode)" }
             if ((Get-Event -SourceIdentifier NativeLab -ErrorAction SilentlyContinue) -or (Test-Path $env:RCLONE_CONFIG)) { throw 'Unexpected rclone activity' }
           } finally {
             Unregister-Event -SourceIdentifier NativeLab

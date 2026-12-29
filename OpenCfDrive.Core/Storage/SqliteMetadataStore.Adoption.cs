@@ -46,7 +46,8 @@ public sealed partial class SqliteMetadataStore
     // The preview is capped for display only. The journal owns all selection and exclusion evidence.
     internal async Task<(AdoptionPlan Plan, PreflightReport Preview)> PreviewAdoptionAsync(
         string root, string scope, IRemoteInventory remote, CancellationToken token,
-        Action<PreflightRow>? reportRow = null, IProgress<ScanProgress>? progress = null)
+        Action<PreflightRow>? reportRow = null, IProgress<ScanProgress>? progress = null,
+        Func<string, bool>? includeFile = null)
     {
         var identity = CloudPlaceholderService.RootIdentity(root) ?? throw new IOException("Unknown root.");
         if (string.IsNullOrWhiteSpace(scope) || Count() != 0 || PendingHold() != null || GetPendingChanges().Count != 0)
@@ -72,7 +73,7 @@ public sealed partial class SqliteMetadataStore
         var finding = cmd.Parameters.Add("$finding", SqliteType.Text);
         var count = 0;
         var sample = remote as Backends.ProtectedSample;
-        if (sample != null && scope != sample.Scope) throw ChangedPlan();
+        if (sample != null && (scope != sample.Scope || includeFile != null)) throw ChangedPlan();
         void Append(PreflightRow row)
         {
             reportRow?.Invoke(row);
@@ -89,6 +90,10 @@ public sealed partial class SqliteMetadataStore
             if (sample != null)
                 entry = sample.Select(row) ? new(row.LocalPath!, row.LocalStamp!.Value, row.LocalHash!,
                     row.RemoteModified, false) : null;
+            // Selection can only narrow the eligible set. Keep ancestor evidence
+            // and the full finding even for explicitly declined files.
+            if (entry is { Directory: false } && includeFile != null && !includeFile(entry.Path))
+                entry = null;
             if (entry != null) count = checked(count + 1);
             path.Value = (object?)entry?.Path ?? DBNull.Value;
             folder.Value = entry?.Directory == true ? 1 : 0;
@@ -258,7 +263,7 @@ public sealed partial class SqliteMetadataStore
     {
         using var ownership = reviewLease == null ? OwnRoot(root) : null;
         Owner(approval);
-        if (GetConfig("AdoptionActivated") != "") throw ChangedPlan();
+        if (GetConfig("AdoptionActivated") != "" || GetConfig("SelectionRetiring") != "") throw ChangedPlan();
         using var lease = reviewLease == null ? AcquireAdoption() : null;
         using var db = OpenGuard();
         using var cmd = db.CreateCommand();
