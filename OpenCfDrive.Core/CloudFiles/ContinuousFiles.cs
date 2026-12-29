@@ -14,6 +14,7 @@ namespace OpenCfDrive.Core.CloudFiles;
 internal sealed class ContinuousFiles : IDisposable
 {
     internal sealed class PlaceholderReplacedException : IOException { }
+    internal sealed class RetentionLimit : IOException { }
 
     internal const int MaxEntries = 2048;
     private const long MiB = 1024 * 1024;
@@ -68,13 +69,14 @@ internal sealed class ContinuousFiles : IDisposable
             else LocalInventory.Inspect(_handles[i], true);
         long retained = reserveBytes;
         int count = reserveEntries;
-        if (count > 4096 || retained > 512 * MiB) throw new IOException();
+        if (count < 0 || retained < 0) throw new ArgumentOutOfRangeException();
+        if (count > 4096 || retained > 512 * MiB) throw new RetentionLimit();
         using var vault = new LocalInventory(Vault, null);
         foreach (var file in vault.Children("", default))
         {
-            if (file.Snapshot == null || ++count > 4096 ||
-                (retained = checked(retained + file.Size.GetValueOrDefault())) > 512 * MiB)
-                throw new IOException();
+            if (file.Snapshot == null || file.Size == null) throw new IOException();
+            if (++count > 4096 || (retained = checked(retained + file.Size.Value)) > 512 * MiB)
+                throw new RetentionLimit();
         }
     }
 

@@ -211,6 +211,11 @@ internal sealed class ContinuousSync : IDisposable
         {
             Show(new("Paused by you", Paused: true));
         }
+        catch (ContinuousFiles.RetentionLimit)
+        {
+            Show(new("Blocked • Recovery storage limit reached. Retain all copies for review.", Blocked: true));
+            if (_admitted != null) throw;
+        }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             Show(new("Waiting • Busy, changed or unsafe file", Blocked: true));
