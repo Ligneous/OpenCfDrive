@@ -85,7 +85,7 @@ internal static class Program
             if (args.Length == 0)
                 MessageBox.Show("Inspection unavailable. Check the approved pair, expiry and deployment.", "Native Inspection");
             else
-                File.AppendAllText(Path.Combine(Scan.Reports,"failure.txt"), e.GetType().Name + Environment.NewLine);
+                File.AppendAllText(Path.Combine(Scan.Reports,"failure.txt"), e.GetBaseException().GetType().Name + " " + e.GetBaseException().HResult.ToString("X8") + " " + e.GetBaseException().TargetSite?.Name + Environment.NewLine);
             return 1;
         }
     }

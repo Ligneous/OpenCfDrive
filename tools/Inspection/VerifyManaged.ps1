@@ -47,9 +47,11 @@ try {
     Write-Output 'Consumed permit, rollback, unavailable permit and revocation rejected.'
 }
 catch {
-    Get-Service -Name OCFDInspection* -ErrorAction SilentlyContinue | Select-Object Name,Status
-    Get-ChildItem $base -Recurse -File -ErrorAction SilentlyContinue | Group-Object Extension | Select-Object Name,Count
-    Get-Content "$base\Reports\failure.txt" -ErrorAction SilentlyContinue
+    Get-Service -Name OCFDInspection* -ErrorAction SilentlyContinue | Select-Object Name,Status | Out-Host
+    Get-ChildItem $base -Recurse -File -ErrorAction SilentlyContinue | Group-Object Extension | Select-Object Name,Count | Out-Host
+    foreach ($dir in 'Reports','Private','Issuer') {
+        if (Test-Path "$base\$dir\failure.txt") { Get-Content "$base\$dir\failure.txt" | Out-Host }
+    }
     throw
 }
 finally {

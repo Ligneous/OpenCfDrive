@@ -38,7 +38,19 @@ internal sealed class InspectionService : ServiceBase
                 else if (File.Exists(Path.Combine(Scope.Home,"initialize"))) Envelope.Initialize();
                 else await Serve(scope,stopping.Token);
             }
-            catch { ExitCode = 5; }
+            catch (Exception e)
+            {
+                ExitCode = 5;
+                try
+                {
+                    var code = e.GetBaseException();
+                    var origin = new System.Diagnostics.StackTrace(code,true).GetFrames().FirstOrDefault(f =>
+                        f.GetMethod()?.Module == typeof(InspectionService).Module);
+                    File.AppendAllText(Path.Combine(Scope.Home,witness?"Issuer":"Private","failure.txt"),
+                        $"{code.GetType().Name} {code.HResult:X8} {origin?.GetMethod()?.Name} {origin?.GetFileLineNumber()}\n");
+                }
+                catch { /* Fail closed even if the diagnostic sink is unavailable. */ }
+            }
             finally { Stop(); }
         });
     }

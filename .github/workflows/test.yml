@@ -44,8 +44,8 @@ jobs:
           LAB_RUNNER: ${{ runner.environment }}
           DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
         run: |
-          ./tools/Inspection/Deploy.ps1
           ./tools/Inspection/VerifyManaged.ps1
+          ./tools/Inspection/Deploy.ps1
   native-boundary:
     name: Native restricted IPC and protected storage
     if: github.event_name == 'pull_request'

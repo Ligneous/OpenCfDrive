@@ -12,8 +12,8 @@ internal static class Peer
     [DllImport("advapi32.dll")] private static extern bool GetKernelObjectSecurity(IntPtr process, uint info, byte[] buffer, int size, out int used);
     [DllImport("advapi32.dll")] private static extern bool SetKernelObjectSecurity(IntPtr process, uint info, byte[] buffer);
     [DllImport("kernel32.dll")] private static extern SafeProcessHandle OpenProcess(int access, bool inherit, uint id);
-    [DllImport("kernel32.dll", CharSet=CharSet.Unicode)]
-    private static extern bool QueryFullProcessImageNameW(SafeProcessHandle process, uint flags, char[] name, ref int size);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode,ExactSpelling=true)]
+    private static extern bool QueryFullProcessImageNameW(SafeProcessHandle process, uint flags, [Out] char[] name, ref int size);
     [DllImport("kernel32.dll")] private static extern bool GetProcessTimes(SafeProcessHandle p, out long created, out long exited, out long kernel, out long user);
 
     internal static void AllowQuery(string sid)
