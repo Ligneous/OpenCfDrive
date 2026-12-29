@@ -108,10 +108,19 @@ internal sealed class InspectionService : ServiceBase
         if (sid != s.ReaderSid || !request.SequenceEqual(new byte[]{1}.Concat(nonce))) throw new UnauthorizedAccessException();
         s.Check(true);
         WriteOnce(Used(s),nonce);
-        if (File.Exists(Permit(s))) throw new UnauthorizedAccessException();
+        if (File.Exists(Permit(s)) || File.Exists(Permit(s)+".claim")) throw new UnauthorizedAccessException();
         using var control = new ServiceController(Authority);
         control.Start();
-        while (!File.Exists(Permit(s))) await Task.Delay(100,timeout.Token);
+        // Wait on issuance completion, not a negative File.Exists probe.
+        // Access denied and missing publications must remain distinguishable.
+        do
+        {
+            timeout.Token.ThrowIfCancellationRequested();
+            control.Refresh();
+            if (control.Status == ServiceControllerStatus.Stopped) break;
+            await Task.Delay(100,timeout.Token);
+        } while (true);
+        timeout.Token.ThrowIfCancellationRequested();
         var proof = Proof(s,nonce);
         void Check()
         {

@@ -46,6 +46,7 @@ jobs:
         run: |
           ./tools/Inspection/VerifyManaged.ps1
           ./tools/Inspection/Deploy.ps1
+          dotnet run -c Release --project tools/Inspection/TraversalCheck
   native-boundary:
     name: Native restricted IPC and protected storage
     if: github.event_name == 'pull_request'
@@ -180,6 +181,13 @@ jobs:
           go test -mod=readonly -count=1 -tags writelab ./cmd/writegate ./internal/reservation ./internal/writeprobe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $metadata = Join-Path $env:RUNNER_TEMP 'inspection-metadata.exe'
+          go build -mod=readonly -tags writelab,metadata28,delegate29 -o $metadata ./cmd/writegate
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $allocation = go tool nm $metadata
+          if ($LASTEXITCODE -ne 0 -or !($allocation -match 'main.allocate') -or
+              ($allocation -match 'main\.serveLibrary|writeprobe.*ConnectInspection|writeprobe.*Workspace.*\.(ConditionalRemove|Send|Read)$')) {
+              throw 'Unexpected sublease dispatch surface'
+          }
           go build -mod=readonly -tags writelab,metadata28 -o $metadata ./cmd/writegate
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $symbols = go tool nm $metadata

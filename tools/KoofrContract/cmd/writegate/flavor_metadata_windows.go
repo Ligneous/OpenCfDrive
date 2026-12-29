@@ -1,4 +1,4 @@
-//go:build windows && writelab && metadata28 && !held28
+//go:build windows && writelab && metadata28 && !held28 && !delegate29
 
 package main
 

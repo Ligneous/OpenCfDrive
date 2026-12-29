@@ -9,7 +9,7 @@ internal sealed record Receipt(string Binding, int Count, int Requests, int Rema
 internal sealed record Scope(string Binding, long Until, string Root, string Cloud, string ReaderSid,
     string BrokerSid, bool Portable, string? VolumeId, string? Image, string? Subfolder, string? SubfolderId,
     string? WitnessSid = null, string? ReaderHash = null, string? BrokerHash = null, int Limit = 0,
-    string? GrantHash = null, bool Fixture = false)
+    string? GrantHash = null, bool Fixture = false, string? ReaderModule = null, string? BrokerModule = null)
 {
     internal static string Home => Directory.GetParent(AppContext.BaseDirectory.TrimEnd('\\'))!.FullName;
     internal static string Policy => Path.Combine(Home, "scope.json");
@@ -29,7 +29,8 @@ internal sealed record Scope(string Binding, long Until, string Root, string Clo
             s.WitnessSid == s.ReaderSid || s.ReaderHash?.Length != 64 || s.BrokerHash?.Length != 64 ||
             s.GrantHash?.Length != 64 || s.Limit is < 1 or > 480 || s.VolumeId == null ||
             !string.Equals(Environment.ProcessPath, s.Executable(broker), StringComparison.OrdinalIgnoreCase) ||
-            Hash(s.Executable(broker)) != (broker ? s.BrokerHash : s.ReaderHash))
+            Hash(s.Executable(broker)) != (broker ? s.BrokerHash : s.ReaderHash) ||
+            Hash(Path.ChangeExtension(s.Executable(broker),".dll")) != (broker ? s.BrokerModule : s.ReaderModule))
             throw new UnauthorizedAccessException();
 #else
         if (s.WitnessSid != null || witness) throw new UnauthorizedAccessException();

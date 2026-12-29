@@ -81,7 +81,9 @@ if ($Fixture) {
         Addresses=@('192.0.2.1'); Restricted=@(); Anchor='0'*64}
 } else {
     if ($GrantHash -notmatch '^[0-9A-F]{64}$' -or (Get-FileHash $Delegation).Hash -ne $GrantHash) { throw 'No reserved delegation' }
-    $grant=Get-Content $Delegation -Raw | ConvertFrom-Json
+    $payload=[IO.File]::ReadAllBytes($Delegation)
+    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($payload)) -ne $GrantHash) { throw 'Delegation changed' }
+    $grant=[Text.Encoding]::UTF8.GetString($payload)|ConvertFrom-Json
     $id=$grant.Binding
     if ($id -notmatch '^[0-9a-f]{32}$' -or $grant.Root -notmatch '^/ocfd-lab-[0-9a-f]{32}/library23/' -or
         $grant.Until -le [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -or $grant.Until -gt [DateTimeOffset]::UtcNow.AddHours(24).ToUnixTimeSeconds() -or
@@ -93,9 +95,9 @@ if ((Test-Path "$base.retired-$id") -or (Get-NetFirewallRule -Name "$prefix-*" -
 [void](New-Item -ItemType Directory -Path $base)
 Set-Access $base @() $null
 Write-Policy $marker @{prefix=$prefix;id=$id;servicesPreviouslyAbsent=$true;directoryPreviouslyAbsent=$true;rulesPreviouslyAbsent=$true}
-foreach ($role in 'Reader','Host','Private','Vault','Reports','Challenges','Issuer') { [void](New-Item -ItemType Directory "$base\$role") }
+foreach ($role in 'Reader','Host','Enroll','Private','Vault','Reports','Challenges','Issuer') { [void](New-Item -ItemType Directory "$base\$role") }
 foreach ($entry in $files) {
-    if ($entry.path -notmatch '^(Host|Reader)/[a-z0-9_.-]+\.(exe|json|dll)$') { throw 'Unexpected package member' }
+    if ($entry.path -notmatch '^(Host|Reader|Enroll)/[a-z0-9_.-]+\.(exe|json|dll)$') { throw 'Unexpected package member' }
     $dst=Join-Path $base $entry.path
     [IO.File]::Copy((Join-Path $Package $entry.path),$dst,$false)
     if ((Get-FileHash $dst).Hash -ne $entry.hash) { throw 'Package mismatch' }
@@ -110,6 +112,7 @@ $issuer=([Security.Principal.NTAccount]::new("NT SERVICE\$issuerName")).Translat
 Set-Launcher $hostName $reader.Value
 Set-Launcher $issuerName $broker.Value
 Set-Access $base @($reader,$broker,$issuer) $null
+Set-Access "$base\Enroll" @() $null
 Set-Access "$base\Host" @($broker,$issuer) $null
 Set-Access "$base\Reader" @($reader) $null
 Set-Access "$base\Private" @() $broker
@@ -130,6 +133,8 @@ $identity="$serial-$($Matches[1])".ToUpperInvariant()
 if (!$Fixture -and $identity -ne $grant.VolumeId) { throw 'Volume changed' }
 Write-Policy "$base\Vault\grant.json" $grant
 $policy=@{Binding=$id;Until=$grant.Until;ReaderSid=$reader.Value;BrokerSid=$broker.Value;WitnessSid=$issuer.Value
+    ReaderModule=(Get-FileHash ([IO.Path]::ChangeExtension($readerExe,'dll'))).Hash
+    BrokerModule=(Get-FileHash ([IO.Path]::ChangeExtension($exe,'dll'))).Hash
     ReaderHash=(Get-FileHash $readerExe).Hash;BrokerHash=(Get-FileHash $exe).Hash;GrantHash=(Get-FileHash "$base\Vault\grant.json").Hash
     Limit=$grant.Limit;Portable=$false;Root=$LocalRoot;VolumeId=$identity;Cloud='Authorized subtree';Fixture=[bool]$Fixture}
 Write-Policy "$base\scope.json" $policy
@@ -157,12 +162,16 @@ Start-Service $hostName
 (Get-Service $hostName).WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30))
 if (!(Test-Path "$base\Private\public.der")) { throw 'Service key unavailable' }
 Move-Item -LiteralPath "$base\initialize" -Destination "$base\initialized"
+if (!$Fixture) {
+    $ui=Start-Process -FilePath "$base\Enroll\InspectionEnroll.exe" -WorkingDirectory "$base\Enroll" -Wait -PassThru
+    if ($ui.ExitCode -ne 0 -or !(Test-Path "$base\Vault\secret")) { throw 'Enrollment incomplete' }
+    return
+}
 $rsa=[Security.Cryptography.RSA]::Create()
 try {
     $n=0
     $rsa.ImportSubjectPublicKeyInfo([IO.File]::ReadAllBytes("$base\Private\public.der"),[ref]$n)
-    if ($Fixture) { $value=[Security.Cryptography.RandomNumberGenerator]::GetBytes(32) }
-    else { throw 'Interactive enrollment not enabled' }
+    $value=[Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
     [IO.File]::WriteAllBytes("$base\Vault\secret",$rsa.Encrypt($value,[Security.Cryptography.RSAEncryptionPadding]::OaepSHA256))
 } finally { if($value){[Array]::Clear($value,0,$value.Length)}; $rsa.Dispose() }
 Write-Output 'Installed a single-use inspection pair. Launch the protected Reader as the approved user.'

@@ -77,6 +77,9 @@ func observeOnly(dir string, image, parent pin, prior reservation.Extension, m *
 			_ = m.append(-2)
 		}
 	}()
+	if observationVerb == "allocate" {
+		return allocate(filepath.Dir(exe), a, prior, m, j.head.Restricted)
+	}
 	start := m.count
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
