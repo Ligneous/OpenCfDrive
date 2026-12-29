@@ -33,15 +33,21 @@ type libraryEvent struct {
 	Members           probe.Catalog
 	Intent            probe.LibraryRequest
 	Target            probe.Member
-	Restricted        []string `json:",omitempty"`
+	Restricted        []string           `json:",omitempty"`
+	Retired           []probe.Retirement `json:",omitempty"`
+	Disposal          *disposal          `json:",omitempty"`
+	Disposable        string             `json:",omitempty"`
 }
 type libraryJournal struct {
 	dir   string
 	meter *meter22
 	head  libraryEvent
 	used  map[string]bool
+	fresh map[string]probe.Member
 }
 type libraryReply struct {
+	WriteHold   bool               `json:",omitempty"`
+	Retired     []probe.Retirement `json:",omitempty"`
 	State, ID   string
 	Members     probe.Catalog
 	Data        []byte
@@ -85,6 +91,7 @@ func (j *libraryJournal) append(next libraryEvent) error {
 
 func (j *libraryJournal) load() error {
 	j.used = map[string]bool{}
+	j.fresh = map[string]probe.Member{}
 	a, e := os.ReadDir(filepath.Join(j.dir, "journal"))
 	b, f := os.ReadDir(filepath.Join(j.dir, "witness"))
 	if e != nil || f != nil || len(a) == 0 || len(a) != len(b) || len(a) > 850 {
@@ -105,6 +112,10 @@ func (j *libraryJournal) load() error {
 		if err != nil || json.Unmarshal(plain, &v) != nil || v.Index != i+1 || v.Previous != digest(j.head) || v.Binding != j.head.Binding ||
 			v.Requests > j.meter.count || v.Requests < j.head.Requests || v.Changes < j.head.Changes || v.Changes > j.meter.maxChanges() {
 			return candidateDenied
+		}
+		if v.Disposable != "" && v.Disposable == v.Intent.ID && v.State == "confirmed" &&
+			v.Intent.Kind == "create" && j.head.State == "answered" && j.head.Intent.ID == v.Intent.ID {
+			j.fresh[v.Intent.ID] = v.Members[v.Intent.Path]
 		}
 		if v.State == "reserved" {
 			if j.used[v.Intent.ID] || v.Intent.ID == "" {
@@ -135,12 +146,26 @@ func (j *libraryJournal) load() error {
 	}
 	return nil
 }
+func (h libraryEvent) heldObservation(r probe.LibraryRequest) bool {
+	return h.State == "challenge-held" && h.Disposal != nil && h.Intent.Kind == "challenge-remove" &&
+		slices.Contains(h.Restricted, h.Intent.Path) && (r.Kind == "inspect" || r.Kind == "list" || r.Kind == "get") &&
+		!slices.Contains(h.Restricted, r.Path) && r.Validate(h.Members, h.Initialized)
+}
+
 func (j *libraryJournal) reserve(r probe.LibraryRequest) error {
 	next := j.head
-	if j.used[r.ID] || next.Changes >= j.meter.maxChanges() || len(r.Data) > j.meter.maxFile() || !r.Validate(next.Members, next.Initialized) || r.Kind == "list" || r.Kind == "get" {
+	if next.State == "challenge-held" {
+		return candidateDenied
+	}
+	if j.used[r.ID] || next.Changes >= j.meter.maxChanges() || len(r.Data) > j.meter.maxFile() || !r.Validate(next.Members, next.Initialized) || r.Kind == "list" || r.Kind == "get" || r.Kind == "inspect" {
 		return candidateDenied
 	}
 	next.Target = r.Target()
+	next.Disposal = nil
+	next.Disposable = ""
+	if r.Kind == "create" && j.meter.increment != nil && disposableAtCreation(r) {
+		next.Disposable = r.ID
+	}
 	next.Changes++
 	if r.Prior == nil {
 		next.Budget.Objects++
@@ -217,7 +242,7 @@ func serveLibrary(cmd, dir string, image, parent pin, previous reservation.Exten
 		fmt.Println("bound-with-existing-budget")
 		return nil
 	}
-	if cmd == "bind24" || cmd == "stream24" || cmd == "library24" {
+	if cmd == "bind24" || cmd == "stream24" || cmd == "library24" || cmd == "retire27" {
 		if e := bindBuild24(&j, cmd, dir, grant); e != nil || cmd == "bind24" {
 			return e
 		}
@@ -242,10 +267,17 @@ func serveLibrary(cmd, dir string, image, parent pin, previous reservation.Exten
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	h := j.head
+	if cmd == "retire27" {
+		return j.retire(ctx, previous, since, r)
+	}
+	held := h.heldObservation(r)
+	if !held && h.Disposal != nil && (h.State != "confirmed" || r.Kind == "review" || r.Kind == "retain") {
+		return candidateDenied
+	}
 	isolate := r.Kind == "retain" && h.Initialized && h.Intent.Kind == "create" && !h.Target.Dir &&
 		(h.State == "answered" || h.State == "restricted")
 	reconcile := (isolate || r.Kind == "review") && r.ID != "" && r.ID == h.Intent.ID && len(r.Data) == 0 && r.Path == "" && r.Prior == nil && r.SHA256 == ""
-	if !slices.Contains([]string{"bound", "confirmed", "refused", "unsent", "restricted"}, h.State) && !reconcile {
+	if !held && !slices.Contains([]string{"bound", "confirmed", "refused", "unsent", "restricted"}, h.State) && !reconcile {
 		return errors.New("review-required")
 	}
 	if reconcile && h.State == "reserved" {
@@ -264,7 +296,7 @@ func serveLibrary(cmd, dir string, image, parent pin, previous reservation.Exten
 	if reconcile && !pending && h.State != "confirmed" && !isolate {
 		return candidateDenied
 	}
-	write := !reconcile && r.Kind != "list" && r.Kind != "get"
+	write := !reconcile && r.Kind != "list" && r.Kind != "get" && r.Kind != "inspect"
 	maxBody := int64(0)
 	if write {
 		maxBody = int64(len(r.Data))
@@ -285,6 +317,7 @@ func serveLibrary(cmd, dir string, image, parent pin, previous reservation.Exten
 		}
 	}()
 	cfg := previous.Candidate
+	cfg.Retired = slices.Clone(h.Retired)
 	cfg.Progress = func(sent bool, n int) { fmt.Fprintf(os.Stderr, "bytes %t %d\n", sent, n) }
 	var pool *probe.LibraryPool
 	if cmd == "stream24" {
@@ -297,14 +330,19 @@ func serveLibrary(cmd, dir string, image, parent pin, previous reservation.Exten
 	if pool == nil {
 		defer w.Close()
 	}
-	reply := libraryReply{State: "observed", ID: r.ID, Stats: w.Stats, Restricted: h.Restricted}
+	reply := libraryReply{State: "observed", ID: r.ID, Stats: w.Stats, Restricted: h.Restricted, WriteHold: held}
 	if m.extension != nil {
 		reply.Expires = m.extension.Until
 	}
 	if !pending && h.Initialized {
 		var rows probe.Catalog
 		var e error
-		if r.Kind == "get" && m.increment != nil {
+		if r.Kind == "inspect" {
+			rows, e = w.Inspect(ctx, h.Members, r.Path)
+			reply.Restricted = slices.DeleteFunc(slices.Clone(h.Restricted), func(key string) bool {
+				return !strings.HasPrefix(key, r.Path+"/")
+			})
+		} else if r.Kind == "get" && m.increment != nil {
 			rows, e = w.Parent(ctx, h.Members, r.Path)
 			reply.Restricted = nil
 		} else {
@@ -322,7 +360,10 @@ func serveLibrary(cmd, dir string, image, parent pin, previous reservation.Exten
 			if err != nil {
 				return err
 			}
-		} else if r.Kind == "list" {
+		} else if r.Kind == "list" || r.Kind == "inspect" {
+			if r.Kind == "list" {
+				reply.Retired = h.Retired
+			}
 			for _, v := range rows {
 				if !v.Dir && w.Stat(ctx, v) != nil {
 					return errors.New("list-info")

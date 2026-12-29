@@ -75,6 +75,61 @@ try {
         $pipe.Flush()
     }
     Write-Output 'Verified distinct peer, protected canary, denied mutation and spent grant.'
+    # Only the hosted job gets this build. Use the actual client executable
+    # under LocalService, with a second copy under the privileged identity.
+    $env:DOTNET_GENERATE_ASPNET_CERTIFICATE = 'false'
+    $artifacts = Join-Path $env:RUNNER_TEMP $id
+    dotnet build OpenCfDrive.App/OpenCfDrive.App.csproj --artifacts-path $artifacts -p:AdoptionLab=true -p:NativeDesktopLab=true -p:CfLab=true -p:LiveLab=true -p:LibraryLab=true -p:InspectionCheck=true
+    if ($LASTEXITCODE) { throw 'Inspection build' }
+    $build = Join-Path $artifacts 'bin/OpenCfDrive.App/debug'
+    $client = Join-Path $here 'reader/OpenCfDriveCfLab.exe'
+    $front = Join-Path $here 'host/OpenCfDriveCfLab.exe'
+    $endpoint = [guid]::NewGuid().ToString('N')
+    $server = $null
+    $rule = $false
+    function Invoke-InspectionPeer([string]$mode) {
+        $action = New-ScheduledTaskAction -Execute $client -Argument "--inspection-check $mode $endpoint"
+        [void](Register-ScheduledTask -TaskName "$id-$mode" -Principal $principal -Action $action)
+        try {
+            Start-ScheduledTask -TaskName "$id-$mode"
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                Start-Sleep -Milliseconds 300
+                $status = Get-ScheduledTaskInfo -TaskName "$id-$mode"
+                $state = (Get-ScheduledTask -TaskName "$id-$mode").State
+                if ($watch.Elapsed.TotalSeconds -gt 65) { throw 'Inspection task timeout' }
+            } while ($state -in 'Queued','Running' -or $status.LastTaskResult -in 267011,267009)
+            if ($status.LastTaskResult -ne 0) { throw "Peer $mode failed $($status.LastTaskResult)" }
+        } finally { Unregister-ScheduledTask -TaskName "$id-$mode" -Confirm:$false }
+    }
+    try {
+        foreach ($folder in 'reader','host') {
+            Copy-Item -LiteralPath $build -Destination (Join-Path $here $folder) -Recurse
+        }
+        [void](New-Item -Type Directory -Path "$here/fixture")
+        [IO.File]::WriteAllText("$here/fixture/fixture.txt",'demo')
+        Invoke-InspectionPeer control
+        [void](New-NetFirewallRule -Name $id -DisplayName $id -Direction Outbound -Action Block -Program $client -Profile Any)
+        $rule = $true
+        $server = Start-Process -FilePath $front -ArgumentList '--inspection-check','server',$endpoint -PassThru -WindowStyle Hidden
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        while (!(Test-Path -LiteralPath "$here/$endpoint.ready")) {
+            if ($server.HasExited -or $watch.Elapsed.TotalSeconds -gt 15) { throw 'Inspection server unavailable' }
+            Start-Sleep -Milliseconds 100
+        }
+        Invoke-InspectionPeer reader
+        if (!$server.WaitForExit(10000) -or $server.ExitCode -ne 0) { throw 'Invalid server receipt' }
+        Write-Output 'Verified application path egress denial, IPC inventory, local comparison and replay refusal.'
+    } finally {
+        if ($rule) { Remove-NetFirewallRule -Name $id }
+        if ($server -and !$server.HasExited) { [void]$server.WaitForExit(60000) }
+        foreach ($leaf in 'reader','host','fixture',"$endpoint.ready") {
+            $item = Join-Path $here $leaf
+            if ((Test-Path -LiteralPath $item) -and (Split-Path (Resolve-Path -LiteralPath $item) -Parent) -eq $here) {
+                Remove-Item -LiteralPath $item -Recurse -Force
+            }
+        }
+    }
 } finally {
     if ($pipe) { $pipe.Dispose() }
     if ($task) { Unregister-ScheduledTask -TaskName $id -Confirm:$false }

@@ -48,7 +48,9 @@ type Config struct {
 	Progress                              func(bool, int)
 	session                               *Inventory
 	auditSince                            int64
+	agedMarker                            *int64
 	marker                                *Deletion
+	Retired                               []Retirement
 	scheduled                             bool
 	replaced                              bool
 	modified                              *int64
@@ -165,7 +167,7 @@ func (p probe) get(ctx context.Context, label, target string, content bool) ([]b
 		return fail("transport")
 	}
 	defer resp.Body.Close()
-	if label == "removed-marker" {
+	if label == "removed-marker" || label == "removed-library" {
 		// Only this exact target may be observed as absent. This endpoint
 		// never supplies an absence proof on a failed list or auth error.
 		if p.auditSince <= 0 || resp.StatusCode != 404 || resp.Uncompressed || resp.ContentLength >= limit || len(resp.Trailer) != 0 {

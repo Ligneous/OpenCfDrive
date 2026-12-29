@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"time"
 
 	probe "example.org/koofrcontract/internal/writeprobe"
@@ -157,9 +158,25 @@ func bindBuild24(j *libraryJournal, cmd string, dir string, grant [32]byte) erro
 	}
 	// Enroll the client and core together with the broker digest and private
 	// policy. A new build cannot rebase the existing traffic high-water mark.
+	client := filepath.Dir(filepath.Dir(exe))
 	hashes := [][32]byte{grant, m.limitsDigest()}
+	if m.increment != nil {
+		// This build runs outside the desktop installation. The operator
+		// selects one sibling by name, never an IPC-supplied filesystem path.
+		config := filepath.Join(filepath.Dir(exe), "desktop.name")
+		leaf, e := readLabFile(config, 64)
+		if e != nil || !regexp.MustCompile("^[A-Za-z][A-Za-z0-9-]{2,47}$").Match(leaf) {
+			return candidateDenied
+		}
+		client = filepath.Join(client, string(leaf))
+		if info, e := os.Lstat(client); e != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return candidateDenied
+		}
+		hashes = append(hashes, sha256.Sum256([]byte(client)))
+		m.valid = checkRevocation(m.valid, config, sha256.Sum256(leaf))
+	}
 	for _, name := range []string{"OpenCfDriveCfLab.exe", "OpenCfDriveCfLab.dll", "OpenCfDrive.Core.dll"} {
-		data, e := readLabFile(filepath.Join(filepath.Dir(filepath.Dir(exe)), name), 128<<20)
+		data, e := readLabFile(filepath.Join(client, name), 128<<20)
 		if e != nil {
 			return candidateDenied
 		}
