@@ -31,6 +31,7 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
     private readonly LocalInventory _parent;
     private readonly SafeFileHandle _root, _peer;
     private SyncRootConnection? _connection;
+    private NativeEpoch? _epoch;
     private FileStream? _lease;
     private EventWaitHandle? _owner;
     private ContinuousSync? _sync;
@@ -177,13 +178,14 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
         if (phase=="Unregister") { Finish(); return; }
         if (phase=="Register" && !Registered) Register();
         Check();
-        _connection = new SyncRootConnection(Store,this) { NativeRangeAccepted=(key,n,resident)=>{
+        _epoch = new NativeEpoch(this);
+        _connection = new SyncRootConnection(Store,_epoch) { NativeRangeAccepted=(key,n,resident)=>{
+            Store.ObserveLabResidency(Store.GetByRemotePath(key) ?? throw new IOException(),
+                _native.Binding,n,resident);
             Interlocked.Add(ref Delivered,n);
-            Record(ActivityKind.Download,key,resident ? ActivityState.Succeeded : ActivityState.Running,
-                "Synthetic CFAPI delivery",n);
         }};
         Require(_connection.Connect(Root));
-        if (phase=="Restore") { Restore(token); return; }
+        if (phase=="Restore") { await _epoch.DrainAsync(token); Restore(token); return; }
         if (Store.GetConfig("SelectionActive")=="")
         {
             Require(phase!="Active");
@@ -233,9 +235,9 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
             value?"Selection paused":"Selection scheduler resumed");
     }
 
-    private void Record(ActivityKind kind,string path,ActivityState state,string reason,long n=0,long? released=null) =>
+    private void Record(ActivityKind kind,string path,ActivityState state,string reason) =>
         Store.RecordActivity(Guid.NewGuid().ToString("N"),"selected",_ticket.Plan.RootId,kind,state,path,
-            reason:reason,transferred:n,released:released);
+            reason:reason,transferred:0);
 
     public Task<Stream> OpenRangeAsync(string path,long offset,long length,CancellationToken cancellationToken=default)
     {
@@ -248,6 +250,9 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
         Parents(pins,e);
         using var file=LocalInventory.Open(ContinuousFiles.Full(Root,path),false);
         NativeAdmission.CheckIdentity(file,unchecked((long)e.Stamp.Id),path);
+        var stamp = LocalInventory.InspectOffline(file,unchecked((long)e.Stamp.Id));
+        Require(stamp == e.Stamp && Store.GetConfig("native-read/"+path)!="" &&
+            _cloud.QueryState(ContinuousFiles.Full(Root,path)).InSync);
         var stream=Peer(pins,e,e.Digest);
         stream.Position=offset;
         var bytes=new byte[checked((int)length)];
@@ -314,7 +319,8 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
         }
         var after=CloudPlaceholderService.GetOnDiskSize(path);
         Require(before>=after && after>=0 && _cloud.QueryState(path).Partial);
-        Record(ActivityKind.Release,key,ActivityState.Succeeded,"Allocation checked",released:before-after);
+        Store.ObserveLabResidency(Store.GetByRemotePath(key) ?? throw new IOException(),
+            _native.Binding,0,false,before-after);
     }
 
     [DllImport("cldapi.dll", ExactSpelling=true)]
@@ -332,7 +338,16 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
 
     internal async Task Detach(CancellationToken token)
     {
+        Check();
+        foreach (var e in _entries.Values)
+        {
+            using var pins = new Pins();
+            Parents(pins,e);
+            var state = _cloud.QueryState(ContinuousFiles.Full(Root,e.Path));
+            Require(!state.Partial && state.FileId == unchecked((long)e.Stamp.Id));
+        }
         await Stop();
+        await _epoch!.DrainAsync(token);
         Check();
         Require(Store.Continuous(Store.GetConfig("desktop-roots"),false).Queue.Count==0);
         Store.SetConfig(Phase,"Restore");
@@ -401,6 +416,11 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
     public async ValueTask DisposeAsync()
     {
         await Stop();
+        if (_epoch != null)
+        {
+            await _epoch.DrainAsync(CancellationToken.None);
+            _epoch.Dispose();
+        }
         _connection?.Dispose();
         _root.Dispose(); _peer.Dispose(); _parent.Dispose(); _exclusive.Dispose(); _native.Dispose();
     }

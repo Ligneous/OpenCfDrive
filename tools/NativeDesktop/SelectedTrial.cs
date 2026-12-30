@@ -41,6 +41,8 @@ internal static class SelectedTrial
                 return 3;
             }
             var library=new MixedLibrary(12,token);
+            library.SavePair();
+            var opened=MixedLibrary.SelectPair(library.Work);
             var db=library.Journal;
             var store=SqliteMetadataStore.OpenPrimary(db,db+".unused",()=>!File.Exists(db));
             const string skip="Office/report.pdf", edit="Notes/caf\u00e9.txt", large="Media/silence-1048576.wav";
@@ -48,9 +50,9 @@ internal static class SelectedTrial
             string Peer(string key)=>Path.Combine(library.Peer,key);
             var cloud=new CloudPlaceholderService();
             var ids=library.Originals.Keys.ToDictionary(k=>k,k=>cloud.QueryState(Local(k)).FileId);
-            var (plan,scan)=await store.PreviewAdoptionAsync(library.Root,MixedLibrary.Scope,library,token,includeFile:k=>k!=skip);
+            var (plan,scan)=await store.PreviewAdoptionAsync(opened.Root,MixedLibrary.Scope,opened,token,includeFile:k=>k!=skip);
             Require(!scan.Partial && plan.Excluded==7);
-            var ticket=SelectedSession.Approve(library,plan,store);
+            var ticket=SelectedSession.Approve(opened,plan,store);
             async Task KillAt(string point)
             {
                 stage=point;
@@ -83,8 +85,14 @@ internal static class SelectedTrial
                 try { await using var duplicate=SelectedSession.Open(ticket); return 4; }
                 catch (IOException) { }
                 stage="edit";
+                File.AppendAllText(Local("Review/local.txt")," protected");
+                var excluded=File.ReadAllBytes(Local("Review/local.txt"));
+                library.Originals["Review/local.txt"]=SHA256.HashData(excluded);
                 File.AppendAllText(Local(edit)," saved");
-                await active.Scan();
+                using var idle=CancellationTokenSource.CreateLinkedTokenSource(token);
+                idle.CancelAfter(TimeSpan.FromSeconds(15));
+                while (Count(ActivityKind.Upload)==0) await Task.Delay(50,idle.Token);
+                Require(!File.Exists(Peer("Review/local.txt")));
                 Require(File.ReadAllText(Peer(edit))=="draft saved" && Count(ActivityKind.Upload)==1);
                 await active.Pause(true);
                 File.AppendAllText(Local(edit)," again");

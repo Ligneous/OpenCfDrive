@@ -4,7 +4,7 @@ The fork retains general cloud support. Work proceeds in order of data risk. See
 
 ## Current product gate
 
-Use the independent account and the [representative mixed library](docs/custom/mixed-selection.md) for adoption, recall, everyday editing and recovery work. Keep personal account access closed. Complete a protected partial handoff and test change detection for excluded objects before enabling continuous sync on mixed roots. Exercise multi-file verified reads, bounded recovery capacity and a separate review of unresolved operations. A matching later observation cannot release a write hold.
+Use the independent account and the [representative mixed library](docs/custom/mixed-selection.md) for adoption, recall, everyday editing and recovery work. Keep personal account access closed. The synthetic selection now has a separate admission receipt, restricted watcher, same-object edits and explicit disconnect and restore paths. Next, test remote revision replacement and editor identity changes across protected selections, and extend recovery beyond generated pairs. Bind any future independent proposal to an issuer-owned checkpoint, metered transport and fresh approval. Keep account mutations frozen. A matching later observation cannot release a write hold.
 
 ## Baseline
 

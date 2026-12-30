@@ -24,6 +24,7 @@ internal sealed class MixedReview : Form
     private AdoptionPlan? _plan;
     private SqliteMetadataStore? _store;
     private readonly Button _start = new(){Text="Adopt and watch",Enabled=false,AutoSize=true};
+    private readonly Button _pair = new(){Text="Choose lab pair",AutoSize=true};
     private readonly Button _open = new(){Text="Reconnect",AutoSize=true};
     private readonly Button _pause = new(){Text="Pause",AutoSize=true};
     private readonly Button _detach = new(){Text="Detach",AutoSize=true};
@@ -69,6 +70,11 @@ internal sealed class MixedReview : Form
         history.Click+=(_,_)=>{if(_active is {} s) new ActivityHistoryForm(s.Library.Journal,s.Root).ShowDialog(this);};
         var folder=Theme.Button("Open folder");
         folder.Click+=(_,_)=>{if(_active is {} s) System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(s.Root){UseShellExecute=true});};
+        _pair.Click+=async (_,_)=>{
+            if(_busy || _sealed) return;
+            using var dialog=new FolderBrowserDialog { Description="Choose an unopened synthetic pair containing Local, Cloud and inventory.pair",UseDescriptionForTitle=true,ShowNewFolderButton=false,InitialDirectory=Path.GetTempPath() };
+            if(dialog.ShowDialog(this)==DialogResult.OK) await Scan(dialog.SelectedPath);
+        };
         _open.Click+=async (_,_)=>{
             if(_busy) return;
             using var dialog=new OpenFileDialog {Title="Open the saved workspace receipt", Filter="Selection receipt|resume.selection",InitialDirectory=Path.GetTempPath()};
@@ -100,7 +106,7 @@ internal sealed class MixedReview : Form
             Item("Unpin",(s,k)=>s.Pin(k,false)),Item("Free space",(s,k)=>{s.Release(k);return Task.CompletedTask;}),_detach);
         _actions.Visible=false;
         dock.Controls.Add(_actions);
-        dock.Controls.Add(Theme.ButtonRow(_save,_keep,_start,_open,close));
+        dock.Controls.Add(Theme.ButtonRow(_pair,_save,_keep,_start,_open,close));
         layout.Controls.Add(dock);
         _poll.Tick+=(_,_)=>UpdateStatus();
         _icon.MouseClick+=(_,_)=>{Show();WindowState=FormWindowState.Normal;Activate();};
@@ -132,17 +138,29 @@ internal sealed class MixedReview : Form
         _save.Enabled=_rows.CheckedItems.Count>0;
     }
 
-    private async Task Scan()
+    private async Task Scan(string? folder=null)
     {
         _busy=true;
 #if PORTABLE_CFAPI && !LIVE_LAB
-        _open.Enabled=false;
+        _pair.Enabled=_open.Enabled=false;
+        _save.Enabled=_keep.Enabled=false;
+        _library=null;
+        _rows.Items.Clear();
 #endif
         _summary.Text="Creating an isolated pair and hashing regular local files...";
         try
         {
             var token=_cancel.Token;
-            var library=await Task.Run(()=>new MixedLibrary(128,token));
+            var library=await Task.Run(()=>{
+#if PORTABLE_CFAPI && !LIVE_LAB
+                if (folder!=null) return MixedLibrary.SelectPair(folder);
+#endif
+                var made=new MixedLibrary(128,token);
+#if PORTABLE_CFAPI && !LIVE_LAB
+                made.SavePair();
+#endif
+                return made;
+            });
             var rows=new List<PreflightRow>();
             var report=await MigrationPreflight.ScanAsync(library.Root,library,rows.Add,cancellationToken:token);
             if(report.Partial) throw new IOException();
@@ -169,7 +187,7 @@ internal sealed class MixedReview : Form
         }
         catch { _busy=false;_summary.Text="Incomplete scan. Nothing approved. Close to start a fresh pair."; }
 #if PORTABLE_CFAPI && !LIVE_LAB
-        finally { _open.Enabled=true; }
+        finally { _pair.Enabled=_open.Enabled=true; }
 #endif
     }
 
@@ -199,6 +217,7 @@ internal sealed class MixedReview : Form
             });
 #if PORTABLE_CFAPI && !LIVE_LAB
             _plan=plan;
+            _pair.Enabled=false;
             _start.Enabled=true;
 #endif
             _status.Text=$"Saved preview   /   {chosen.Count:N0} files   /   {plan.Excluded:N0} excluded   /   No files converted";
@@ -212,7 +231,7 @@ internal sealed class MixedReview : Form
     {
         if (_busy || _active!=null) return;
         _busy=_sealed=true;
-        _open.Enabled=_start.Enabled=_save.Enabled=_keep.Enabled=false;
+        _pair.Enabled=_open.Enabled=_start.Enabled=_save.Enabled=_keep.Enabled=false;
         _poll.Start();
         try
         {
@@ -231,7 +250,7 @@ internal sealed class MixedReview : Form
             _sealed=true;
             _rows.EndUpdate();
             _actions.Visible=!_active.Detached;
-            _save.Visible=_keep.Visible=_start.Visible=_open.Visible=false;
+            _pair.Visible=_save.Visible=_keep.Visible=_start.Visible=_open.Visible=false;
             _icon.Visible=!_active.Detached;
             _summary.Text=_active.Detached?"Detached. Local files retained.":
                 "Watching selected edits only. Keep this window open or minimized. Save the receipt path to reconnect.";
