@@ -39,7 +39,7 @@ internal sealed class ContinuousFiles : IDisposable
     {
         _admitted = admitted;
         Local = admitted?.Root ?? Path.Combine(parent, "LabLocal");
-        Remote = Path.Combine(parent, "LabRemote");
+        Remote = Path.Combine(parent, admitted?.Selective == true ? "Cloud" : "LabRemote");
         Vault = Path.Combine(parent, "LabVault");
         using var safe = new LocalInventory(parent, null);
         try
@@ -48,7 +48,8 @@ internal sealed class ContinuousFiles : IDisposable
             foreach (var folder in new[] { Local, Remote, Vault })
             {
                 bool create = initialize && (admitted == null || folder == Vault);
-                if (create && !CreateDirectoryW(folder, IntPtr.Zero)) throw new IOException();
+                if (create && !CreateDirectoryW(folder, IntPtr.Zero) &&
+                    !(admitted?.Selective == true && folder == Vault && Directory.Exists(folder))) throw new IOException();
                 var handle = LocalInventory.Open(folder, true);
                 _handles.Add(handle);
                 var stamp = admitted != null && folder == Local
@@ -113,6 +114,11 @@ internal sealed class ContinuousFiles : IDisposable
                 : new LocalInventory(Path.Combine(root, path), expected);
             foreach (var entry in folder.Children(path, token))
             {
+                if (_admitted is { Selective: true } && !_admitted.InSelection(entry.Path))
+                {
+                    if (_admitted.AliasOfSelection(entry.Path)) throw new IOException();
+                    continue;
+                }
                 if (entry.Busy) throw new LocalInventory.BusyFile();
                 if (_admitted != null && root == Local && _admitted.Contains(entry.Path) &&
                     !(entry.Snapshot is { } ordinary && !entry.Directory && approvedSave?.Invoke(entry.Path, ordinary) == true))
@@ -143,7 +149,11 @@ internal sealed class ContinuousFiles : IDisposable
         }
 
         await Scan("", null, 0);
-        if (_admitted != null && root == Local) _admitted.RequireAll(all);
+        if (_admitted != null && (root == Local || _admitted.Selective))
+        {
+            if (root == Local) _admitted.RequireAll(all);
+            else if (all.Count != _admitted.SelectionCount) throw new IOException();
+        }
         return all;
     }
 

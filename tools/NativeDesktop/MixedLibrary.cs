@@ -12,7 +12,12 @@ namespace OpenCfDrive.App;
 // No caller-supplied paths, client credentials or existing sync roots.
 internal sealed class MixedLibrary : IRevisionInventory
 {
-    internal string Work { get; } = Directory.CreateTempSubdirectory("ocfd-selection-").FullName;
+    internal string Work { get; }
+    internal MixedLibrary(string work, string revision)
+    {
+        Work = work;
+        Revision = revision;
+    }
     internal string Root => Path.Combine(Work, "Local");
     internal string Peer => Path.Combine(Work, "Cloud");
     internal string Journal => Path.Combine(Work, "selection.db");
@@ -29,6 +34,7 @@ internal sealed class MixedLibrary : IRevisionInventory
     internal MixedLibrary(int count, CancellationToken token)
     {
         if (count is < 1 or > 2000) throw new ArgumentOutOfRangeException(nameof(count));
+        Work = Directory.CreateTempSubdirectory("ocfd-selection-").FullName;
         Directory.CreateDirectory(Root);
         Directory.CreateDirectory(Peer);
         void Save(string side, string key, byte[] bytes)

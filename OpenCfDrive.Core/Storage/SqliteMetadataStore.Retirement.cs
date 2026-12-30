@@ -7,6 +7,22 @@ namespace OpenCfDrive.Core.Storage;
 
 public sealed partial class SqliteMetadataStore
 {
+    internal void CheckSelection(AdoptionPlan plan, string binding, bool first, bool issue, CancellationToken token)
+    {
+        var owner = Owner(plan.Approval);
+        if (plan.Excluded <= 0 || GetConfig("AdoptionActivated") != "" || GetConfig("SelectionRetiring") != "" ||
+            PendingHold() != null || GetPendingChanges().Count != 0) throw ChangedPlan();
+        using var db = OpenGuard();
+        using var cmd = db.CreateCommand();
+        if (Seal(cmd, plan.Header, token) != plan.Approval) throw ChangedPlan();
+        cmd.CommandText = "SELECT COUNT(*) FROM AdoptionItem WHERE Phase=2 AND Failure IS NULL";
+        if ((long)cmd.ExecuteScalar()! != plan.Header.Count) throw ChangedPlan();
+        var receipt = Evidence(new { owner, binding, plan, ExpectedGeneration });
+        const string key = "SelectionActive";
+        if (first && GetConfig(key) != "" || issue && (!first || !BindEvidence(key, receipt)) ||
+            (!first || issue) && GetConfig(key) != receipt) throw ChangedPlan();
+    }
+
     // Terminal, non-activating exit for a partially selected, resident-only plan.
     // The caller must verify ownership of the registration and hold each native
     // handle through the receipt. No remote absence or callback grants authority.

@@ -51,10 +51,11 @@
   </PropertyGroup>
   <PropertyGroup Condition="'$(CfLab)' == 'true' and '$(NativeDesktopLab)' == 'true'">
     <DefineConstants>$(DefineConstants);PORTABLE_CFAPI</DefineConstants>
+    <DefineConstants Condition="'$(SelectionTrial)' == 'true'">$(DefineConstants);SELECTION_TRIAL</DefineConstants>
     <AssemblyName>OpenCfDriveCfLab</AssemblyName>
   </PropertyGroup>
   <ItemGroup Condition="'$(CfLab)' == 'true' and '$(NativeDesktopLab)' == 'true'">
-    <Compile Include="../tools/NativeDesktop/LabRoot.cs;../tools/NativeDesktop/HostedVerifier.cs;../tools/NativeDesktop/LabSession.cs" />
+    <Compile Include="../tools/NativeDesktop/SelectedSession.cs;../tools/NativeDesktop/SelectedTrial.cs;../tools/NativeDesktop/LabRoot.cs;../tools/NativeDesktop/HostedVerifier.cs;../tools/NativeDesktop/LabSession.cs" />
   </ItemGroup>
   <PropertyGroup Condition="'$(LiveLab)' == 'true' and '$(CfLab)' == 'true'">
     <DefineConstants Condition="'$(InspectionCheck)' == 'true'">$(DefineConstants);INSPECTION_CI</DefineConstants>
