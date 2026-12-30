@@ -184,6 +184,19 @@ internal sealed class NativeAdmission
     // A separate admission can project the snapshots onto the sealed selection only.
     // No arrival, rename, deletion, replacement or new key is authorized by this ticket.
     private AdoptionPlan? _selection;
+    private readonly Dictionary<string,AdoptionEntry> _approved = new(StringComparer.Ordinal);
+    internal IEnumerable<string> SelectedKeys => _approved.Keys;
+    internal AdoptionEntry Current(string key) => _store.CurrentSelection(_approved[key]);
+    internal void ReloadSelected(string key)
+    {
+        var row = _store.GetByRemotePath(key) ?? throw new IOException();
+        var entry = Current(key);
+        if (!row.IsPlaceholder || !row.InSync || row.FileId != unchecked((long)entry.Stamp.Id) ||
+            row.RemotePath != key || row.LocalPath != ContinuousFiles.Full(_root,key) ||
+            row.FileIdentity != key || row.Size != entry.Stamp.Size || row.Hash != entry.Digest)
+            throw new IOException();
+        _rows[key] = row;
+    }
     private Action? _checkRegistration;
     internal int SelectionCount => _rows.Count + _folders.Count;
     internal bool Selective => _selection != null;
@@ -203,8 +216,10 @@ internal sealed class NativeAdmission
             { _selection = plan, _checkRegistration = check };
         if (result._rootId != plan.RootId || result._rows.Count + result._folders.Count != plan.Header.Count)
             throw new IOException();
-        foreach (var entry in store.ReviewSelection(plan))
+        foreach (var original in store.ReviewSelection(plan))
         {
+            if (!original.Directory) result._approved.Add(original.Path, original);
+            var entry = store.CurrentSelection(original);
             var row = (entry.Directory ? result._folders : result._rows)[entry.Path];
             if (row.FileId != unchecked((long)entry.Stamp.Id) ||
                 !entry.Directory && (row.Size != entry.Stamp.Size || row.Hash != entry.Digest))
@@ -220,7 +235,7 @@ internal sealed class NativeAdmission
     {
         _binding = SqliteMetadataStore.Evidence(new { _identity, roots, _store.ExpectedGeneration,
             Files = _rows.Values.Concat(_folders.Values).OrderBy(x => x.RemotePath, StringComparer.Ordinal)
-                .Select(x => new { x.FileId, x.FileIdentity, x.RemotePath }).ToArray() });
+                .Select(x => new { FileId = _approved.TryGetValue(x.RemotePath, out var e) ? unchecked((long)e.Stamp.Id) : x.FileId, x.FileIdentity, x.RemotePath }).ToArray() });
         Verify(default);
     }
 
@@ -294,7 +309,7 @@ internal sealed class NativeAdmission
     {
         if (Initial || !_rows.TryGetValue(path, out var original) ||
             unchecked((long)stamp.Id) != original.FileId) return false;
-        var prior = _store.AdoptedFileStamp(path);
+        var prior = Selective ? Current(path).Stamp : _store.AdoptedFileStamp(path);
         return prior.Id == stamp.Id && prior.Created == stamp.Created && prior.Volume == stamp.Volume;
     }
 

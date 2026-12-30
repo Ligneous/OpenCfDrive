@@ -37,6 +37,17 @@ internal static class SelectedTrial
                 };
                 await session.Start(token);
                 Report($"Selection verified {session.Hashed} hash bytes, {session.Delivered} delivered on {stop}.");
+                if (stop=="version")
+                {
+                    await File.AppendAllTextAsync(Path.Combine(session.Root,"Notes","caf\u00e9.txt")," revised"+new string('x',8192),token);
+                    await session.Scan();
+                }
+                if (stop=="release")
+                {
+                    await session.Pin("Notes/caf\u00e9.txt",true);
+                    await session.Pin("Notes/caf\u00e9.txt",false);
+                    session.Release("Notes/caf\u00e9.txt");
+                }
                 if (stop=="restore") await session.Detach(token);
                 return 3;
             }
@@ -118,6 +129,52 @@ internal static class SelectedTrial
                 Require(Count(ActivityKind.Upload)==2 && Count(ActivityKind.Release)==1);
                 Report($"Selection CFAPI delivered {next.Delivered} synthetic bytes after explicit release.");
             }
+            await KillAt("version");
+            Require(Count(ActivityKind.Upload)==3 && store.SelectionPending().Count==1);
+            await KillAt("release");
+            Require(Count(ActivityKind.Upload)==3 && store.GetConfig("selected-release")!="");
+            const string second="Media/silence-8192.wav";
+            var replaced=new Dictionary<string,byte[]>();
+            await using (var latest=SelectedSession.Open(ticket))
+            {
+                stage="current";
+                await latest.Start(token);
+                Require(File.ReadAllText(Local(edit))=="draft saved again revised"+new string('x',8192));
+                Require(Count(ActivityKind.Release)==2 && store.SelectionPending().Count==0);
+                async Task Replace(string key,bool office)
+                {
+                    stage="sibling";
+                    var data=RandomNumberGenerator.GetBytes(9001+replaced.Count);
+                    string file=Local(key);
+                    string tmp=office ? Path.Combine(Path.GetDirectoryName(file)!,"~wrd"+Guid.NewGuid().ToString("N")+".tmp")
+                        : file+"."+Guid.NewGuid().ToString("N")+".tmp";
+                    File.WriteAllBytes(tmp,data);
+                    using var timeout=CancellationTokenSource.CreateLinkedTokenSource(token);
+                    timeout.CancelAfter(TimeSpan.FromSeconds(15));
+                    while (!latest.ObservedTemporary(tmp)) await Task.Delay(20,timeout.Token);
+                    var id=cloud.QueryState(tmp).FileId;
+                    File.Move(tmp,file,true);
+                    stage="atomic";
+                    while (Count(ActivityKind.Upload)!=4+replaced.Count || store.SelectionPending().Count!=0)
+                        await Task.Delay(50,timeout.Token);
+                    await latest.Scan();
+                    var state=cloud.QueryState(file);
+                    Require(id!=ids[key] && state.IsPlaceholder && state.InSync && !state.Partial && state.FileId==id);
+                    Require(File.ReadAllBytes(Peer(key)).SequenceEqual(data));
+                    ids[key]=id;
+                    replaced[key]=data;
+                    stage="edited-release";
+                    await latest.Pin(key,true);
+                    await latest.Pin(key,false);
+                    latest.Release(key);
+                    Require(cloud.QueryState(file).Partial && File.ReadAllBytes(file).SequenceEqual(data));
+                    while (store.GetByRemotePath(key)?.IsHydrated!=true) await Task.Delay(20,timeout.Token);
+                }
+                await Replace(edit,false);
+                await Replace(second,true);
+                Require(Count(ActivityKind.Release)==4 && Count(ActivityKind.Upload)==5);
+                Report($"Selection replacement readback {latest.Delivered} CFAPI bytes, five uploads and four releases.");
+            }
             await KillAt("restore");
             stage="retire";
             await using (var finish=SelectedSession.Open(ticket))
@@ -125,17 +182,17 @@ internal static class SelectedTrial
                 await finish.Start(token);
                 Require(finish.Detached && !SyncRootRegistrar.IsSyncRoot(library.Root));
             }
-            Require(Count(ActivityKind.Detach)==24 && Count(ActivityKind.Upload)==2 &&
+            Require(Count(ActivityKind.Detach)==24 && Count(ActivityKind.Upload)==5 &&
                 ops.SetEquals(store.Activities(250,kind:ActivityKind.Adopt).Select(e=>e.OperationId)));
             foreach(var (key,original) in library.Originals)
             {
                 var state=cloud.QueryState(Local(key));
                 Require(state.FileId==ids[key] && !state.IsPlaceholder &&
-                    (key==edit ? File.ReadAllText(Local(key))=="draft saved again" :
+                    (replaced.TryGetValue(key,out var saved) ? File.ReadAllBytes(Local(key)).SequenceEqual(saved) :
                         SHA256.HashData(File.ReadAllBytes(Local(key))).SequenceEqual(original)));
             }
             Require(!File.Exists(Local("Review/remote.txt")) && !File.Exists(Peer("Review/local.txt")));
-            Report("Selection: 24 adopted once, 7 excluded, 0 initial transfers, 2 verified edits, 24 restored. Three process kills recovered.");
+            Report("Selection: 24 adopted once, 7 excluded, 0 initial transfers, 5 verified edits, 24 restored. Five process kills recovered.");
             return 0;
         }
         catch(Exception ex)

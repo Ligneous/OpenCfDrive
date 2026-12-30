@@ -148,7 +148,7 @@ internal sealed class ContinuousSync : IDisposable
                     watcher.Created += (_, e) => RememberTemp(e.FullPath);
                     watcher.Changed += (_, e) => RememberTemp(e.FullPath);
                     watcher.Renamed += (_, e) => NoteRename(e);
-                    watcher.Error += (_, _) => _writes.Clear();
+                    watcher.Error += (_, _) => { _writes.Clear(); _siblings.Clear(); };
                 }
                 watcher.Created += (_, _) => request();
                 watcher.Deleted += (_, _) => request();
@@ -159,6 +159,15 @@ internal sealed class ContinuousSync : IDisposable
             }
         }
         catch { Dispose(); throw; }
+    }
+
+    internal static AdoptionEntry VerifiedSelection(AdoptionEntry before, string serialized)
+    {
+        var pair = JsonSerializer.Deserialize<Pair>(serialized) ?? throw new IOException();
+        if (pair.Local.Directory || !pair.Local.SameBytes(pair.Remote) ||
+            pair.Local.Hash is not { Length: 71 } digest || !digest.StartsWith("sha256:", StringComparison.Ordinal) ||
+            pair.Local.Stamp.Volume != before.Stamp.Volume || pair.Local.Stamp.Id == 0) throw new IOException();
+        return before with { Stamp = pair.Local.Stamp, Digest = digest, Modified = null };
     }
 
     internal static string SelectedHash(SqliteMetadataStore store, AdoptionEntry entry)
@@ -256,8 +265,56 @@ internal sealed class ContinuousSync : IDisposable
         return MigrationPreflight.ValidName(name[..i]) ? name[..i] : null;
     }
 
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SaveWitness[]> _siblings = new();
+    internal bool ObservedTemporary(string file) => _writes.ContainsKey(file) || _siblings.ContainsKey(file);
+
+    // Anonymous Office scratch names require witnessing the original sibling
+    // before the rename. Never infer the source from a changed destination ID.
+    private void RememberSiblings(string path)
+    {
+        var admission = _admitted!;
+        if (admission.Initial || _siblings.Count >= 64) return;
+        string name = Path.GetFileName(path);
+        bool office = name.Length == 8 && name.All(Uri.IsHexDigit) ||
+            name.StartsWith("~", StringComparison.Ordinal) && name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase);
+        if (!office || !MigrationPreflight.ValidName(name)) return;
+        try
+        {
+            string parent = Path.GetDirectoryName(path)!;
+            var relative = Path.GetRelativePath(_files.Local, path).Replace('\\','/');
+            if (admission.InSelection(relative) || admission.AliasOfSelection(relative)) return;
+            using var pin = LocalInventory.BoundRoot(_files.Local, admission, parent);
+            using var dir = LocalInventory.Open(parent, true);
+            var folder = parent == _files.Local ? admission.InspectRoot(parent, dir) : LocalInventory.Inspect(dir, true);
+            using var file = LocalInventory.Open(path, false);
+            var temp = LocalInventory.Inspect(file,false);
+            if (Math.Abs((DateTime.UtcNow - DateTime.FromFileTimeUtc(temp.Created)).TotalSeconds)>10) return;
+            var candidates = new List<SaveWitness>();
+            foreach (var key in admission.SelectedKeys)
+            {
+                var dest = ContinuousFiles.Full(_files.Local, key);
+                if (Path.GetDirectoryName(dest) != parent) continue;
+                if (candidates.Count >= 64) return;
+                using var handle = LocalInventory.Open(dest, false);
+                var state = new CloudPlaceholderService().QueryState(dest);
+                if (!state.IsPlaceholder || state.Partial || !state.InSync) continue;
+                NativeAdmission.CheckIdentity(handle,state.FileId,key);
+                var old = LocalInventory.InspectResident(handle,state.FileId);
+                if (old.Volume == temp.Volume && old.Id != temp.Id)
+                    candidates.Add(new(key,old,temp,folder,Environment.TickCount64));
+            }
+            if (pin.Unchanged() && candidates.Count>0) _siblings[path] = candidates.ToArray();
+        }
+        catch (Exception) { _siblings.TryRemove(path,out _); }
+    }
+
     private void RememberTemp(string path)
     {
+        if (_admitted?.Selective == true && SaveDestination(Path.GetFileName(path)) == null)
+        {
+            RememberSiblings(path);
+            return;
+        }
         if (_admitted == null || _admitted.Initial || _writes.Count >= 128 ||
             SaveDestination(Path.GetFileName(path)) is not { } target) return;
         try
@@ -265,7 +322,8 @@ internal sealed class ContinuousSync : IDisposable
             var folder = Path.GetDirectoryName(path)!;
             var prior = Path.Combine(folder, target);
             var key = Path.GetRelativePath(_files.Local, prior).Replace('\\', '/');
-            if (!_admitted.Contains(key) || Session?.AdmitsResidentSave(key) != true) return;
+            if (!_admitted.Contains(key) || !_admitted.Selective && Session?.AdmitsResidentSave(key) != true) return;
+            if (_admitted.Selective && _admitted.AliasOfSelection(Path.GetRelativePath(_files.Local,path).Replace('\\','/'))) return;
             using var parent = LocalInventory.BoundRoot(_files.Local, _admitted, folder);
             using var dir = LocalInventory.Open(folder, true);
             var d = folder == _files.Local ? _admitted.InspectRoot(folder, dir) : LocalInventory.Inspect(dir, true);
@@ -284,6 +342,10 @@ internal sealed class ContinuousSync : IDisposable
 
     private void NoteRename(RenamedEventArgs args)
     {
+        if (_siblings.TryRemove(args.OldFullPath,out var potential))
+            foreach (var item in potential)
+                if (args.FullPath == ContinuousFiles.Full(_files.Local,item.Destination))
+                    _writes[item.Destination]=item;
         if (_writes.TryRemove(args.OldFullPath, out var save) &&
             args.FullPath == ContinuousFiles.Full(_files.Local, save.Destination))
             _writes[save.Destination] = save;
@@ -367,6 +429,34 @@ internal sealed class ContinuousSync : IDisposable
     internal static bool SameObject(LocalInventory.Stamp a, LocalInventory.Stamp b) =>
         a.Id != 0 && a.Id == b.Id && a.Volume == b.Volume && a.Created == b.Created;
 
+    private async Task VerifyEditorSave(string path, Pair old, SaveWitness witness, CancellationToken token)
+    {
+        var admission = _admitted!;
+        var file = ContinuousFiles.Full(_files.Local,path);
+        var folder = Path.GetDirectoryName(file)!;
+        using var local = LocalInventory.BoundRoot(_files.Local, admission, folder);
+        using var dir = LocalInventory.Open(folder,true);
+        var parent = folder == _files.Local ? admission.InspectRoot(folder,dir) : LocalInventory.Inspect(dir,true);
+        var expected = admission.Current(path);
+        using var held = LocalInventory.Open(file,false);
+        var stamp = LocalInventory.Inspect(held,false);
+        if (!SameObject(witness.Parent,parent) || witness.Destination != path ||
+            Environment.TickCount64-witness.When > 30000 || old.Local.Stamp != witness.Old ||
+            expected.Stamp != witness.Old || expected.Digest != old.Local.Hash ||
+            !old.Local.SameBytes(old.Remote) || !SameObject(stamp,witness.Temp) ||
+            stamp.Size > ContinuousFiles.MaxBytes || stamp.Id == witness.Old.Id) throw new IOException();
+        var peer = ContinuousFiles.Full(_files.Remote,path);
+        using var remote = new LocalInventory(Path.GetDirectoryName(peer)!,null);
+        using var prior = ContinuousFiles.Lock(peer,old.Remote);
+        await ContinuousFiles.Verify(prior,old.Remote,token);
+        using var input = File.OpenRead(file);
+        var hash = "sha256:" + Convert.ToHexStringLower(await SHA256.HashDataAsync(input,token));
+        if (hash == expected.Digest || LocalInventory.Inspect(input.SafeFileHandle,false) != stamp ||
+            !local.Unchanged() || !remote.Unchanged()) throw new IOException();
+        admission.Verify(token);
+        _store.SetConfig(SaveKey(path),JsonSerializer.Serialize(new Replacement(_scope,path,old,new Node(stamp,hash))));
+    }
+
     private async Task Reconcile(CancellationToken token)
     {
         _admitted?.Verify(token);
@@ -376,17 +466,23 @@ internal sealed class ContinuousSync : IDisposable
             JsonSerializer.Deserialize<Pair>(x.Value) ?? throw new IOException(), StringComparer.OrdinalIgnoreCase);
         if (_admitted is { Initial: false })
             _admitted.RequireAll(baseline.ToDictionary(x => x.Key, x => x.Value.Local, StringComparer.Ordinal), baseline: true);
+        if (_admitted is { Selective:true, Initial:false } selected && db.Queue.Count == 0)
+        {
+            foreach (var key in selected.SelectedKeys)
+                if (_writes.TryRemove(key, out var witness))
+                    await VerifyEditorSave(key,baseline[key],witness,token);
+        }
         var approved = new Dictionary<string, Node?>(StringComparer.Ordinal);
         var left = await _files.Snapshot(_files.Local, token, (path, stamp) =>
         {
             if (Session?.AdmitsResidentSave(path) != true && _admitted?.Selective != true || !baseline.TryGetValue(path, out var old) ||
                 old.Local.Hash == Node.Deferred || _admitted == null) return false;
             if (SameObject(old.Local.Stamp, stamp) && _admitted.SameAdoptedFile(path, stamp)) return true;
-            if (_admitted.Selective) return false;
             var text = _store.GetConfig(SaveKey(path));
             if (text == "") return false;
             var saved = JsonSerializer.Deserialize<Replacement>(text) ?? throw new IOException();
             if (saved.Scope != _scope || saved.Path != path || !SameObject(saved.After.Stamp, stamp)) return false;
+            if (_admitted.Selective && (saved.Before != old || saved.After.Stamp != stamp)) return false;
             if (SameObject(old.Local.Stamp, stamp)) approved.Add(path, null);
             else if (saved.Before == old && saved.After.Stamp == stamp) approved.Add(path, saved.After);
             else return false;
@@ -395,6 +491,9 @@ internal sealed class ContinuousSync : IDisposable
         foreach (var (key, expected) in approved)
             if (expected != null && left[key] != expected) throw new IOException();
         var right = await _files.Snapshot(_files.Remote, token);
+        if (_admitted?.Selective == true)
+            foreach (var key in approved.Keys)
+                if (right[key] != baseline[key].Remote) throw new IOException();
         Session?.CheckProjection(right);
         if (Session != null) foreach (var online in Session.OnlinePaths)
         {
