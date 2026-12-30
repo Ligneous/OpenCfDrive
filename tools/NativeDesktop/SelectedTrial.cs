@@ -46,7 +46,7 @@ internal static class SelectedTrial
                 {
                     await session.Pin("Notes/caf\u00e9.txt",true);
                     await session.Pin("Notes/caf\u00e9.txt",false);
-                    session.Release("Notes/caf\u00e9.txt");
+                    await session.Release("Notes/caf\u00e9.txt");
                 }
                 if (stop=="restore") await session.Detach(token);
                 return 3;
@@ -120,7 +120,7 @@ internal static class SelectedTrial
                 stage="release";
                 await next.Pin(large,true);
                 await next.Pin(large,false);
-                next.Release(large);
+                await next.Release(large);
                 Require(cloud.QueryState(Local(large)).Partial);
                 stage="recall";
                 Require(SHA256.HashData(File.ReadAllBytes(Local(large))).SequenceEqual(library.Originals[large]));
@@ -175,7 +175,7 @@ internal static class SelectedTrial
                     stage="edited-release";
                     await latest.Pin(key,true);
                     await latest.Pin(key,false);
-                    latest.Release(key);
+                    await latest.Release(key);
                     Require(cloud.QueryState(file).Partial && File.ReadAllBytes(file).SequenceEqual(data));
                     while (store.GetByRemotePath(key)?.IsHydrated!=true) await Task.Delay(20,timeout.Token);
                 }

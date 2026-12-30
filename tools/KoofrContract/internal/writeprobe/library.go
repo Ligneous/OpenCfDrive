@@ -356,6 +356,21 @@ func (w *Workspace) Read(ctx context.Context, m Member) ([]byte, error) {
 }
 
 func (w *Workspace) Send(ctx context.Context, req LibraryRequest) (bool, error) {
+	return w.send(ctx, req, nil)
+}
+
+type PostEvidence struct {
+	Code     int
+	Bytes    int
+	Body     [32]byte
+	Complete bool
+	Payload  []byte
+}
+
+func (w *Workspace) send(ctx context.Context, req LibraryRequest, observe func(PostEvidence) error) (bool, error) {
+	if metadataOnly {
+		return false, invalid
+	}
 	dest := w.rootPath
 	if req.Kind != "initialize" {
 		if !SafeRelative(req.Path) {
@@ -420,7 +435,13 @@ func (w *Workspace) Send(ctx context.Context, req LibraryRequest) (bool, error) 
 		return false, errors.New("post-transport")
 	}
 	defer res.Body.Close()
+	if observe != nil && observe(PostEvidence{Code: res.StatusCode}) != nil {
+		return false, invalid
+	}
 	raw, e := io.ReadAll(io.LimitReader(res.Body, 16384))
+	if observe != nil && observe(PostEvidence{res.StatusCode, len(raw), sha256.Sum256(raw), e == nil && len(raw) < 16384 && (res.ContentLength < 0 || res.ContentLength == int64(len(raw))), raw}) != nil {
+		return false, invalid
+	}
 	if w.p.Record(int64(len(raw))) != nil || len(raw) >= 16384 || e != nil || res.Uncompressed || len(res.Trailer) != 0 || res.ContentLength >= 0 && int64(len(raw)) != res.ContentLength {
 		return false, errors.New("post-response")
 	}

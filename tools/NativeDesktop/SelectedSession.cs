@@ -415,9 +415,9 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
             _native.Binding,0,false,intent.Before-after,releaseIntent:text);
     }
 
-    internal void Release(string key)
+    internal async Task Release(string key)
     {
-        if (!_update.Wait(0)) throw new IOException();
+        await _update.WaitAsync();
         try { ReleaseCurrent(key); }
         finally { _update.Release(); }
     }

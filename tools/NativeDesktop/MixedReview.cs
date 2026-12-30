@@ -51,7 +51,9 @@ internal sealed class MixedReview : Form
                 return $"{e.Time.LocalDateTime:t}    {label} / {e.State}{quantity}    {e.Path}";
             }
             _recent.Text=string.Join(Environment.NewLine,items.Select(Describe));
+            var previous=_tray.Items.Cast<ToolStripItem>().ToArray();
             _tray.Items.Clear();
+            foreach(var item in previous) item.Dispose();
             foreach(var item in items)
             {
                 var line=Describe(item);
@@ -144,7 +146,7 @@ internal sealed class MixedReview : Form
         }
         var dock=new TableLayoutPanel{Dock=DockStyle.Fill,AutoSize=true,ColumnCount=1};
         _actions=Theme.ButtonRow(folder,history,_pause,Item("Pin",(s,k)=>s.Pin(k,true)),
-            Item("Unpin",(s,k)=>s.Pin(k,false)),Item("Free space",(s,k)=>{s.Release(k);return Task.CompletedTask;}),_detach);
+            Item("Unpin",(s,k)=>s.Pin(k,false)),Item("Free space",(s,k)=>s.Release(k)),_detach);
         _actions.Visible=false;
         dock.Controls.Add(_actions);
         _recent.Visible=false;
@@ -318,7 +320,7 @@ internal sealed class MixedReview : Form
             await Task.Run(()=>run(_active));
             if(_active.Detached)
             {
-                _actions.Visible=_icon.Visible=false;
+                _recent.Visible=_actions.Visible=_icon.Visible=false;
                 _summary.Text="Detached. Registration removed and local files retained.";
             }
         }
