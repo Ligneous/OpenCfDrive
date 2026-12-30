@@ -256,8 +256,10 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
         if (phase=="Register" && !Registered) Register();
         Check();
         _epoch = new NativeEpoch(this);
-        RecoverRelease();
+        // Until connected, Windows can project a placeholder as an ordinary
+        // file to this process. The durable release fence rejects callbacks.
         ConnectReader();
+        RecoverRelease();
         if (phase=="Restore") { await _epoch.DrainAsync(token); Restore(token); return; }
         if (Store.GetConfig("SelectionActive")=="")
         {
