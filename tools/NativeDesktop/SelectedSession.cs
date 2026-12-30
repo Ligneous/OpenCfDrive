@@ -39,6 +39,8 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
     private readonly SemaphoreSlim _update=new(1,1);
     private NativeAdmission? _admission;
     internal IEnumerable<AdoptionEntry> Selection => _entries.Values.Select(Store.CurrentSelection);
+    internal string? EditorState => _sync?.EditorState;
+    internal Exception? Failure {get; private set;}
     internal bool ObservedTemporary(string path) => _sync?.ObservedTemporary(path)==true;
     private AdoptionEntry Current(string key) => Store.CurrentSelection(_entries[key]);
     internal readonly MixedLibrary Library;
@@ -302,7 +304,11 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
                 await _sync.Run(ct);
                 await Publish(ct);
             }
-            catch (IOException) { if (!_sync.Progress.Blocked) throw; }
+            catch (Exception ex)
+            {
+                Failure ??= ex;
+                if (ex is not IOException || !_sync.Progress.Blocked) throw;
+            }
             finally { _update.Release(); }
         },TimeSpan.FromSeconds(30));
         await Scan();

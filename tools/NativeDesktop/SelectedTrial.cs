@@ -155,8 +155,17 @@ internal static class SelectedTrial
                     var id=cloud.QueryState(tmp).FileId;
                     File.Move(tmp,file,true);
                     stage="atomic";
-                    while (Count(ActivityKind.Upload)!=4+replaced.Count || store.SelectionPending().Count!=0)
-                        await Task.Delay(50,timeout.Token);
+                    try
+                    {
+                        while (Count(ActivityKind.Upload)!=4+replaced.Count || store.SelectionPending().Count!=0)
+                            await Task.Delay(50,timeout.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        Report($"Selection editor phase {latest.EditorState}, commits {Count(ActivityKind.Upload)}, pending {store.SelectionPending().Count}.");
+                        if (latest.Failure is {} error) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
+                        throw;
+                    }
                     await latest.Scan();
                     var state=cloud.QueryState(file);
                     Require(id!=ids[key] && state.IsPlaceholder && state.InSync && !state.Partial && state.FileId==id);

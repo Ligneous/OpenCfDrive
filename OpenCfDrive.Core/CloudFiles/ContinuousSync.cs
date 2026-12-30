@@ -310,7 +310,7 @@ internal sealed class ContinuousSync : IDisposable
             }
             if (pin.Unchanged() && candidates.Count>0) _siblings[path] = candidates.ToArray();
         }
-        catch (Exception) { _siblings.TryRemove(path,out _); }
+        catch (Exception) { /* Preserve the prior witness until rename or expiry. */ }
     }
 
     private void RememberTemp(string path, bool created=false)
@@ -359,12 +359,14 @@ internal sealed class ContinuousSync : IDisposable
                 Math.Abs((DateTime.UtcNow - DateTime.FromFileTimeUtc(temp.Created)).TotalSeconds) > 10) return;
             _writes[path] = new(key, stamp, temp, d, Environment.TickCount64);
         }
-        catch (Exception) { _writes.TryRemove(path, out _); }
+        catch (Exception) { if (!_admitted.Selective) _writes.TryRemove(path, out _); }
     }
 
+    internal string EditorState {get; private set;} = "idle";
     private void NoteRename(RenamedEventArgs args)
     {
         _created.TryRemove(args.OldFullPath,out _);
+        EditorState="rename";
         if (_siblings.TryRemove(args.OldFullPath,out var potential))
             foreach (var item in potential)
                 if (args.FullPath == ContinuousFiles.Full(_files.Local,item.Destination))
@@ -463,10 +465,14 @@ internal sealed class ContinuousSync : IDisposable
         var expected = admission.Current(path);
         using var held = LocalInventory.Open(file,false);
         var stamp = LocalInventory.Inspect(held,false);
+        EditorState="parent";
         if (!SameObject(witness.Parent,parent) || witness.Destination != path ||
-            Environment.TickCount64-witness.When > 30000 || old.Local.Stamp != witness.Old ||
-            expected.Stamp != witness.Old || expected.Digest != old.Local.Hash ||
-            !old.Local.SameBytes(old.Remote) || !SameObject(stamp,witness.Temp) ||
+            Environment.TickCount64-witness.When > 30000) throw new IOException();
+        EditorState="prior";
+        if (old.Local.Stamp != witness.Old || expected.Stamp != witness.Old || expected.Digest != old.Local.Hash ||
+            !old.Local.SameBytes(old.Remote)) throw new IOException();
+        EditorState="identity";
+        if (!SameObject(stamp,witness.Temp) ||
             stamp.Size > ContinuousFiles.MaxBytes || stamp.Id == witness.Old.Id) throw new IOException();
         var peer = ContinuousFiles.Full(_files.Remote,path);
         using var remote = new LocalInventory(Path.GetDirectoryName(peer)!,null);
@@ -478,6 +484,7 @@ internal sealed class ContinuousSync : IDisposable
             !local.Unchanged() || !remote.Unchanged()) throw new IOException();
         admission.Verify(token);
         _store.SetConfig(SaveKey(path),JsonSerializer.Serialize(new Replacement(_scope,path,old,new Node(stamp,hash))));
+        EditorState="verified";
     }
 
     private async Task Reconcile(CancellationToken token)
