@@ -19,6 +19,21 @@ internal sealed class MixedReview : Form
     private MixedLibrary? _library;
     private bool _busy;
     private bool _sealed;
+#if PORTABLE_CFAPI && !LIVE_LAB
+    private SelectedSession? _active;
+    private AdoptionPlan? _plan;
+    private SqliteMetadataStore? _store;
+    private readonly Button _start = new(){Text="Adopt and watch",Enabled=false,AutoSize=true};
+    private readonly Button _pair = new(){Text="Choose lab pair",AutoSize=true};
+    private readonly Button _open = new(){Text="Reconnect",AutoSize=true};
+    private readonly Button _pause = new(){Text="Pause",AutoSize=true};
+    private readonly Button _detach = new(){Text="Detach",AutoSize=true};
+    private readonly System.Windows.Forms.Timer _poll = new(){Interval=750};
+    private readonly NotifyIcon _icon=new(){Icon=SystemIcons.Application,Text="Native selection"};
+    private bool _closing;
+    private int _converted;
+    private Control _actions = null!;
+#endif
 
     internal MixedReview()
     {
@@ -32,7 +47,7 @@ internal sealed class MixedReview : Form
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
         for(int i=0;i<7;i++) layout.RowStyles.Add(new RowStyle(i==4?SizeType.Percent:SizeType.AutoSize,100));
         layout.Controls.Add(new Label{Text="Review a mixed library",AutoSize=true,Font=new Font("Segoe UI Semibold",17)});
-        layout.Controls.Add(new Label{Text="Synthetic folders only   /   Plan preview   /   No registration or file transfers",AutoSize=true});
+        layout.Controls.Add(new Label{Text="Synthetic Local and Cloud folders   /   Only selected, same-identity edits can propagate to Cloud.",AutoSize=true});
         layout.Controls.Add(_summary);
         layout.Controls.Add(_root);
         _rows.BackColor=Theme.Card;
@@ -50,7 +65,67 @@ internal sealed class MixedReview : Form
             if(_sealed || (_busy && _library != null) || _rows.Items[e.Index].Tag is not string) e.NewValue=e.CurrentValue;
         };
         _rows.ItemChecked+=(_,_)=>{if(!_busy && !_sealed) UpdateCount();};
+#if PORTABLE_CFAPI && !LIVE_LAB
+        var history=Theme.Button("History");
+        history.Click+=(_,_)=>{if(_active is {} s) new ActivityHistoryForm(s.Library.Journal,s.Root).ShowDialog(this);};
+        var folder=Theme.Button("Open folder");
+        folder.Click+=(_,_)=>{if(_active is {} s) System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(s.Root){UseShellExecute=true});};
+        _pair.Click+=async (_,_)=>{
+            if(_busy || _sealed) return;
+            using var dialog=new FolderBrowserDialog { Description="Choose an unopened synthetic pair containing Local, Cloud and inventory.pair",UseDescriptionForTitle=true,ShowNewFolderButton=false,InitialDirectory=Path.GetTempPath() };
+            if(dialog.ShowDialog(this)==DialogResult.OK) await Scan(dialog.SelectedPath);
+        };
+        _open.Click+=async (_,_)=>{
+            if(_busy) return;
+            using var dialog=new OpenFileDialog {Title="Open the saved workspace receipt", Filter="Selection receipt|resume.selection",InitialDirectory=Path.GetTempPath()};
+            if(dialog.ShowDialog(this)==DialogResult.OK) await Connect(dialog.FileName);
+        };
+        _start.Click+=async (_,_)=>{
+            if(MessageBox.Show(this,"Register only the generated Local folder, convert checked files and watch in-place edits? Cloud is a synthetic folder. Closing disconnects but retains the registration. Use Detach to restore ordinary files.",
+                "Approve selected files",MessageBoxButtons.OKCancel,MessageBoxIcon.Information)==DialogResult.OK)
+                await Connect(null);
+        };
+        _pause.Click+=async (_,_)=>await Action(s=>s.Pause(!s.Paused));
+        _detach.Click+=async (_,_)=>{
+            if(MessageBox.Show(this,"Restore verified resident files and unregister this selection? Open online files first. Keep the workspace if review is required.",
+                "Detach synthetic folder",MessageBoxButtons.OKCancel)==DialogResult.OK)
+                await Action(s=>s.Detach(_cancel.Token));
+        };
+        Button Item(string caption,Func<SelectedSession,string,Task> change)
+        {
+            var b=Theme.Button(caption);
+            b.Click+=async (_,_)=>{
+                if (_rows.SelectedItems.Count==1 && _rows.SelectedItems[0] is { Checked:true, Tag:string key })
+                    await Action(s=>change(s,key));
+                else MessageBox.Show(this,"Highlight one checked file first.");
+            };
+            return b;
+        }
+        var dock=new TableLayoutPanel{Dock=DockStyle.Fill,AutoSize=true,ColumnCount=1};
+        _actions=Theme.ButtonRow(folder,history,_pause,Item("Pin",(s,k)=>s.Pin(k,true)),
+            Item("Unpin",(s,k)=>s.Pin(k,false)),Item("Free space",(s,k)=>{s.Release(k);return Task.CompletedTask;}),_detach);
+        _actions.Visible=false;
+        dock.Controls.Add(_actions);
+        dock.Controls.Add(Theme.ButtonRow(_pair,_save,_keep,_start,_open,close));
+        layout.Controls.Add(dock);
+        _poll.Tick+=(_,_)=>UpdateStatus();
+        _icon.MouseClick+=(_,_)=>{Show();WindowState=FormWindowState.Normal;Activate();};
+        FormClosing+=async (_,e)=>{
+            if(_busy || _active==null || _closing) return;
+            e.Cancel=true;
+            _busy=true;
+            _poll.Stop();
+            _icon.Visible=false;
+            await Task.Run(async ()=>await _active.DisposeAsync());
+            _active=null;
+            _busy=false;
+            _closing=true;
+            BeginInvoke(Close);
+        };
+        FormClosed+=(_,_)=>{_icon.Dispose();_poll.Dispose();};
+#else
         layout.Controls.Add(Theme.ButtonRow(_save,_keep,close));
+#endif
         Controls.Add(layout);
         FormClosing+=(_,e)=>{if (_busy){_cancel.Cancel();e.Cancel=true;_status.Text="Stopping safely...";}};
         FormClosed+=(_,_)=>_cancel.Dispose();
@@ -63,14 +138,29 @@ internal sealed class MixedReview : Form
         _save.Enabled=_rows.CheckedItems.Count>0;
     }
 
-    private async Task Scan()
+    private async Task Scan(string? folder=null)
     {
         _busy=true;
+#if PORTABLE_CFAPI && !LIVE_LAB
+        _pair.Enabled=_open.Enabled=false;
+        _save.Enabled=_keep.Enabled=false;
+        _library=null;
+        _rows.Items.Clear();
+#endif
         _summary.Text="Creating an isolated pair and hashing regular local files...";
         try
         {
             var token=_cancel.Token;
-            var library=await Task.Run(()=>new MixedLibrary(128,token));
+            var library=await Task.Run(()=>{
+#if PORTABLE_CFAPI && !LIVE_LAB
+                if (folder!=null) return MixedLibrary.SelectPair(folder);
+#endif
+                var made=new MixedLibrary(128,token);
+#if PORTABLE_CFAPI && !LIVE_LAB
+                made.SavePair();
+#endif
+                return made;
+            });
             var rows=new List<PreflightRow>();
             var report=await MigrationPreflight.ScanAsync(library.Root,library,rows.Add,cancellationToken:token);
             if(report.Partial) throw new IOException();
@@ -96,6 +186,9 @@ internal sealed class MixedReview : Form
             UpdateCount();
         }
         catch { _busy=false;_summary.Text="Incomplete scan. Nothing approved. Close to start a fresh pair."; }
+#if PORTABLE_CFAPI && !LIVE_LAB
+        finally { _pair.Enabled=_open.Enabled=true; }
+#endif
     }
 
     private async Task Save()
@@ -116,12 +209,99 @@ internal sealed class MixedReview : Form
                     includeFile: chosen.Contains);
                 if(preview.Partial || plan.Header.Count!=chosen.Count+preview.Counts[Finding.Directory])
                     throw new IOException();
+#if PORTABLE_CFAPI && !LIVE_LAB
+                _store=store;
+#endif
                 // A preview cannot sign a conversion, enable sync or alter an existing journal.
                 return plan;
             });
+#if PORTABLE_CFAPI && !LIVE_LAB
+            _plan=plan;
+            _pair.Enabled=false;
+            _start.Enabled=true;
+#endif
             _status.Text=$"Saved preview   /   {chosen.Count:N0} files   /   {plan.Excluded:N0} excluded   /   No files converted";
         }
         catch { _status.Text="Selection changed or cancelled. Keep the files. No conversion was authorized."; }
         finally { _busy=false;_sealed=true; }
     }
+
+#if PORTABLE_CFAPI && !LIVE_LAB
+    private async Task Connect(string? receipt)
+    {
+        if (_busy || _active!=null) return;
+        _busy=_sealed=true;
+        _pair.Enabled=_open.Enabled=_start.Enabled=_save.Enabled=_keep.Enabled=false;
+        _poll.Start();
+        try
+        {
+            receipt ??= SelectedSession.Approve(_library!,_plan!,_store!);
+            _root.Text=receipt;
+            _active=SelectedSession.Open(receipt);
+            _active.Converted=n=>Volatile.Write(ref _converted,n);
+            _summary.Text="Rechecking saved identities and connecting...";
+            await Task.Run(()=>_active.Start(_cancel.Token));
+            _rows.BeginUpdate();
+            _rows.Items.Clear();
+            _sealed=false;
+            _library=null;
+            foreach(var item in _active.Selection)
+                _rows.Items.Add(new ListViewItem(new[]{"Selected",item.Path,"Identity bound"}){Tag=item.Path,Checked=true});
+            _sealed=true;
+            _rows.EndUpdate();
+            _actions.Visible=!_active.Detached;
+            _pair.Visible=_save.Visible=_keep.Visible=_start.Visible=_open.Visible=false;
+            _icon.Visible=!_active.Detached;
+            _summary.Text=_active.Detached?"Detached. Local files retained.":
+                "Watching selected edits only. Keep this window open or minimized. Save the receipt path to reconnect.";
+            _root.Text=receipt;
+        }
+        catch
+        {
+            _poll.Stop();
+            _summary.Text="Connection held. Keep the workspace and receipt. Close and reconnect after review.";
+            _status.Text="Check for an open session, changed path, pending operation or registration mismatch.";
+        }
+        finally { _busy=false; }
+    }
+
+    private async Task Action(Func<SelectedSession,Task> run)
+    {
+        if(_busy || _active==null) return;
+        _busy=true;
+        _actions.Enabled=false;
+        try
+        {
+            await Task.Run(()=>run(_active));
+            if(_active.Detached)
+            {
+                _actions.Visible=_icon.Visible=false;
+                _summary.Text="Detached. Registration removed and local files retained.";
+            }
+        }
+        catch
+        {
+            MessageBox.Show(this,"Operation held. Verify the file is selected, unchanged, unpinned and fully resident. Keep both copies. If detaching was interrupted, close and reconnect using the receipt.");
+        }
+        finally { _busy=false;_actions.Enabled=true; }
+    }
+
+    private void UpdateStatus()
+    {
+        if (_busy) { _status.Text=$"Working   /   {Volatile.Read(ref _converted)} files converted this run"; return; }
+        if (_active is not {} s) return;
+        try
+        {
+            if (s.Detached) { _status.Text="All selected files restored"; _poll.Stop(); return; }
+            var p=s.Progress;
+            _pause.Text=s.Paused?"Resume":"Pause";
+            var state=s.Paused?"Paused":p?.Status??"Review required";
+            var caption="Native selection  /  "+state;
+            _icon.Text=caption[..Math.Min(63,caption.Length)];
+            _status.Text=p is { Active:true } ? $"{state}   {p.Path}   {p.Done:N0} / {p.Size:N0} B   {p.Speed:N0} B/s" :
+                $"{state}   /   Synthetic CFAPI delivery {Interlocked.Read(ref s.Delivered):N0} B   /   Network 0 B";
+        }
+        catch { _status.Text="Unable to verify the selection journal. Preserve both folders."; }
+    }
+#endif
 }

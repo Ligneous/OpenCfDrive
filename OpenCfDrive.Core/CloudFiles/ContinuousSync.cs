@@ -129,7 +129,7 @@ internal sealed class ContinuousSync : IDisposable
         _admitted = admitted;
         _store = store;
         var initialize = store.GetConfig("desktop-roots") == "";
-        if (admitted != null && admitted.Initial != initialize) throw new IOException();
+        if (admitted != null && admitted.Initial != initialize && !(admitted.Selective && admitted.Initial && !initialize)) throw new IOException();
         _files = new ContinuousFiles(Path.GetDirectoryName(store.DbPath)!, initialize, admitted);
         _scope = Digest(scope + "/" + _files.Binding);
         try
@@ -159,6 +159,17 @@ internal sealed class ContinuousSync : IDisposable
             }
         }
         catch { Dispose(); throw; }
+    }
+
+    internal static string SelectedHash(SqliteMetadataStore store, AdoptionEntry entry)
+    {
+        var state = store.Continuous(store.GetConfig("desktop-roots"), false);
+        if (state.Queue.Count != 0 || store.PendingHold() != null ||
+            !state.Files.TryGetValue(entry.Path, out var value) ||
+            JsonSerializer.Deserialize<Pair>(value) is not { } pair ||
+            !SameObject(entry.Stamp, pair.Local.Stamp) || !pair.Local.SameBytes(pair.Remote) ||
+            pair.Local.Hash == null) throw new IOException();
+        return pair.Local.Hash;
     }
 
     internal bool CanOpen()
@@ -368,9 +379,10 @@ internal sealed class ContinuousSync : IDisposable
         var approved = new Dictionary<string, Node?>(StringComparer.Ordinal);
         var left = await _files.Snapshot(_files.Local, token, (path, stamp) =>
         {
-            if (Session?.AdmitsResidentSave(path) != true || !baseline.TryGetValue(path, out var old) ||
+            if (Session?.AdmitsResidentSave(path) != true && _admitted?.Selective != true || !baseline.TryGetValue(path, out var old) ||
                 old.Local.Hash == Node.Deferred || _admitted == null) return false;
             if (SameObject(old.Local.Stamp, stamp) && _admitted.SameAdoptedFile(path, stamp)) return true;
+            if (_admitted.Selective) return false;
             var text = _store.GetConfig(SaveKey(path));
             if (text == "") return false;
             var saved = JsonSerializer.Deserialize<Replacement>(text) ?? throw new IOException();
@@ -518,6 +530,11 @@ internal sealed class ContinuousSync : IDisposable
                     throw new IOException();
             }
         }
+        if (_admitted is { Selective: true } restricted &&
+            (jobs.Any(j => !restricted.Contains(j.Change.Path) || !j.Change.Upload ||
+                j.Change.From is not { Directory: false } || j.Change.Prior == null || j.Change.To != null) ||
+             restricted.Initial && (db.Queue.Count != 0 || jobs.Length != 0 || conflicts.Count != 0)))
+            throw new IOException();
         if (jobs.Length + conflicts.Count + matched.Count + db.Queue.Count != 0)
             _store.PrepareContinuous(db, matched, jobs.Select(j => j.Job).ToArray(), conflicts, _scope);
         _admitted?.Activate(token);
@@ -564,8 +581,9 @@ internal sealed class ContinuousSync : IDisposable
         var prior = ContinuousFiles.Full(into, c.Path);
         var output = ContinuousFiles.Full(into, current);
         var adopted = _admitted?.Contains(current) == true;
+        if (_admitted is { Selective: true } && !adopted) throw new IOException();
         if (adopted && (!c.Upload || c.To != null || c.From == null || c.Prior == null)) throw new IOException();
-        var plainSave = adopted && Session?.AdmitsResidentSave(current) == true &&
+        var plainSave = adopted && (Session?.AdmitsResidentSave(current) == true || _admitted!.Selective) &&
             (reviewed || _admitted!.SameAdoptedFile(current, c.From!.Stamp)) &&
             !new CloudPlaceholderService().QueryState(input).IsPlaceholder;
         using var src = c.From == null ? null : adopted && !plainSave

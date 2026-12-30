@@ -181,6 +181,38 @@ internal sealed class NativeAdmission
         return bound;
     }
 
+    // A separate admission can project the snapshots onto the sealed selection only.
+    // No arrival, rename, deletion, replacement or new key is authorized by this ticket.
+    private AdoptionPlan? _selection;
+    private Action? _checkRegistration;
+    internal int SelectionCount => _rows.Count + _folders.Count;
+    internal bool Selective => _selection != null;
+    internal bool InSelection(string key) => _rows.ContainsKey(key) || _folders.ContainsKey(key);
+    internal bool AliasOfSelection(string key) => _rows.Keys.Concat(_folders.Keys)
+        .Any(p => string.Equals(p.Normalize(), key.Normalize(), StringComparison.OrdinalIgnoreCase));
+
+    internal static async Task<NativeAdmission> SelectedAsync(SqliteMetadataStore store, ICloudBackend backend,
+        AdoptionPlan plan, FileStream lease, EventWaitHandle owner, string root, Action check, CancellationToken token)
+    {
+        check();
+        if (plan.Header.Scope != "native:closed-selection" || plan.Excluded <= 0 ||
+            backend is not NativeKoofrBackend || await backend.CheckAsync(token) != ConnectionState.Ready ||
+            store.PendingHold() != null || !store.StillCurrent(store.ExpectedGeneration)) throw new IOException();
+        var first = store.GetConfig("SelectionActive") == "";
+        var result = new NativeAdmission(store, backend, plan.Approval, lease, owner, first, root)
+            { _selection = plan, _checkRegistration = check };
+        if (result._rootId != plan.RootId || result._rows.Count + result._folders.Count != plan.Header.Count)
+            throw new IOException();
+        foreach (var entry in store.ReviewSelection(plan))
+        {
+            var row = (entry.Directory ? result._folders : result._rows)[entry.Path];
+            if (row.FileId != unchecked((long)entry.Stamp.Id) ||
+                !entry.Directory && (row.Size != entry.Stamp.Size || row.Hash != entry.Digest))
+                throw new IOException();
+        }
+        return result;
+    }
+
     internal bool Matches(SqliteMetadataStore store, ICloudBackend backend) =>
         store == _store && backend == _backend && backend.Identity == _identity;
 
@@ -199,14 +231,20 @@ internal sealed class NativeAdmission
             _store.GetConfig(NativeRevision.Pending) != "" ||
             !SyncRootRegistrar.IsSyncRoot(_root) || _store.PendingHold() != null)
             throw new IOException();
-        if (!Initial) _store.CheckActivation(_root, _approval, _identity.ScopeDigest, _binding, false, token);
+        if (_selection != null)
+        {
+            _checkRegistration!();
+            _store.CheckSelection(_selection, _binding, Initial, false, token);
+        }
+        else if (!Initial) _store.CheckActivation(_root, _approval, _identity.ScopeDigest, _binding, false, token);
     }
 
     internal void Activate(CancellationToken token)
     {
         if (!Initial) return;
         Verify(token);
-        _store.CheckActivation(_root, _approval, _identity.ScopeDigest, _binding!, true, token);
+        if (_selection != null) _store.CheckSelection(_selection, _binding!, true, true, token);
+        else _store.CheckActivation(_root, _approval, _identity.ScopeDigest, _binding!, true, token);
         Initial = false;
     }
 
@@ -275,6 +313,7 @@ internal sealed class NativeAdmission
     {
         // Arrivals are registered before their first baseline transaction.
         // A live snapshot must still account for every attached identity.
+        if (Selective && side.Count != _rows.Count + _folders.Count) throw new IOException();
         if (_folders.Any(pair => !side.TryGetValue(pair.Key, out var item) || !item.Directory ||
             unchecked((long)item.Stamp.Id) != pair.Value.FileId) ||
             _rows.Keys.Any(key => !side.ContainsKey(key)) ||
@@ -345,7 +384,7 @@ internal sealed class NativeAdmission
         if (Initial)
         {
             file.Position = 0;
-            var digest = "md5:" + Convert.ToHexStringLower(await MD5.HashDataAsync(file, token));
+            var digest = Selective ? hash : "md5:" + Convert.ToHexStringLower(await MD5.HashDataAsync(file, token));
             if (row.Size != stamp.Size || row.Hash != digest ||
                 row.LocalWriteUtc?.ToFileTimeUtc() != stamp.WriteTime) throw new IOException();
         }

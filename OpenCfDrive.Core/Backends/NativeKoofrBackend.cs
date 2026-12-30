@@ -28,9 +28,38 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
     private CachedFile? Lookup(string path, NativeMember pin) =>
         _verified.Find(f => f.Path == path && f.Pin == pin);
 
+    // Coalesce adjacent and overlapping requests into a single complete
+    // validation. Never populate a version from independent partial replies.
+    private const int BlockSize = 128 * 1024;
+    private const int MaxBound = 32 * 1024 * 1024;
+    private sealed record VerifiedBlocks(string Path, NativeMember Pin, byte[][] Blocks)
+    {
+        internal MemoryStream Slice(long start, int count)
+        {
+            var bytes = new byte[count];
+            for (var done = 0; done < count;)
+            {
+                var part = Blocks[(start + done) / BlockSize];
+                int skip = (int)((start + done) % BlockSize);
+                int n = Math.Min(count - done, part.Length - skip);
+                part.AsSpan(skip, n).CopyTo(bytes.AsSpan(done));
+                done += n;
+            }
+            return new MemoryStream(bytes, writable: false);
+        }
+    }
+    private readonly SemaphoreSlim _fill = new(1, 1);
+    private VerifiedBlocks? _large;
+    private long _epoch;
+
     internal void EvictVerified(string path)
     {
-        lock (_leases) _verified.RemoveAll(f => f.Path == path);
+        lock (_leases)
+        {
+            _epoch++;
+            _verified.RemoveAll(f => f.Path == path);
+            if (_large?.Path == path) _large = null;
+        }
     }
 
     private void Remember(string path, NativeMember pin, byte[] bytes)
@@ -411,9 +440,18 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
         deadline.CancelAfter(TimeSpan.FromSeconds(45));
         var token = deadline.Token;
         await _reads.WaitAsync(token).ConfigureAwait(false);
-        bool reserved = false, handedOff = false;
+        bool reserved = false, handedOff = false, filling = false;
+        long requested = length, start = offset, epoch;
+        bool blocks = bound && size > 256 * 1024;
         try
         {
+            lock (_leases) epoch = _epoch;
+            if (blocks)
+            {
+                if (size > MaxBound || size > _scratchBudget) throw Invalid();
+                await _fill.WaitAsync(token).ConfigureAwait(false);
+                filling = true;
+            }
             await VerifyVersion(path, pin, token).ConfigureAwait(false);
             if (size == 0)
             {
@@ -424,11 +462,23 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
             var temp = Path.GetTempPath();
             lock (_leases)
             {
+                if (epoch != _epoch) throw Invalid();
+                var warm = blocks && _large?.Path == path && _large.Pin == pin;
+                if (blocks && !warm) { offset = 0; length = size; }
                 if (length > _scratchBudget - _reserved ||
                     new DriveInfo(Path.GetPathRoot(temp)!).AvailableFreeSpace < length + _reserved + (64L << 20))
                     throw Invalid();
                 _reserved += length;
                 reserved = true;
+                if (warm)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var ready = new Lease(this, _large!.Slice(start, (int)requested), requested);
+                    _leases.Add(ready);
+                    Interlocked.Add(ref _cached, requested);
+                    handedOff = true;
+                    return ready;
+                }
                 if (bound && Lookup(path, pin) is { } hit)
                 {
                     token.ThrowIfCancellationRequested();
@@ -482,6 +532,29 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
                         StringComparison.OrdinalIgnoreCase)) throw Invalid();
                 await VerifyVersion(path, pin, token).ConfigureAwait(false);
                 output.Position = 0;
+                if (blocks)
+                {
+                    var parts = new byte[(size + BlockSize - 1) / BlockSize][];
+                    for (int i = 0; i < parts.Length; i++)
+                    {
+                        parts[i] = new byte[Math.Min(BlockSize, size - (long)i * BlockSize)];
+                        await output.ReadExactlyAsync(parts[i], token).ConfigureAwait(false);
+                    }
+                    output.Dispose();
+                    var version = new VerifiedBlocks(path, pin, parts);
+                    var slice = version.Slice(start, (int)requested);
+                    lock (_leases)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        if (epoch != _epoch) throw Invalid();
+                        _large = version;
+                        var result = new Lease(this, slice, requested);
+                        _leases.Add(result);
+                        _reserved -= length - requested;
+                        handedOff = true;
+                        return result;
+                    }
+                }
                 byte[]? complete = null;
                 if (bound && length == size && length <= 256 * 1024)
                 {
@@ -492,6 +565,7 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
                 lock (_leases)
                 {
                     token.ThrowIfCancellationRequested();
+                    if (epoch != _epoch) throw Invalid();
                     if (complete != null) Remember(path, pin, complete);
                     var lease = new Lease(this, output, length);
                     _leases.Add(lease);
@@ -503,6 +577,7 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
         }
         finally
         {
+            if (filling) _fill.Release();
             if (!handedOff)
             {
                 if (reserved) lock (_leases) _reserved -= length;
@@ -553,6 +628,7 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
         lock (_leases)
         {
             _verified.Clear();
+            _large = null;
             open = [.. _leases];
         }
         foreach (var lease in open) lease.Dispose();

@@ -12,7 +12,12 @@ namespace OpenCfDrive.App;
 // No caller-supplied paths, client credentials or existing sync roots.
 internal sealed class MixedLibrary : IRevisionInventory
 {
-    internal string Work { get; } = Directory.CreateTempSubdirectory("ocfd-selection-").FullName;
+    internal string Work { get; }
+    internal MixedLibrary(string work, string revision)
+    {
+        Work = work;
+        Revision = revision;
+    }
     internal string Root => Path.Combine(Work, "Local");
     internal string Peer => Path.Combine(Work, "Cloud");
     internal string Journal => Path.Combine(Work, "selection.db");
@@ -29,6 +34,7 @@ internal sealed class MixedLibrary : IRevisionInventory
     internal MixedLibrary(int count, CancellationToken token)
     {
         if (count is < 1 or > 2000) throw new ArgumentOutOfRangeException(nameof(count));
+        Work = Directory.CreateTempSubdirectory("ocfd-selection-").FullName;
         Directory.CreateDirectory(Root);
         Directory.CreateDirectory(Peer);
         void Save(string side, string key, byte[] bytes)
@@ -99,6 +105,47 @@ internal sealed class MixedLibrary : IRevisionInventory
         Pair("Review/case.txt",[1],[1],"Review/CASE.txt");
         Pair("Review/\u00e9.txt",[1],[1],"Review/e\u0301.txt");
     }
+
+#if PORTABLE_CFAPI && !LIVE_LAB
+    // Pair files can reopen unopened synthetic workspaces only. Approval
+    // and recovery use distinct records and never come from this inventory.
+    private sealed record Pair(string Work, string Local, string Remote, string Revision,
+        Dictionary<string,List<CloudItem>> Items);
+    private static readonly byte[] Entropy = "OpenCfDrive.MixedPair.31"u8.ToArray();
+
+    internal void SavePair()
+    {
+        var pair = new Pair(Work, Id(Root), Id(Peer), Revision, _tree);
+        using var file = new FileStream(Path.Combine(Work,"inventory.pair"),FileMode.CreateNew,FileAccess.Write,FileShare.None);
+        file.Write(ProtectedData.Protect(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(pair),
+            Entropy, DataProtectionScope.CurrentUser));
+        file.Flush(true);
+    }
+
+    private static string Id(string path) =>
+        OpenCfDrive.Core.CloudFiles.CloudPlaceholderService.RootIdentity(path) ?? throw new IOException();
+
+    internal static MixedLibrary SelectPair(string folder)
+    {
+        var work = Path.GetFullPath(folder);
+        if (Path.GetDirectoryName(work)!=Path.TrimEndingDirectorySeparator(Path.GetTempPath()) ||
+            !Path.GetFileName(work).StartsWith("ocfd-selection-",StringComparison.Ordinal)) throw new IOException();
+        using var parent = new LocalInventory(work,null);
+        var file = Path.Combine(work,"inventory.pair");
+        using var meta = LocalInventory.Open(file,false);
+        if (LocalInventory.Inspect(meta,false).Size is <=0 or >1048576) throw new IOException();
+        var data = ProtectedData.Unprotect(File.ReadAllBytes(file),Entropy,DataProtectionScope.CurrentUser);
+        var pair = System.Text.Json.JsonSerializer.Deserialize<Pair>(data) ?? throw new IOException();
+        var library = new MixedLibrary(work,pair.Revision);
+        if (work!=pair.Work || Id(library.Root)!=pair.Local || Id(library.Peer)!=pair.Remote ||
+            File.Exists(library.Journal) || File.Exists(Path.Combine(work,"resume.selection"))) throw new IOException();
+        using var local = new LocalInventory(library.Root,null);
+        using var cloud = new LocalInventory(library.Peer,null);
+        library._tree.Clear();
+        foreach (var (key,items) in pair.Items) library._tree.Add(key,items);
+        return library;
+    }
+#endif
 
     private static byte[] Archive(bool office)
     {

@@ -28,6 +28,15 @@ try {
     $a.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($self,'FullControl','Allow'))
     Set-Acl $secret $a
     if ([IO.File]::ReadAllBytes($secret).Length -ne 32) { throw 'Fixture' }
+    # Retain the actual signed proposal and its observation under the issuer ACL.
+    $env:OCFD_WITNESS_RUNNER = $here
+    try {
+        go test -C tools/KoofrContract -mod=readonly -count=1 -tags writelab -run '^TestIsolatedWitness$' -v ./cmd/writegate
+        if ($LASTEXITCODE) { throw 'Witness consumption' }
+    } finally { Remove-Item Env:OCFD_WITNESS_RUNNER }
+    $witness = @(Get-ChildItem -LiteralPath $here -File -Filter 'isolate-*')
+    if ($witness.Count -ne 2) { throw 'Missing witness receipt' }
+    foreach ($file in $witness) { Set-Acl -LiteralPath $file.FullName -AclObject $a }
     # The non-interactive peer has no write access to the script, canary or state.
     @'
 $ErrorActionPreference = 'Stop'
@@ -40,6 +49,13 @@ try {
     catch [UnauthorizedAccessException] {}
     try { [IO.File]::WriteAllText($secret,'changed'); throw 'Mutable' }
     catch [UnauthorizedAccessException] {}
+    foreach ($suffix in 'reserved','observation') {
+        $marker = Join-Path $PSScriptRoot ("isolate-" + ("3" * 32) + "." + $suffix)
+        try { [void][IO.File]::ReadAllBytes($marker); throw 'Exposed witness' }
+        catch [UnauthorizedAccessException] {}
+        try { [IO.File]::WriteAllText($marker,'changed'); throw 'Mutable witness' }
+        catch [UnauthorizedAccessException] {}
+    }
     # Fixed invalid, allowed and revoked requests. No caller path or URL.
     foreach ($i in 2,1,1) {
         $pipe.WriteByte($i)
@@ -133,6 +149,10 @@ try {
 } finally {
     if ($pipe) { $pipe.Dispose() }
     if ($task) { Unregister-ScheduledTask -TaskName $id -Confirm:$false }
+    foreach ($suffix in 'reserved','observation') {
+        $marker = Join-Path $here ("isolate-" + ("3" * 32) + "." + $suffix)
+        if (Test-Path -LiteralPath $marker) { Remove-Item -LiteralPath $marker }
+    }
     foreach ($file in @($secret,$scriptFile)) {
         if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
     }

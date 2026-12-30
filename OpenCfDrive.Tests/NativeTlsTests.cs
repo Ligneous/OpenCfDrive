@@ -179,6 +179,41 @@ public sealed class NativeTlsTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task LargeBoundCallbacksShareOnlyCompleteVerifiedBlocks()
+    {
+        var content = new byte[(4 << 20) + 9];
+        new Random(31).NextBytes(content);
+        var files = new Dictionary<string, byte[]> { ["video"] = content };
+        await using var server = new NativeTlsFixture(files);
+        using var backend = server.Connect();
+        var reader = await backend.BindVersionAsync(await backend.StatAsync("video", default), default);
+        async Task Read(int offset, int count)
+        {
+            await using var stream = await reader.OpenRangeAsync("video", offset, count);
+            var slice = new byte[count];
+            await stream.ReadExactlyAsync(slice);
+            Assert.Equal(-1, stream.ReadByte());
+            Assert.Equal(content.AsSpan(offset, count).ToArray(), slice);
+        }
+        await Task.WhenAll(Enumerable.Range(0, 10).Select(i => Read((i + 1) * 131072 - 7, 4096)));
+        await Read(content.Length - 9, 9);
+        Assert.Equal(1, server.ContentRequests);
+        Assert.Equal(content.Length, backend.BytesReceived);
+        Assert.Equal(9 * 4096 + 9, backend.BytesFromCache);
+        using var stop = new CancellationTokenSource();
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reader.OpenRangeAsync("video", 5, 10, stop.Token));
+        await Refused(() => reader.OpenRangeAsync("video", content.Length, 1));
+        backend.EvictVerified("video");
+        await Read(0, 1024);
+        Assert.Equal(2, server.ContentRequests);
+        content[0] ^= 1;
+        await Refused(() => reader.OpenRangeAsync("video", 131072, 2));
+        Assert.Equal(0, backend.ReservedBytes);
+        Assert.Equal(2, server.ContentRequests);
+    }
+
+    [Fact]
     public async Task BoundCacheSurvivesAlternatingFilesButNeverOverridesVersionOrLeaseChecks()
     {
         var files = new Dictionary<string, byte[]> { ["left"] = "fixture-a"u8.ToArray(), ["right"] = "fixture-b"u8.ToArray() };

@@ -263,7 +263,7 @@ public sealed partial class SqliteMetadataStore
     {
         using var ownership = reviewLease == null ? OwnRoot(root) : null;
         Owner(approval);
-        if (GetConfig("AdoptionActivated") != "" || GetConfig("SelectionRetiring") != "") throw ChangedPlan();
+        if (GetConfig("AdoptionActivated") != "" || GetConfig("SelectionRetiring") != "" || GetConfig("SelectionActive") != "") throw ChangedPlan();
         using var lease = reviewLease == null ? AcquireAdoption() : null;
         using var db = OpenGuard();
         using var cmd = db.CreateCommand();
