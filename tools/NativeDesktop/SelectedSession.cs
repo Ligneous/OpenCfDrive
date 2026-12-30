@@ -196,44 +196,56 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
         await _epoch!.DrainAsync(token);
         _connection!.Dispose();
         _connection=null;
-        try
+        // Keep a provider attached during conversion. Pending keys still
+        // reject reads until the new identity and its receipt commit together.
+        _epoch.Replace(this);
+        ConnectReader();
+        foreach (var (key,op) in pending)
         {
-            foreach (var (key,op) in pending)
+            var before=Current(key);
+            var next=ContinuousSync.VerifiedSelection(before,db.Files[key]);
+            using var pins=new Pins();
+            Parents(pins,next);
+            Peer(pins,next,next.Digest);
+            var path=ContinuousFiles.Full(Root,key);
+            using var held=LocalInventory.Open(path,false);
+            var state=_cloud.QueryState(path);
+            long id=unchecked((long)next.Stamp.Id);
+            Require(!state.Partial && state.FileId==id);
+            if (state.IsPlaceholder) NativeAdmission.CheckIdentity(held,id,key);
+            Require((state.IsPlaceholder?LocalInventory.InspectResident(held,id):LocalInventory.Inspect(held,false))==next.Stamp);
+            using var stream=File.OpenRead(path);
+            Require(Hash(stream)==next.Digest);
+            Check();
+            token.ThrowIfCancellationRequested();
+            var identity=CloudPlaceholderService.BuildFileIdentity(key);
+            using var metadata=CreateFileW(path,0x40080,FileShare.ReadWrite | FileShare.Delete,
+                IntPtr.Zero,FileMode.Open,0x00300000,IntPtr.Zero);
+            Require(!metadata.IsInvalid);
+            if (!state.IsPlaceholder)
             {
-                var before=Current(key);
-                var next=ContinuousSync.VerifiedSelection(before,db.Files[key]);
-                using var pins=new Pins();
-                Parents(pins,next);
-                Peer(pins,next,next.Digest);
-                var path=ContinuousFiles.Full(Root,key);
-                using var held=LocalInventory.Open(path,false);
-                var state=_cloud.QueryState(path);
-                long id=unchecked((long)next.Stamp.Id);
-                Require(!state.Partial && state.FileId==id);
-                if (state.IsPlaceholder) NativeAdmission.CheckIdentity(held,id,key);
-                Require((state.IsPlaceholder?LocalInventory.InspectResident(held,id):LocalInventory.Inspect(held,false))==next.Stamp);
-                using var stream=File.OpenRead(path);
-                Require(Hash(stream)==next.Digest);
-                Check();
-                token.ThrowIfCancellationRequested();
-                var identity=CloudPlaceholderService.BuildFileIdentity(key);
-                if (!state.IsPlaceholder) Require(_cloud.ConvertToPlaceholder(path,identity,true));
-                else if (!state.InSync) Require(_cloud.MarkInSync(path,identity));
-                Checkpoint?.Invoke("version");
-                NativeAdmission.CheckIdentity(held,id,key);
-                stream.Position=0;
-                Require(LocalInventory.InspectResident(held,id)==next.Stamp && Hash(stream)==next.Digest &&
-                    _cloud.QueryState(path) is { Partial:false, InSync:true });
-                Store.PublishSelection(_entries[key],before,next,op,db.Files[key]);
-                _admission!.ReloadSelected(key);
+                var pin=GCHandle.Alloc(identity,GCHandleType.Pinned);
+                try
+                {
+                    Marshal.ThrowExceptionForHR(CfApi.CfConvertToPlaceholder(metadata.DangerousGetHandle(),
+                        pin.AddrOfPinnedObject(),(uint)identity.Length,CF_CONVERT_FLAGS.CF_CONVERT_FLAG_MARK_IN_SYNC,
+                        out _,IntPtr.Zero));
+                }
+                finally { pin.Free(); }
             }
-        }
-        finally
-        {
-            _epoch.Replace(this);
-            ConnectReader();
+            else if (!state.InSync) Marshal.ThrowExceptionForHR(CfSetInSyncState(metadata,1,0,IntPtr.Zero));
+            Checkpoint?.Invoke("version");
+            NativeAdmission.CheckIdentity(held,id,key);
+            stream.Position=0;
+            Require(LocalInventory.InspectResident(held,id)==next.Stamp && Hash(stream)==next.Digest &&
+                _cloud.QueryState(path) is { Partial:false, InSync:true });
+            Store.PublishSelection(_entries[key],before,next,op,db.Files[key]);
+            _admission!.ReloadSelected(key);
         }
     }
+
+    [DllImport("cldapi.dll", ExactSpelling=true)]
+    private static extern int CfSetInSyncState(SafeFileHandle file,int state,uint flags,IntPtr usn);
 
     internal async Task Start(CancellationToken token)
     {
