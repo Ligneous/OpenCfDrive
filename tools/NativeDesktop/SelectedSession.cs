@@ -196,7 +196,8 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
             }
             int count=0;
             var target = new HostedVerifier(Root,Library.Journal,_cloud,Library,plan,()=>{
-                Converted?.Invoke(++count);
+                count++;
+                Converted?.Invoke(count);
                 if (count==3) Checkpoint?.Invoke("convert");
             }) { Scope=MixedLibrary.Scope,VerifyTemporaryOwner=Check };
             var result=await Store.AdoptAsync(Root,plan.Approval,target,null,token);

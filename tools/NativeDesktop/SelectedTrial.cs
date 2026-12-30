@@ -29,12 +29,14 @@ internal static class SelectedTrial
                 await using var session=SelectedSession.Open(file);
                 session.Checkpoint=point=>{
                     if (point!=stop) return;
+                    Report($"Selection checkpoint {point}, {session.Hashed} verified hash bytes, {session.Delivered} CFAPI bytes.");
                     File.WriteAllText(file+".next",Environment.ProcessId.ToString());
                     File.Move(file+".next",file+"."+stop);
                     token.WaitHandle.WaitOne();
                     throw new TimeoutException();
                 };
                 await session.Start(token);
+                Report($"Selection verified {session.Hashed} hash bytes, {session.Delivered} delivered on {stop}.");
                 if (stop=="restore") await session.Detach(token);
                 return 3;
             }
@@ -55,6 +57,7 @@ internal static class SelectedTrial
                 using var child=Process.Start(new ProcessStartInfo(Environment.ProcessPath!)
                     { UseShellExecute=false,ArgumentList={"--selection-trial",point,ticket} })!;
                 while (!File.Exists(ticket+"."+point) && !child.HasExited) await Task.Delay(50,token);
+                if (child.HasExited) Report($"Selection child exited before {point} with code {child.ExitCode}.");
                 Require(!child.HasExited && File.ReadAllText(ticket+"."+point)==child.Id.ToString());
                 Report($"Selection reached {point}.");
                 child.Kill();
