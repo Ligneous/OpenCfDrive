@@ -1,6 +1,5 @@
 #if MANAGED
 using System.Net;
-using System.Net.Http.Json;
 
 internal sealed class Synthetic(Grant grant) : HttpMessageHandler
 {
@@ -24,7 +23,13 @@ internal sealed class Synthetic(Grant grant) : HttpMessageHandler
             "info" when key==grant.Root+"/large.txt"=>large,
             _=>throw new InvalidDataException()
         };
-        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK){Content=JsonContent.Create(response, options:new System.Text.Json.JsonSerializerOptions())});
+        var body = System.Text.Json.JsonSerializer.Serialize(response);
+        if (request.RequestUri.AbsolutePath.EndsWith("/list",StringComparison.Ordinal))
+            body = body.PadRight(32768);
+        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content=new StringContent(body,System.Text.Encoding.UTF8,"application/json")
+        });
     }
 }
 #endif

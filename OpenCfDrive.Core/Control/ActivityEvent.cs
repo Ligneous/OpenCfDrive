@@ -3,7 +3,7 @@ namespace OpenCfDrive.Core.Control;
 public enum ActivityKind
 {
     Upload, Download, RemoteAdd, LocalAdd, LocalDelete, RemoteDelete, Move, Rename, Release, Pin, Unpin,
-    Adopt, Conflict, Pause, Retry, Block, Review, Recovery
+    Adopt, Conflict, Pause, Retry, Block, Review, Recovery, Detach
 }
 
 // Acknowledged records a reply without independent proof of the resulting object.

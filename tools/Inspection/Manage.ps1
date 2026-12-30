@@ -123,7 +123,8 @@ if ($Fixture) {
     $LocalRoot="$base\Sample"
     $grant=@{Binding=$id; Until=[DateTimeOffset]::UtcNow.AddHours(1).ToUnixTimeSeconds(); Limit=32; Remaining=500
         Account=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::ASCII.GetBytes('synthetic')))
-        Email='inspection@example.invalid'; Mount='primary'; Root='/ocfd-lab-synthetic/library23/example'
+        Email='inspection@example.invalid'; Mount='primary'; Root='/ocfd-lab-synthetic/review/例/example'
+        ApprovedRoot='/ocfd-lab-synthetic/review'; ListingSlots=4
         Addresses=@('192.0.2.1'); Restricted=@(); Anchor='0'*64}
 } else {
     if ($GrantHash -notmatch '^[0-9A-F]{64}$' -or (Get-FileHash $Delegation).Hash -ne $GrantHash) { throw 'No reserved delegation' }
@@ -131,7 +132,13 @@ if ($Fixture) {
     if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($payload)) -ne $GrantHash) { throw 'Delegation changed' }
     $grant=[Text.Encoding]::UTF8.GetString($payload)|ConvertFrom-Json
     $id=$grant.Binding
-    if ($id -notmatch '^[0-9a-f]{32}$' -or $grant.Root -notmatch '^/ocfd-lab-[0-9a-f]{32}/library23/' -or
+    $legacy = $grant.Root -cmatch '^/ocfd-lab-[0-9a-f]{32}/library23/.+'
+    if ($grant.PSObject.Properties['ApprovedRoot']) {
+        $anchor = $grant.ApprovedRoot
+        $legacy = $anchor -is [string] -and $anchor -cmatch '^/ocfd-lab-[0-9a-f]{32}/[^/].*' -and
+            ($grant.Root.Equals($anchor,[StringComparison]::Ordinal) -or $grant.Root.StartsWith($anchor+'/',[StringComparison]::Ordinal))
+    }
+    if ($id -notmatch '^[0-9a-f]{32}$' -or !$legacy -or
         $grant.Until -le [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -or $grant.Until -gt [DateTimeOffset]::UtcNow.AddHours(24).ToUnixTimeSeconds() -or
         $grant.Remaining -lt 500 -or $grant.Limit -notin (1..480) -or $grant.Package -ne $ManifestHash -or
         $LocalRoot -ne $grant.LocalRoot -or $ReaderSid -ne $grant.ReaderSid) { throw 'Delegation mismatch' }

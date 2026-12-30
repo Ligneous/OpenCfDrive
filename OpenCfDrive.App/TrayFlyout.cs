@@ -577,6 +577,7 @@ internal sealed class TransferListBox : ListBox
                     ActivityKind.Move => $"Moved from {e.Path}",
                     ActivityKind.Rename => $"Renamed from {e.Path}",
                     ActivityKind.Adopt => "Adopted on this device",
+                    ActivityKind.Detach => "Restored as a local file",
                     ActivityKind.Conflict => "Conflict copy kept",
                     _ => e.Kind.ToString()
                 },
@@ -789,6 +790,7 @@ internal sealed class TransferListBox : ListBox
                 ActivityKind.Review => "◇",
                 ActivityKind.Pin => "+",
                 ActivityKind.Unpin => "−",
+                ActivityKind.Detach => "↩",
                 ActivityKind.Adopt => "✓",
                 _ => "!"
             };

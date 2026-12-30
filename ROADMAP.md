@@ -2,9 +2,13 @@
 
 The fork retains general cloud support. Work proceeds in order of data risk. See [baseline evidence](docs/custom/baseline.md), [design and integration risks](docs/custom/design.md) and [contributor instructions](AGENTS.md).
 
+## Current product gate
+
+Use the independent account and the [representative mixed library](docs/custom/mixed-selection.md) for adoption, recall, everyday editing and recovery work. Keep personal account access closed. Complete a protected partial handoff and test change detection for excluded objects before enabling continuous sync on mixed roots. Exercise multi-file verified reads, bounded recovery capacity and a separate review of unresolved operations. A matching later observation cannot release a write hold.
+
 ## Baseline
 
-The [standalone inspection candidate](docs/custom/inspection.md) consumes metadata and hashes regular local files without linking the sync client. The [managed candidate](docs/custom/managed-inspection.md) separates the Reader, metadata service and one-use issuer. Validate the live test account under the installed identities, loss of the witness, effective tunnel routing, bounded remote continuation and replacement of an interrupted installation. Keep synthetic page tests distinct from provider evidence. Production inspection remains locked. Preserve the unresolved removal journal and both retained versions. Never infer its outcome from later visibility.
+The [standalone inspection candidate](docs/custom/inspection.md) consumes metadata and hashes regular local files without linking the sync client. The [managed candidate](docs/custom/managed-inspection.md) separates the Reader, metadata service and one-use issuer. The initial isolated metadata visit used the installed identities. Keep testing witness loss, effective routing, bounded remote continuation and replacement of an interrupted installation. Keep synthetic page tests distinct from provider evidence. Production inspection remains locked. Preserve the unresolved removal journal and both retained versions. Never infer its outcome from later visibility.
 
 The [inspection client](docs/custom/native.md#inspection-and-retirement) can compare enrolled ordinary files without creating a sync root. Keep privileged deployment separate from the disposable application boundary test. Prioritize persistent inspection checkpoints, enforced broker-only network access, independent rollback detection and safe reconciliation of interrupted revisions. Conditional removal is restricted to separately designated disposable trials. General deletion and remote moves stay disabled.
 

@@ -428,6 +428,12 @@ public sealed class ActivityHistoryForm : Form
             "Pin removed. This does not confirm that space was released.",
         ActivityState.Succeeded when entry.Kind == ActivityKind.Release && entry.Released == null =>
             "Space released was not measured. File size is not a measurement of reclaimed space.",
+        ActivityState.Succeeded when entry is { Kind: ActivityKind.Download, Backend: "native-desktop", Reason: "Hydrated" } =>
+            "Bytes delivered to Windows include verified cache hits. This count does not measure network traffic.",
+        ActivityState.Succeeded when entry.Kind == ActivityKind.Detach =>
+            "Restored as an ordinary resident file. Other items may still need review.",
+        ActivityState.Running when entry.Kind == ActivityKind.Detach =>
+            "Restoration pending. Keep local data and the registration until recovery finishes.",
         ActivityState.Succeeded when entry.Kind == ActivityKind.Adopt =>
             "Existing file adopted. Adoption alone does not authorize syncing the entire folder.",
         _ => ""

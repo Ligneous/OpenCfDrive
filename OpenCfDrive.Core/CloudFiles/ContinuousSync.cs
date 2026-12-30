@@ -171,6 +171,8 @@ internal sealed class ContinuousSync : IDisposable
 
     private void Show(DesktopProgress progress)
     {
+        if (_files.Headroom is { } free)
+            progress = progress with { RecoverySlots = free.Slots, RecoveryBytes = free.Bytes };
         Volatile.Write(ref _progress, progress);
         Observe?.Invoke(progress);
     }

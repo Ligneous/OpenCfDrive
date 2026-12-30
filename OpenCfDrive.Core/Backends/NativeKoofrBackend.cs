@@ -17,10 +17,28 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
     private readonly HttpClient _http;
     private readonly Func<AuthenticationHeaderValue> _credential;
     private readonly SemaphoreSlim _reads = new(2);
-    // Retain at most one complete digest-verified small file in this session.
+    // Retain at most four complete digest-verified small files in this session.
     // A partial response never becomes a reusable block or a version proof.
     private sealed record CachedFile(string Path, NativeMember Pin, byte[] Bytes);
-    private CachedFile? _lastFull;
+    private readonly List<CachedFile> _verified = [];
+    private long _cached;
+    internal long BytesFromCache => Interlocked.Read(ref _cached);
+
+    // All calls hold _leases. Each hit still needs fresh metadata evidence.
+    private CachedFile? Lookup(string path, NativeMember pin) =>
+        _verified.Find(f => f.Path == path && f.Pin == pin);
+
+    internal void EvictVerified(string path)
+    {
+        lock (_leases) _verified.RemoveAll(f => f.Path == path);
+    }
+
+    private void Remember(string path, NativeMember pin, byte[] bytes)
+    {
+        _verified.RemoveAll(f => f.Path == path);
+        if (_verified.Count == 4) _verified.RemoveAt(0);
+        _verified.Add(new(path, pin, bytes));
+    }
     private readonly SemaphoreSlim _smallRead = new(1, 1);
     private readonly SemaphoreSlim _probes = new(1);
     private readonly bool _shareProbeIdentity;
@@ -319,7 +337,7 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
     private sealed class BoundReader(NativeKoofrBackend owner, string bound, NativeMember pin) : IRangeSource
     {
         public Task<Stream> OpenRangeAsync(string path, long offset, long length, CancellationToken cancellationToken = default) =>
-            path == bound ? owner.ReadRange(path, pin, offset, length, cancellationToken) : throw Invalid();
+            path == bound ? owner.ReadRange(path, pin, offset, length, cancellationToken, bound: true) : throw Invalid();
     }
 
     private async Task VerifyVersion(string path, NativeMember pin, CancellationToken token)
@@ -346,12 +364,18 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
         if (small) await _smallRead.WaitAsync(token).ConfigureAwait(false);
         try
         {
-            if (small && Volatile.Read(ref _lastFull) is { } cached && cached.Path == path && cached.Pin == pin)
+            CachedFile? cached;
+            lock (_leases) cached = small ? Lookup(path, pin) : null;
+            if (cached != null)
             {
                 await VerifyVersion(path, pin, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
-                _stop.Token.ThrowIfCancellationRequested();
-                cached.Bytes.AsMemory((int)offset, length).CopyTo(destination);
+                lock (_leases)
+                {
+                    _stop.Token.ThrowIfCancellationRequested();
+                    cached.Bytes.AsMemory((int)offset, length).CopyTo(destination);
+                    Interlocked.Add(ref _cached, length);
+                }
                 return length;
             }
             await using var stream = await ReadRange(path, pin, offset, length, token).ConfigureAwait(false);
@@ -361,14 +385,14 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
             lock (_leases)
             {
                 _stop.Token.ThrowIfCancellationRequested();
-                if (small && length == size) Volatile.Write(ref _lastFull, new(path, pin, buffer));
+                if (small && length == size) Remember(path, pin, buffer);
                 buffer.AsMemory().CopyTo(destination);
             }
             return length;
         }
         catch
         {
-            if (small) Volatile.Write(ref _lastFull, null);
+            if (small) lock (_leases) _verified.RemoveAll(f => f.Path == path);
             throw;
         }
         finally { if (small) _smallRead.Release(); }
@@ -379,7 +403,7 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
     public Task<Stream> OpenRangeAsync(string path, long offset, long length, CancellationToken cancellationToken = default) =>
         _pins.TryGetValue(path, out var pin) ? ReadRange(path, pin, offset, length, cancellationToken) : throw Invalid();
 
-    private async Task<Stream> ReadRange(string path, NativeMember pin, long offset, long length, CancellationToken cancellationToken)
+    private async Task<Stream> ReadRange(string path, NativeMember pin, long offset, long length, CancellationToken cancellationToken, bool bound = false)
     {
         if (pin.Size is not long size || offset < 0 || length < 0 || length == 0 && size != 0 ||
             length > size || offset > size - length || length > _scratchBudget) throw Invalid();
@@ -405,6 +429,16 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
                     throw Invalid();
                 _reserved += length;
                 reserved = true;
+                if (bound && Lookup(path, pin) is { } hit)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var slice = new MemoryStream(hit.Bytes, (int)offset, (int)length, writable:false, publiclyVisible:false);
+                    var lease = new Lease(this, slice, length);
+                    _leases.Add(lease);
+                    Interlocked.Add(ref _cached, length);
+                    handedOff = true;
+                    return lease;
+                }
             }
             using var request = Request("/content" + Mount + "/files/get" + Query(path));
             var last = offset + length - 1;
@@ -448,9 +482,17 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
                         StringComparison.OrdinalIgnoreCase)) throw Invalid();
                 await VerifyVersion(path, pin, token).ConfigureAwait(false);
                 output.Position = 0;
+                byte[]? complete = null;
+                if (bound && length == size && length <= 256 * 1024)
+                {
+                    complete = new byte[(int)length];
+                    await output.ReadExactlyAsync(complete, token).ConfigureAwait(false);
+                    output.Position = 0;
+                }
                 lock (_leases)
                 {
                     token.ThrowIfCancellationRequested();
+                    if (complete != null) Remember(path, pin, complete);
                     var lease = new Lease(this, output, length);
                     _leases.Add(lease);
                     handedOff = true;
@@ -470,7 +512,7 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
     }
 
     // Keep both limits until the reader actually leaves the caller's hands.
-    private sealed class Lease(NativeKoofrBackend owner, FileStream file, long length) : Stream
+    private sealed class Lease(NativeKoofrBackend owner, Stream file, long length) : Stream
     {
         public override bool CanRead => file.CanRead;
         public override bool CanSeek => file.CanSeek;
@@ -510,7 +552,7 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
         Lease[] open;
         lock (_leases)
         {
-            Volatile.Write(ref _lastFull, null);
+            _verified.Clear();
             open = [.. _leases];
         }
         foreach (var lease in open) lease.Dispose();

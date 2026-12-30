@@ -159,11 +159,15 @@ internal sealed class Report : IDisposable
         using var summary = Command("""
             UPDATE status SET note=(SELECT count(*) || ' paths    •    ' || coalesce(sum(state=1),0) ||
                 ' matched    •    ' || coalesce(sum(localBytes),0) || ' local bytes    •    ' || $requests ||
-                ' requests    •    ' || $remaining || ' left' FROM finding);
+                ' requests    •    ' || $remaining FROM finding);
             COMMIT;
             """);
         summary.Parameters.AddWithValue("$requests",receipt.Requests);
-        summary.Parameters.AddWithValue("$remaining",receipt.Remaining);
+#if OFFLINE_INSPECTION
+        summary.Parameters.AddWithValue("$remaining","offline");
+#else
+        summary.Parameters.AddWithValue("$remaining",receipt.Remaining + " left");
+#endif
         summary.ExecuteNonQuery();
     }
 

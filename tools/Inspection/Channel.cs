@@ -19,6 +19,16 @@ internal sealed record Scope(string Binding, long Until, string Root, string Clo
     internal static Scope Load(bool broker, bool witness = false)
     {
         var s = JsonSerializer.Deserialize<Scope>(File.ReadAllText(Policy))!;
+#if OFFLINE_INSPECTION
+#if MANAGED
+#error An offline sample can never be installed as a managed adapter.
+#endif
+        if (!s.Portable || !s.Fixture || s.Image != null || s.Until != 0 || s.Limit != 0 ||
+            s.Root != Path.Combine(Home,"Sample") || s.Cloud != "Offline inventory" ||
+            s.Subfolder != null || s.GrantHash != null || s.WitnessSid != null ||
+            !Guid.TryParseExact(s.Binding,"N",out _) || s.ReaderSid != Sid || s.BrokerSid != Sid)
+            throw new UnauthorizedAccessException();
+#else
         if (!Guid.TryParseExact(s.Binding, "N", out _) || s.Until <= DateTimeOffset.UtcNow.ToUnixTimeSeconds() ||
             s.Until > DateTimeOffset.UtcNow.AddDays(1).ToUnixTimeSeconds() ||
             Sid != (witness ? s.WitnessSid : broker ? s.BrokerSid : s.ReaderSid) || s.Portable != (s.ReaderSid == s.BrokerSid) ||
@@ -34,6 +44,7 @@ internal sealed record Scope(string Binding, long Until, string Root, string Clo
             throw new UnauthorizedAccessException();
 #else
         if (s.WitnessSid != null || witness) throw new UnauthorizedAccessException();
+#endif
 #endif
         return s;
     }

@@ -43,7 +43,7 @@
   </PropertyGroup>
   <ItemGroup Condition="'$(NativeDesktopLab)' == 'true' and '$(AdoptionLab)' == 'true'">
     <Compile Include="../tools/NativeDesktop/Desktop.cs;../tools/NativeDesktop/Worker.cs;../tools/NativeDesktop/SyntheticWriter.cs" />
-    <Compile Include="../tools/NativeDesktop/SyntheticPair.cs" />
+    <Compile Include="../tools/NativeDesktop/SyntheticPair.cs;../tools/NativeDesktop/MixedLibrary.cs;../tools/NativeDesktop/MixedReview.cs" />
     <ProjectReference Include="../OpenCfDrive.Service/OpenCfDrive.Service.csproj" />
   </ItemGroup>
   <PropertyGroup Condition="'$(HostedNative)' == 'true'">

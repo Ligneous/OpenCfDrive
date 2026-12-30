@@ -179,6 +179,39 @@ public sealed class NativeTlsTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task BoundCacheSurvivesAlternatingFilesButNeverOverridesVersionOrLeaseChecks()
+    {
+        var files = new Dictionary<string, byte[]> { ["left"] = "fixture-a"u8.ToArray(), ["right"] = "fixture-b"u8.ToArray() };
+        await using var server = new NativeTlsFixture(files);
+        using var backend = server.Connect();
+        var readers = new Dictionary<string, IRangeSource>();
+        foreach (var path in files.Keys)
+        {
+            var reader = await backend.BindVersionAsync(await backend.StatAsync(path, default), default);
+            readers.Add(path, reader);
+            await using var first = await reader.OpenRangeAsync(path, 0, 9);
+        }
+        foreach (var (path,reader) in readers)
+        {
+            await using var cached = await reader.OpenRangeAsync(path, 7, 2);
+            Assert.Equal(2, cached.Length);
+            Assert.Equal(0, cached.Position);
+            Assert.Equal(2, backend.ReservedBytes);
+            Assert.False(cached.CanWrite);
+            Assert.Equal('-', (char)cached.ReadByte());
+            Assert.Equal(files[path][8], cached.ReadByte());
+            Assert.Equal(-1, cached.ReadByte());
+        }
+        Assert.Equal(0, backend.ReservedBytes);
+        Assert.Equal(18, backend.BytesReceived);
+        Assert.Equal(4, backend.BytesFromCache);
+        files["left"] = "fixture-c"u8.ToArray();
+        await Refused(() => readers["left"].OpenRangeAsync("left", 0, 2));
+        Assert.Equal(2, server.ContentRequests);
+        Assert.Equal(4, backend.BytesFromCache);
+    }
+
+    [Fact]
     public async Task FailedAndCancelledReadsNeverSeedTheCache()
     {
         await using var server = Server();

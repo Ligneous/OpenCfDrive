@@ -8,6 +8,7 @@
     <UseWindowsForms>true</UseWindowsForms>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <DefineConstants Condition="'$(DeploymentCheck)'=='true'">$(DefineConstants);DEPLOYMENT_CHECK</DefineConstants>
+    <DefineConstants Condition="'$(OfflineInspection)'=='true'">$(DefineConstants);OFFLINE_INSPECTION</DefineConstants>
     <DefineConstants Condition="'$(ManagedInspection)'=='true'">$(DefineConstants);MANAGED</DefineConstants>
   </PropertyGroup>
   <ItemGroup>

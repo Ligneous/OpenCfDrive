@@ -425,6 +425,10 @@ internal sealed class NativeWorker : IAsyncDisposable
                     _reviewed = true;
                     _scheduler.RequestLocalRun();
                     return $"Verified {NativeSample.Payloads().Length} • Watching temporary CFAPI root";
+#if !LIVE_LAB
+                case "cached-recall" when _reviewed:
+                    return await _lab.Recall(token, cached: true);
+#endif
                 case "recall" when _reviewed:
                     return await _lab.Recall(token);
                 case "release" when _reviewed:

@@ -24,12 +24,22 @@ internal static class NativeDesktop
                 return InspectionCheck.Run(mode, endpoint).GetAwaiter().GetResult();
 #endif
 #endif
+#if PORTABLE_CFAPI && !LIVE_LAB
+            if (args is ["--mixed-review"])
+            {
+                ApplicationConfiguration.Initialize();
+                Theme.UseColorMode(SystemColorMode.System);
+                Application.Run(new MixedReview());
+                return 0;
+            }
+#endif
             if (args is ["--worker"]) return NativeWorker.Run().GetAwaiter().GetResult();
 #if PORTABLE_CFAPI
             if (args is ["--reconnect"]) return NativeWorker.Run(reconnect: true, persistent: true).GetAwaiter().GetResult();
             if (args is ["--session"]) return NativeWorker.Run(persistent: true).GetAwaiter().GetResult();
 #endif
 #if HOSTED_NATIVE
+            if (args is ["--verify-mixed"]) return HostedMixed.Run().GetAwaiter().GetResult();
             if (args is ["--verify-scale"]) return HostedScale.Run().GetAwaiter().GetResult();
             if (args is ["--verify-hosted"])
             {
@@ -355,7 +365,13 @@ internal sealed class NativeSettings : Form
         card.Controls.Add(_batch);
         Add(card);
 #if PORTABLE_CFAPI
+#if !LIVE_LAB
+        var mixed = Theme.Button("Mixed library");
+        mixed.Click += (_, _) => { using var window = new MixedReview(); window.ShowDialog(this); };
+        Add(Theme.ButtonRow(_pause, _cancel, _power, _session, mixed, _diagnostics));
+#else
         Add(Theme.ButtonRow(_pause, _cancel, _power, _session, _diagnostics));
+#endif
         _release.Items.Add("Free space on " + PreflightPreview.NativeSample.Primary, null, (_, _) => Run("release"));
         _release.Items.Add("Free space on matched files", null, (_, _) => Run("free-samples"));
         _free.Click += (_, _) => _release.Show(_free, new Point(0, _free.Height));
@@ -575,6 +591,8 @@ internal sealed class NativeSettings : Form
             blocked ? "Keep both copies. Use Review issues in the tray menu before continuing." :
             !on ? "Start the worker to review the sample catalog." :
             IsPaused ? "Pending items are retained. Resume to continue." :
+            p is { RecoverySlots: int slots, RecoveryBytes: long bytes } ?
+                $"Recovery reserve available at last check: {slots:N0} entries, {MainForm.FormatBytes(bytes)}" :
 #if LIVE_LAB
             _reviewed ? "Local changes are monitored. Check cloud for a fresh, budgeted inventory." :
 #else

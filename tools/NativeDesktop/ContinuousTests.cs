@@ -17,8 +17,12 @@ public sealed class ContinuousTests : IDisposable
         var saved = Path.Combine(Vault, Guid.NewGuid().ToString("N") + ".saved");
         File.WriteAllText(saved, "previous");
         files.Check(4095, (512L << 20) - 8);
+        Assert.Equal((0, 0L), files.Headroom);
         Assert.Throws<ContinuousFiles.RetentionLimit>(() => files.Check(4096));
         Assert.Throws<ContinuousFiles.RetentionLimit>(() => files.Check(0, (512L << 20) - 7));
+        Assert.Null(files.Headroom);
+        files.Check();
+        Assert.Equal((4095, (512L << 20) - 8), files.Headroom);
         Assert.Equal("previous", File.ReadAllText(saved));
         Assert.Empty(Directory.GetFileSystemEntries(files.Local));
         Assert.Empty(Directory.GetFileSystemEntries(files.Remote));
