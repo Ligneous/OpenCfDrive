@@ -33,6 +33,44 @@ internal sealed class MixedReview : Form
     private bool _closing;
     private int _converted;
     private Control _actions = null!;
+    private readonly Label _recent=new(){Dock=DockStyle.Top, AutoEllipsis=true, AccessibleName="Recent activity"};
+    private readonly ContextMenuStrip _tray=new();
+    private bool _reading;
+    private async Task RefreshRecent(SelectedSession session)
+    {
+        if (_reading) return;
+        _reading=true;
+        try
+        {
+            var items=await Task.Run(()=>session.Store.Activities(limit:3,latestOnly:true));
+            if(IsDisposed || _closing || _active!=session) return;
+            static string Describe(OpenCfDrive.Core.Control.ActivityEvent e)
+            {
+                var label=e.Reason=="Hydrated" ? "Hydrated" : e.Kind.ToString();
+                var quantity=e.Released is >0 ? $"  {e.Released:N0} B freed" : e.Transferred is >0 ? $"  {e.Transferred:N0} B" : "";
+                return $"{e.Time.LocalDateTime:t}    {label} / {e.State}{quantity}    {e.Path}";
+            }
+            _recent.Text=string.Join(Environment.NewLine,items.Select(Describe));
+            _tray.Items.Clear();
+            foreach(var item in items)
+            {
+                var line=Describe(item);
+                _tray.Items.Add(line.Length>88?line[..85]+"...":line,null,(_,_)=>ShowHistory());
+            }
+            _tray.Items.Add(new ToolStripSeparator());
+            _tray.Items.Add("Activity history",null,(_,_)=>ShowHistory());
+            _tray.Items.Add(_pause.Text,null,(_,_)=>_pause.PerformClick());
+        }
+        catch { if (!IsDisposed) _recent.Text="Activity unavailable. Retain the journal."; }
+        finally { _reading=false; }
+    }
+
+    private void ShowHistory()
+    {
+        if(_active is not {} s || _closing || _busy) return;
+        using var view=new ActivityHistoryForm(s.Library.Journal,s.Root);
+        view.ShowDialog(this);
+    }
 #endif
 
     internal MixedReview()
@@ -47,7 +85,7 @@ internal sealed class MixedReview : Form
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
         for(int i=0;i<7;i++) layout.RowStyles.Add(new RowStyle(i==4?SizeType.Percent:SizeType.AutoSize,100));
         layout.Controls.Add(new Label{Text="Review a mixed library",AutoSize=true,Font=new Font("Segoe UI Semibold",17)});
-        layout.Controls.Add(new Label{Text="Synthetic Local and Cloud folders   /   Only selected, same-identity edits can propagate to Cloud.",AutoSize=true});
+        layout.Controls.Add(new Label{Text="Synthetic Local and Cloud folders   /   Only verified edits and witnessed editor saves can propagate.",AutoSize=true});
         layout.Controls.Add(_summary);
         layout.Controls.Add(_root);
         _rows.BackColor=Theme.Card;
@@ -67,7 +105,10 @@ internal sealed class MixedReview : Form
         _rows.ItemChecked+=(_,_)=>{if(!_busy && !_sealed) UpdateCount();};
 #if PORTABLE_CFAPI && !LIVE_LAB
         var history=Theme.Button("History");
-        history.Click+=(_,_)=>{if(_active is {} s) new ActivityHistoryForm(s.Library.Journal,s.Root).ShowDialog(this);};
+        history.Click+=(_,_)=>ShowHistory();
+        _icon.ContextMenuStrip=_tray;
+        _recent.Height=Font.Height*3+8;
+        _recent.DoubleClick+=(_,_)=>ShowHistory();
         var folder=Theme.Button("Open folder");
         folder.Click+=(_,_)=>{if(_active is {} s) System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(s.Root){UseShellExecute=true});};
         _pair.Click+=async (_,_)=>{
@@ -106,10 +147,12 @@ internal sealed class MixedReview : Form
             Item("Unpin",(s,k)=>s.Pin(k,false)),Item("Free space",(s,k)=>{s.Release(k);return Task.CompletedTask;}),_detach);
         _actions.Visible=false;
         dock.Controls.Add(_actions);
+        _recent.Visible=false;
+        dock.Controls.Add(_recent);
         dock.Controls.Add(Theme.ButtonRow(_pair,_save,_keep,_start,_open,close));
         layout.Controls.Add(dock);
         _poll.Tick+=(_,_)=>UpdateStatus();
-        _icon.MouseClick+=(_,_)=>{Show();WindowState=FormWindowState.Normal;Activate();};
+        _icon.MouseClick+=(_,e)=>{if(e.Button!=MouseButtons.Left)return;Show();WindowState=FormWindowState.Normal;Activate();};
         FormClosing+=async (_,e)=>{
             if(_busy || _active==null || _closing) return;
             e.Cancel=true;
@@ -122,7 +165,7 @@ internal sealed class MixedReview : Form
             _closing=true;
             BeginInvoke(Close);
         };
-        FormClosed+=(_,_)=>{_icon.Dispose();_poll.Dispose();};
+        FormClosed+=(_,_)=>{_icon.Dispose();_tray.Dispose();_poll.Dispose();};
 #else
         layout.Controls.Add(Theme.ButtonRow(_save,_keep,close));
 #endif
@@ -251,9 +294,9 @@ internal sealed class MixedReview : Form
             _rows.EndUpdate();
             _actions.Visible=!_active.Detached;
             _pair.Visible=_save.Visible=_keep.Visible=_start.Visible=_open.Visible=false;
-            _icon.Visible=!_active.Detached;
+            _recent.Visible=_icon.Visible=!_active.Detached;
             _summary.Text=_active.Detached?"Detached. Local files retained.":
-                "Watching selected edits only. Keep this window open or minimized. Save the receipt path to reconnect.";
+                "Close disconnects and retains the root. Reconnect with this receipt. Detach restores local files.";
             _root.Text=receipt;
         }
         catch
@@ -293,12 +336,13 @@ internal sealed class MixedReview : Form
         try
         {
             if (s.Detached) { _status.Text="All selected files restored"; _poll.Stop(); return; }
+            if(!_tray.Visible) _=RefreshRecent(s);
             var p=s.Progress;
             _pause.Text=s.Paused?"Resume":"Pause";
             var state=s.Paused?"Paused":p?.Status??"Review required";
             var caption="Native selection  /  "+state;
             _icon.Text=caption[..Math.Min(63,caption.Length)];
-            _status.Text=p is { Active:true } ? $"{state}   {p.Path}   {p.Done:N0} / {p.Size:N0} B   {p.Speed:N0} B/s" :
+            _status.Text=p is { Active:true } ? $"{state}   {p.Path}   {p.Done:N0} / {p.Size:N0} B   {p.Speed:N0} B/s   {p.Remaining} left ({p.RemainingBytes:N0} B)" :
                 $"{state}   /   Synthetic CFAPI delivery {Interlocked.Read(ref s.Delivered):N0} B   /   Network 0 B";
         }
         catch { _status.Text="Unable to verify the selection journal. Preserve both folders."; }

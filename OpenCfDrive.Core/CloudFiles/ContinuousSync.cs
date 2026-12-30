@@ -145,10 +145,10 @@ internal sealed class ContinuousSync : IDisposable
                 // supply a trusted path, proof of deletion or transfer result.
                 if (root == _files.Local && _admitted != null)
                 {
-                    watcher.Created += (_, e) => RememberTemp(e.FullPath);
+                    watcher.Created += (_, e) => RememberTemp(e.FullPath, created:true);
                     watcher.Changed += (_, e) => RememberTemp(e.FullPath);
                     watcher.Renamed += (_, e) => NoteRename(e);
-                    watcher.Error += (_, _) => { _writes.Clear(); _siblings.Clear(); };
+                    watcher.Error += (_, _) => { _writes.Clear(); _siblings.Clear(); _created.Clear(); };
                 }
                 watcher.Created += (_, _) => request();
                 watcher.Deleted += (_, _) => request();
@@ -266,7 +266,12 @@ internal sealed class ContinuousSync : IDisposable
     }
 
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SaveWitness[]> _siblings = new();
-    internal bool ObservedTemporary(string file) => _writes.ContainsKey(file) || _siblings.ContainsKey(file);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string,long> _created = new();
+    internal bool ObservedTemporary(string file)
+    {
+        var key = Path.GetFullPath(file);
+        return _writes.ContainsKey(key) || _siblings.ContainsKey(key);
+    }
 
     // Anonymous Office scratch names require witnessing the original sibling
     // before the rename. Never infer the source from a changed destination ID.
@@ -308,8 +313,25 @@ internal sealed class ContinuousSync : IDisposable
         catch (Exception) { _siblings.TryRemove(path,out _); }
     }
 
-    private void RememberTemp(string path)
+    private void RememberTemp(string path, bool created=false)
     {
+        if (_admitted?.Selective == true)
+        {
+            var now=Environment.TickCount64;
+            if (created)
+            {
+                foreach (var pair in _created)
+                {
+                    if (now-pair.Value<=30000) continue;
+                    _created.TryRemove(pair.Key,out _);
+                    _writes.TryRemove(pair.Key,out _);
+                    _siblings.TryRemove(pair.Key,out _);
+                }
+                if (_created.Count>=128) return;
+                _created[path]=now;
+            }
+            if (!_created.TryGetValue(path,out var since) || now-since>30000) return;
+        }
         if (_admitted?.Selective == true && SaveDestination(Path.GetFileName(path)) == null)
         {
             RememberSiblings(path);
@@ -342,6 +364,7 @@ internal sealed class ContinuousSync : IDisposable
 
     private void NoteRename(RenamedEventArgs args)
     {
+        _created.TryRemove(args.OldFullPath,out _);
         if (_siblings.TryRemove(args.OldFullPath,out var potential))
             foreach (var item in potential)
                 if (args.FullPath == ContinuousFiles.Full(_files.Local,item.Destination))
