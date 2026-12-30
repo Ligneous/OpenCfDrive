@@ -110,7 +110,9 @@ jobs:
             dotnet publish OpenCfDrive.App/OpenCfDrive.App.csproj --artifacts-path "$out/selection" -o "$out/selected" -p:AdoptionLab=true -p:NativeDesktopLab=true -p:CfLab=true -p:SelectionTrial=true
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $trial = Start-Process "$out/selected/OpenCfDriveCfLab.exe" -ArgumentList '--selection-trial' -WindowStyle Hidden -PassThru
-            if (!$trial.WaitForExit(300000) -or $trial.ExitCode -ne 0) { throw "Selected continuation failed at step $($trial.ExitCode)" }
+            $exited = $trial.WaitForExit(300000)
+            Get-Content $env:GITHUB_STEP_SUMMARY | Where-Object { $_ -match '^Selection ' }
+            if (!$exited -or $trial.ExitCode -ne 0) { throw "Selected continuation failed at step $($trial.ExitCode)" }
             if ((Get-Event -SourceIdentifier NativeLab -ErrorAction SilentlyContinue) -or (Test-Path $env:RCLONE_CONFIG)) { throw 'Unexpected rclone activity' }
           } finally {
             Unregister-Event -SourceIdentifier NativeLab

@@ -29,7 +29,8 @@ internal static class SelectedTrial
                 await using var session=SelectedSession.Open(file);
                 session.Checkpoint=point=>{
                     if (point!=stop) return;
-                    File.WriteAllText(file+"."+stop,Environment.ProcessId.ToString());
+                    File.WriteAllText(file+".next",Environment.ProcessId.ToString());
+                    File.Move(file+".next",file+"."+stop);
                     token.WaitHandle.WaitOne();
                     throw new TimeoutException();
                 };
@@ -55,6 +56,7 @@ internal static class SelectedTrial
                     { UseShellExecute=false,ArgumentList={"--selection-trial",point,ticket} })!;
                 while (!File.Exists(ticket+"."+point) && !child.HasExited) await Task.Delay(50,token);
                 Require(!child.HasExited && File.ReadAllText(ticket+"."+point)==child.Id.ToString());
+                Report($"Selection reached {point}.");
                 child.Kill();
                 await child.WaitForExitAsync(token);
                 Require(child.ExitCode!=0);
@@ -62,6 +64,7 @@ internal static class SelectedTrial
             int Count(ActivityKind kind) => store.Activities(250,kind:kind,state:ActivityState.Succeeded).Count;
             await KillAt("convert");
             await KillAt("handoff");
+            Report($"Selection counts {Count(ActivityKind.Adopt)} adoption records, {plan.Header.Count} planned.");
             stage="attach";
             var selected=store.ReviewSelection(plan).Where(e=>!e.Directory).ToArray();
             Require(selected.Length==24 && Count(ActivityKind.Adopt)==plan.Header.Count &&

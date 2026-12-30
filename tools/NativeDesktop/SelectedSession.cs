@@ -35,6 +35,7 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
     private EventWaitHandle? _owner;
     private ContinuousSync? _sync;
     private SyncScheduler? _scheduler;
+    internal IEnumerable<AdoptionEntry> Selection => _entries.Values;
     internal readonly MixedLibrary Library;
     internal readonly SqliteMetadataStore Store;
     internal string Root => Library.Root;
