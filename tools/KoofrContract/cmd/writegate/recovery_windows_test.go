@@ -136,104 +136,7 @@ func TestRecoveryDispatch(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			var posts, created atomic.Int32
 			dir := t.TempDir()
-			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				const mount = `{"id":"fixture","type":"device","origin":"hosted","online":true,"isPrimary":true,"isShared":false,"owner":{"email":"test@example.invalid","id":"fixture-user"},"users":[{"id":"fixture-user"}],"groups":[],"permissions":{"OWNER":true,"READ":true,"WRITE":true},"canUpload":true,"canWrite":true,"spaceUsed":1,"spaceTotal":256,"overQuota":false,"almostOverQuota":false}`
-				obj := func(key, content string) map[string]any {
-					m := (probe.LibraryRequest{Path: key, Data: []byte(content)}).Target()
-					return map[string]any{"name": key, "type": "file", "size": m.Size, "modified": 1700000000000, "hash": m.MD5}
-				}
-				held := obj("held.md", "current")
-				item := obj("separate.md", "distinct synthetic bytes")
-				w.Header().Set("Content-Type", "application/json")
-				if r.Host != "app.koofr.net" {
-					t.Error("unexpected host")
-					w.WriteHeader(403)
-					return
-				}
-				q := r.URL.Query()
-				const api = "/api/v2/mounts/fixture"
-				root := "/ocfd-lab-" + strings.Repeat("f", 32) + "/library23"
-				switch r.URL.Path {
-				case "/api/v2/user":
-					uid := "fixture-user"
-					if scenario == "wrong-account" {
-						uid = "other"
-					}
-					json.NewEncoder(w).Encode(map[string]string{"id": uid, "email": "test@example.invalid"})
-				case "/api/v2/mounts":
-					fmt.Fprint(w, `{"mounts":[`+mount+`]}`)
-				case api:
-					fmt.Fprint(w, mount)
-				case "/api/v2/shared":
-					fmt.Fprint(w, `{"files":[]}`)
-				case api + "/files/list":
-					if q.Get("path") != root {
-						t.Error("list scope")
-					}
-					items := []any{held}
-					if created.Load() > 0 {
-						items = append(items, item)
-					}
-					json.NewEncoder(w).Encode(map[string]any{"files": items})
-				case api + "/files/info":
-					if q.Get("path") == root+"/held.md" {
-						json.NewEncoder(w).Encode(held)
-					} else if q.Get("path") == root+"/separate.md" {
-						json.NewEncoder(w).Encode(item)
-					} else {
-						t.Error("stat scope")
-					}
-				case "/content" + api + "/files/put":
-					posts.Add(1)
-					if len(q) != 4 || r.Method != "POST" || q.Get("path") != root || q.Get("filename") != "separate.md" || q.Get("autorename") != "false" || q.Get("info") != "true" {
-						t.Error("unsafe post")
-						w.WriteHeader(400)
-						return
-					}
-					f, h, e := r.FormFile("file")
-					if e != nil {
-						t.Error("multipart")
-						return
-					}
-					defer f.Close()
-					b, _ := io.ReadAll(f)
-					if h.Filename != "separate.md" || string(b) != "distinct synthetic bytes" {
-						t.Error("body")
-					}
-					if scenario == "conflict" {
-						w.WriteHeader(409)
-						return
-					}
-					if scenario == "redirect" {
-						w.Header().Set("Location", "/wrong")
-						w.WriteHeader(307)
-						return
-					}
-					if scenario == "http-error" {
-						w.WriteHeader(503)
-						return
-					}
-					created.Add(1)
-					if scenario == "lost" {
-						c, _, _ := w.(http.Hijacker).Hijack()
-						c.Close()
-						return
-					}
-					json.NewEncoder(w).Encode(item)
-				case "/content" + api + "/files/get":
-					if q.Get("path") != root+"/separate.md" {
-						t.Error("content scope")
-					}
-					b := "distinct synthetic bytes"
-					if scenario == "drift" {
-						b = "Distinct synthetic bytes"
-					}
-					fmt.Fprint(w, b)
-				default:
-					t.Error("unexpected route")
-					w.WriteHeader(404)
-				}
-			}))
+			server := dispatchServer(t, scenario, &posts, &created)
 			defer server.Close()
 			pub, priv, _ := ed25519.GenerateKey(nil)
 			f := dispatchFixture{Dir: dir, Address: server.Listener.Addr().String(), Stop: scenario, Certificate: server.Certificate().Raw, Public: pub, Start: time.Now().Unix()}
@@ -336,4 +239,106 @@ func TestRecoveryDispatch(t *testing.T) {
 			}
 		})
 	}
+}
+
+func dispatchServer(t *testing.T, scenario string, posts, created *atomic.Int32) *httptest.Server {
+	return httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		const mount = `{"id":"fixture","type":"device","origin":"hosted","online":true,"isPrimary":true,"isShared":false,"owner":{"email":"test@example.invalid","id":"fixture-user"},"users":[{"id":"fixture-user"}],"groups":[],"permissions":{"OWNER":true,"READ":true,"WRITE":true},"canUpload":true,"canWrite":true,"spaceUsed":1,"spaceTotal":256,"overQuota":false,"almostOverQuota":false}`
+		obj := func(key, content string) map[string]any {
+			m := (probe.LibraryRequest{Path: key, Data: []byte(content)}).Target()
+			return map[string]any{"name": key, "type": "file", "size": m.Size, "modified": 1700000000000, "hash": m.MD5}
+		}
+		held := obj("held.md", "current")
+		item := obj("separate.md", "distinct synthetic bytes")
+		w.Header().Set("Content-Type", "application/json")
+		if r.Host != "app.koofr.net" {
+			t.Error("unexpected host")
+			w.WriteHeader(403)
+			return
+		}
+		q := r.URL.Query()
+		const api = "/api/v2/mounts/fixture"
+		root := "/ocfd-lab-" + strings.Repeat("f", 32) + "/library23"
+		switch r.URL.Path {
+		case "/api/v2/user":
+			uid := "fixture-user"
+			if scenario == "wrong-account" {
+				uid = "other"
+			}
+			json.NewEncoder(w).Encode(map[string]string{"id": uid, "email": "test@example.invalid"})
+		case "/api/v2/mounts":
+			fmt.Fprint(w, `{"mounts":[`+mount+`]}`)
+		case api:
+			fmt.Fprint(w, mount)
+		case "/api/v2/shared":
+			fmt.Fprint(w, `{"files":[]}`)
+		case api + "/files/list":
+			if q.Get("path") != root {
+				t.Error("list scope")
+			}
+			items := []any{held}
+			if created.Load() > 0 {
+				items = append(items, item)
+			}
+			json.NewEncoder(w).Encode(map[string]any{"files": items})
+		case api + "/files/info":
+			if q.Get("path") == root+"/held.md" {
+				json.NewEncoder(w).Encode(held)
+			} else if q.Get("path") == root+"/separate.md" {
+				json.NewEncoder(w).Encode(item)
+			} else {
+				t.Error("stat scope")
+			}
+		case "/content" + api + "/files/put":
+			posts.Add(1)
+			if len(q) != 4 || r.Method != "POST" || q.Get("path") != root || q.Get("filename") != "separate.md" || q.Get("autorename") != "false" || q.Get("info") != "true" {
+				t.Error("unsafe post")
+				w.WriteHeader(400)
+				return
+			}
+			f, h, e := r.FormFile("file")
+			if e != nil {
+				t.Error("multipart")
+				return
+			}
+			defer f.Close()
+			b, _ := io.ReadAll(f)
+			if h.Filename != "separate.md" || string(b) != "distinct synthetic bytes" {
+				t.Error("body")
+			}
+			if scenario == "conflict" {
+				w.WriteHeader(409)
+				return
+			}
+			if scenario == "redirect" {
+				w.Header().Set("Location", "/wrong")
+				w.WriteHeader(307)
+				return
+			}
+			if scenario == "http-error" {
+				w.WriteHeader(503)
+				return
+			}
+			created.Add(1)
+			if scenario == "lost" {
+				c, _, _ := w.(http.Hijacker).Hijack()
+				c.Close()
+				return
+			}
+			json.NewEncoder(w).Encode(item)
+		case "/content" + api + "/files/get":
+			if q.Get("path") != root+"/separate.md" {
+				t.Error("content scope")
+			}
+			b := "distinct synthetic bytes"
+			if scenario == "drift" {
+				b = "Distinct synthetic bytes"
+			}
+			fmt.Fprint(w, b)
+		default:
+			t.Error("unexpected route")
+			w.WriteHeader(404)
+		}
+	}))
+
 }
