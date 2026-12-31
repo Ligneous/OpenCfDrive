@@ -282,7 +282,7 @@ internal sealed class MixedReview : Form
         {
             receipt ??= SelectedSession.Approve(_library!,_plan!,_store!);
             _root.Text=receipt;
-            _active=SelectedSession.Open(receipt);
+            _active=await SelectedSession.Reconnect(receipt,_cancel.Token);
             _active.Converted=n=>Volatile.Write(ref _converted,n);
             _summary.Text="Rechecking saved identities and connecting...";
             await Task.Run(()=>_active.Start(_cancel.Token));

@@ -26,7 +26,7 @@ internal static class SelectedTrial
             if (args is [_,var stop,var file])
             {
                 stage=stop;
-                await using var session=SelectedSession.Open(file);
+                await using var session=await SelectedSession.Reconnect(file,token);
                 session.Checkpoint=point=>{
                     if (point!=stop) return;
                     Report($"Selection checkpoint {point}, {session.Hashed} verified hash bytes, {session.Delivered} CFAPI bytes.");
@@ -87,7 +87,8 @@ internal static class SelectedTrial
                 Count(ActivityKind.Upload)==0 && Count(ActivityKind.Download)==0);
             var ops=store.Activities(250,kind:ActivityKind.Adopt).Select(e=>e.OperationId).ToHashSet();
             Require(ops.Count==plan.Header.Count);
-            await using (var active=SelectedSession.Open(ticket))
+            Task<SelectedSession> reopening;
+            await using (var active=await SelectedSession.Reconnect(ticket,token))
             {
                 await active.Start(token);
                 Require(active.Progress is { Blocked:false } && active.Delivered==0);
@@ -109,9 +110,12 @@ internal static class SelectedTrial
                 File.AppendAllText(Local(edit)," again");
                 await active.Scan();
                 Require(File.ReadAllText(Peer(edit))=="draft saved");
+                // Start reacquisition while the genuine previous session owns the lease.
+                reopening=SelectedSession.Reconnect(ticket,token);
+                Require(!reopening.IsCompleted);
             }
             stage="resume";
-            await using (var next=SelectedSession.Open(ticket))
+            await using (var next=await reopening)
             {
                 await next.Start(token);
                 Require(next.Paused && Count(ActivityKind.Upload)==1);
@@ -135,7 +139,7 @@ internal static class SelectedTrial
             Require(Count(ActivityKind.Upload)==3 && store.GetConfig("selected-release")!="");
             const string second="Media/silence-8192.wav";
             var replaced=new Dictionary<string,byte[]>();
-            await using (var latest=SelectedSession.Open(ticket))
+            await using (var latest=await SelectedSession.Reconnect(ticket,token))
             {
                 stage="current";
                 await latest.Start(token);
@@ -186,7 +190,7 @@ internal static class SelectedTrial
             }
             await KillAt("restore");
             stage="retire";
-            await using (var finish=SelectedSession.Open(ticket))
+            await using (var finish=await SelectedSession.Reconnect(ticket,token))
             {
                 await finish.Start(token);
                 Require(finish.Detached && !SyncRootRegistrar.IsSyncRoot(library.Root));

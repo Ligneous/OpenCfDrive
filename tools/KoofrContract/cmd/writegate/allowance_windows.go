@@ -110,10 +110,16 @@ func loadAllowance24(dir string, m *meter22, cmd string, base allowance, image p
 	}
 	raw, e := unseal(sealed)
 	var a allowance24
-	if e != nil || json.Unmarshal(raw, &a) != nil || a.Origin != digest(base) || a.Count < 1858 || a.Count > 2048 || a.Index < 61 || a.Total < 0 || a.Total > 64<<20 || a.Content < 0 || a.Content > 32<<20 || a.Until <= time.Now().Unix() || b.Expires > a.Until {
+	if e != nil || json.Unmarshal(raw, &a) != nil || a.Origin != digest(base) || a.Count < 1858 || a.Count > 2048 || a.Index < 61 || a.Total < 0 || a.Total > 64<<20 || a.Content < 0 || a.Content > 32<<20 {
 		return candidateDenied
 	}
 	m.extension = &a
+	if observationBuild && m.readRenewal(dir, sealed) != nil {
+		return candidateDenied
+	}
+	if m.readDeadline() <= time.Now().Unix() || b.Expires > m.readDeadline() {
+		return candidateDenied
+	}
 	m.valid = checkRevocation(checkRevocation(m.valid, witness, sha256.Sum256(sealed)), file, sha256.Sum256(sealed))
 	return nil
 }

@@ -97,6 +97,24 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
         return new(t);
     }
 
+    private sealed class LeaseBusyException(IOException cause)
+        : IOException("The selected workspace is still in use.", cause);
+
+    // A terminated process can still be releasing its exclusive lease. Retry
+    // only acquisition, before opening the journal or doing any CFAPI work.
+    internal static async Task<SelectedSession> Reconnect(string path, CancellationToken token)
+    {
+        for (int attempt=0;;attempt++)
+        {
+            token.ThrowIfCancellationRequested();
+            try { return Open(path); }
+            catch (LeaseBusyException) when (attempt<5)
+            {
+                await Task.Delay(25 << attempt,token).ConfigureAwait(false);
+            }
+        }
+    }
+
     private SelectedSession(Ticket ticket)
     {
         _ticket = ticket;
@@ -104,7 +122,14 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
         _parent = new LocalInventory(ticket.Work,null);
         try
         {
-            _exclusive = new(Path.Combine(ticket.Work,"active.lock"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);
+            try
+            {
+                _exclusive = new(Path.Combine(ticket.Work,"active.lock"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);
+            }
+            catch (IOException ex) when (ex.HResult is unchecked((int)0x80070020) or unchecked((int)0x80070021))
+            {
+                throw new LeaseBusyException(ex);
+            }
             _root = LocalInventory.Open(Root,true);
             _peer = LocalInventory.Open(Library.Peer,true);
             LocalInventory.Inspect(_peer,true);

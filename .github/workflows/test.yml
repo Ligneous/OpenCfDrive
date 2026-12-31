@@ -27,6 +27,39 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  recovery-deployment:
+    strategy:
+      fail-fast: false
+      matrix:
+        collision: ['no', 'yes']
+    name: Managed recovery under separate service identities (paired ${{ matrix.collision }})
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: tools/KoofrContract/go.sum
+      - shell: pwsh
+        working-directory: tools/KoofrContract
+        env:
+          LAB_RUNNER: ${{ runner.environment }}
+          CGO_ENABLED: '0'
+          COLLISION33: ${{ matrix.collision }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $exe = Join-Path $env:RUNNER_TEMP 'recovery33.exe'
+          go build -mod=readonly -trimpath -tags writelab,managed33 -o $exe ./cmd/writegate
+          $symbols = go tool nm $exe
+          if (!($symbols -match 'main\.recoveryAuthority\.execute') -or
+              ($symbols -match 'main\.(run$|serveLibrary|observeOnly|retire$)|writeprobe.*Workspace.*ConditionalRemove')) {
+              throw 'Unexpected dispatch surface'
+          }
+          go test -mod=readonly -tags writelab,managed33,hosted33 -count=1 -run '^Test(ManagedRecovery|CollisionContinuity)$' -v ./cmd/writegate
   inspection:
     name: Metadata inspection deployment
     if: github.event_name == 'pull_request'
