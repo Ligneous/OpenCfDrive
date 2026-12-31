@@ -39,10 +39,16 @@ function Grant-Query($name,$sid) {
 }
 function Invoke-Pair([string]$phase){
     foreach ($name in $names) {(Get-Service -Name $name).Start()}
-    foreach ($name in $names) {
-        (Get-Service -Name $name).WaitForStatus('Stopped',[TimeSpan]::FromSeconds(100))
+    $states=@{}
+    foreach ($name in $sender,$issuer) {
+        $handle=Get-Service -Name $name
+        try { $handle.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(100)) } finally { $handle.Dispose() }
         $s=Get-CimInstance Win32_Service -Filter "Name='$name'"
         Write-Output "$phase $name exit $($s.ExitCode) service $($s.ServiceSpecificExitCode)"
+        $states[$name]=$s
+    }
+    foreach ($name in $names) {
+        $s=$states[$name]
         if ($phase -in 'provision','settle' -and $s.ExitCode -ne 0) {throw 'Service stopped early'}
         if ($phase -in 'replay','revoked' -and $s.ExitCode -eq 0) {throw 'Service failed open'}
         if ($phase -eq 'replay' -and $name -eq $issuer -and $s.ServiceSpecificExitCode -ne 32) {throw 'Meter did not reject replay'}

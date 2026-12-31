@@ -114,7 +114,7 @@ func (a service33) channel(ctx context.Context, id string) (*os.File, error) {
 		if err != nil {
 			return nil, err
 		}
-		sd, err := windows.SecurityDescriptorFromString("D:P(D;;GA;;;NU)(A;;0x00100003;;;" + sid.String() + ")")
+		sd, err := windows.SecurityDescriptorFromString("D:P(D;;GA;;;NU)(A;;0x00100083;;;" + sid.String() + ")")
 		if err != nil {
 			return nil, err
 		}
@@ -131,7 +131,7 @@ func (a service33) channel(ctx context.Context, id string) (*os.File, error) {
 		}
 	} else {
 		for {
-			h, e = windows.CreateFile(name, windows.SYNCHRONIZE|windows.FILE_READ_DATA|windows.FILE_WRITE_DATA,
+			h, e = windows.CreateFile(name, windows.SYNCHRONIZE|windows.FILE_READ_ATTRIBUTES|windows.FILE_READ_DATA|windows.FILE_WRITE_DATA,
 				0, nil, windows.OPEN_EXISTING, windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION, 0)
 			if e == nil {
 				break
@@ -196,6 +196,10 @@ func (a service33) run(ctx context.Context) uint32 {
 	}
 	conn, e := a.channel(ctx, d.ID)
 	if e != nil {
+		var errno windows.Errno
+		if errors.As(e, &errno) && errno > 0 && errno < 65536 {
+			return 1000 + uint32(errno)
+		}
 		return 16
 	}
 	defer conn.Close()
