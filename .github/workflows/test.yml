@@ -28,7 +28,11 @@ concurrency:
 
 jobs:
   recovery-deployment:
-    name: Managed recovery under separate service identities
+    strategy:
+      fail-fast: false
+      matrix:
+        collision: ['no', 'yes']
+    name: Managed recovery under separate service identities (paired ${{ matrix.collision }})
     if: github.event_name == 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 10
@@ -45,6 +49,7 @@ jobs:
         env:
           LAB_RUNNER: ${{ runner.environment }}
           CGO_ENABLED: '0'
+          COLLISION33: ${{ matrix.collision }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $exe = Join-Path $env:RUNNER_TEMP 'recovery33.exe'
@@ -54,7 +59,7 @@ jobs:
               ($symbols -match 'main\.(run$|serveLibrary|observeOnly|retire$)|writeprobe.*Workspace.*ConditionalRemove')) {
               throw 'Unexpected dispatch surface'
           }
-          go test -mod=readonly -tags writelab,managed33,hosted33 -count=1 -run '^TestManagedRecovery$' -v ./cmd/writegate
+          go test -mod=readonly -tags writelab,managed33,hosted33 -count=1 -run '^Test(ManagedRecovery|CollisionContinuity)$' -v ./cmd/writegate
   inspection:
     name: Metadata inspection deployment
     if: github.event_name == 'pull_request'

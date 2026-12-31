@@ -29,6 +29,7 @@ type binding33 struct {
 	Account            [32]byte
 	Issued             int64
 	Order              probe.LibraryRequest
+	Second             *probe.LibraryRequest
 	Held               disposalPermit
 	First, Current     []byte
 }
@@ -144,6 +145,12 @@ func (a service33) issue(ctx context.Context, b binding33, d deployment33, polic
 	}
 	w := quarantineWitness{dir, pub, digest(j.head), policy, m.parent, m.count, d.Until}
 	auth := recoveryAuthority{witness: w, condition: digest("loopback-only/create"), revoked: func() bool { return !active() }}
+	if b.Second != nil {
+		if auth.challenge(ctx, j, b, d, pipe, ed25519.PrivateKey(key)) != nil {
+			return 35
+		}
+		return 0
+	}
 	plan, e := w.candidate(j, b.First, b.Current, j.head.Members, b.Order, b.Issued, d.Until)
 	if e != nil {
 		return 33
@@ -183,6 +190,12 @@ func (a service33) deliver(ctx context.Context, b binding33, d deployment33, pol
 		}}
 	cfg := probe.Config{Email: b.Email, Root: b.Root, Password: string(secret), ProtectedMount: "other", ProtectedAccount: digest("excluded")}
 	n := probe.Recovery{Config: cfg, Account: b.Account, Mount: b.Mount, TestTransport: t}
+	if b.Second != nil {
+		if pipe.compete(ctx, b, d, n, policy, pub) != nil {
+			return 44
+		}
+		return 0
+	}
 	if pipe.transmit(ctx, n, pub, policy, digest("loopback-only/create")) != nil {
 		return 43
 	}

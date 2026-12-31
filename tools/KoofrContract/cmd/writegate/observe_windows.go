@@ -30,7 +30,7 @@ type observationGrant struct {
 
 func (a observationGrant) valid(now int64, image pin, m *meter22, j *libraryJournal) bool {
 	if m.increment == nil || m.extension == nil || a.Issued > now || a.Issued <= 0 || now >= a.Until || a.Until > a.Issued+86400 ||
-		a.Until > m.extension.Until || a.Start < 1 || a.Start > m.count || a.Start < m.increment.Count ||
+		a.Until > m.readDeadline() || a.Start < 1 || a.Start > m.count || a.Start < m.increment.Count ||
 		a.Limit < 1 || a.Limit > 480 || a.Start+a.Limit > m.maxRequests()-500 || m.count >= a.Start+a.Limit ||
 		a.Index != j.head.Index || a.Image != hex.EncodeToString(image.Image[:]) || a.Policy != hex.EncodeToString(image.Policy[:]) ||
 		!probe.SafeRelative(a.Folder) || !j.head.Members[a.Folder].Dir || j.head.Members[a.Folder].Path != a.Folder ||

@@ -29,6 +29,7 @@ type usage struct {
 	Limit, Received int
 }
 type meter22 struct {
+	observationUntil      int64
 	extension             *allowance24
 	increment             *increment26
 	locks                 *prefixLocks

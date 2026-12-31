@@ -1,11 +1,19 @@
 #Requires -Version 7.4
 #Requires -RunAsAdministrator
-# Install and retire only on a fresh disposable runner. The service itself also
-# rejects non-loopback profiles. No user secrets or existing installation files.
-param([Parameter(Mandatory)][string]$Request,[Parameter(Mandatory)][string]$RequestHash)
+# One disposable loopback deployment. Local installation requires a separately
+# approved image digest and administrator action. Never reuse an old deployment.
+param([Parameter(Mandatory)][string]$Request,[Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string]$RequestHash,
+      [string]$ApprovedLoopbackImage,[string]$ApprovedImageHash)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
-if ($env:LAB_RUNNER -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_EVENT_NAME -ne 'pull_request') {throw 'Hosted PR only'}
+if ($ApprovedLoopbackImage) {
+    if ($env:GITHUB_ACTIONS -or $ApprovedImageHash -notmatch '^[0-9a-f]{64}$' -or
+        ![IO.Path]::IsPathFullyQualified($ApprovedLoopbackImage)) {throw 'No approved image'}
+    $serviceImage=$ApprovedLoopbackImage
+} else {
+    if ($env:LAB_RUNNER -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_EVENT_NAME -ne 'pull_request') {throw 'Hosted PR only'}
+    $serviceImage=Join-Path $env:RUNNER_TEMP 'recovery33.exe'
+}
 $base=Join-Path $env:ProgramFiles 'OpenCfDrive.Recovery33'
 $issuer='OCFDRecoveryIssuer33'
 $sender='OCFDRecoverySender33'
@@ -13,8 +21,8 @@ $names=@($issuer,$sender)
 $id=[guid]::NewGuid().ToString('N')
 $system=[Security.Principal.SecurityIdentifier]::new('S-1-5-18')
 $admins=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
-$serviceImage=Join-Path $env:RUNNER_TEMP 'recovery33.exe'
-$hash=(Get-FileHash $serviceImage).Hash.ToLowerInvariant()
+$hash=(Get-FileHash -LiteralPath $serviceImage).Hash.ToLowerInvariant()
+if ($ApprovedLoopbackImage -and $hash -ne $ApprovedImageHash){throw 'Image not approved'}
 if ((Get-FileHash -LiteralPath $Request).Hash -ne $RequestHash -or
     (Test-Path $base) -or (Test-Path "$base.retired-*") -or (Get-Service -Name $names -ErrorAction SilentlyContinue) -or
     (Get-NetFirewallRule -Name "OCFD33-*" -ErrorAction SilentlyContinue)) {throw 'Installation or policy conflict'}
@@ -38,7 +46,10 @@ function Grant-Query($name,$sid) {
     sc.exe sdset $name $d.GetSddlForm('All')|Out-Null
 }
 function Invoke-Pair([string]$phase){
-    foreach ($name in $names) {(Get-Service -Name $name).Start()}
+    foreach ($name in $names) {
+        $handle=Get-Service -Name $name
+        try { $handle.Start() } finally { $handle.Dispose() }
+    }
     $states=@{}
     foreach ($name in $sender,$issuer) {
         $handle=Get-Service -Name $name
@@ -98,12 +109,22 @@ try {
     Set-RoleAccess "$base\Vault" @($sids[$sender]) $null
     Move-Item -LiteralPath "$base\provision" -Destination "$base\enabled"
     Invoke-Pair settle
+    $settled=@(Get-ChildItem "$base\Authority" -File -Filter 'isolate-*.result')
+    if ($settled.Count -ne 1) {throw 'Missing settlement'}
+    $v=Get-Content -LiteralPath $settled[0].FullName -Raw | ConvertFrom-Json
+    $slots=16
+    if (!$ApprovedLoopbackImage -and $env:COLLISION33 -eq 'yes'){
+        $slots=32
+        if (!$v.Sent -or $v.Calls -ne 23 -or $v.Winner -ne 0 -or $v.State -ne 'one-create-one-conflict-observed' -or
+            $v.Reservation.Slots -ne 32 -or $v.Reservation.Upload -ne 72 -or $v.Reservation.Changes -ne 5) {throw 'Invalid paired settlement'}
+    } elseif (!$v.Sent -or $v.Status -ne 200 -or $v.Calls -ne 16 -or $v.State -ne 'receipt-and-observation' -or
+        $v.Reservation.Slots -ne 16 -or $v.Reservation.First -ne 1 -or $v.Reservation.Changes -ne 4) {throw 'Incomplete settlement'}
     $before=Get-ChildItem "$base\Authority" -File -Recurse|Sort-Object FullName|Get-FileHash
     Invoke-Pair replay
     Move-Item -LiteralPath "$base\enabled" -Destination "$base\revoked"
     Invoke-Pair revoked
     $after=Get-ChildItem "$base\Authority" -File -Recurse|Sort-Object FullName|Get-FileHash
-    if((Compare-Object $before $after -Property Path,Hash) -or (Get-ChildItem "$base\Authority\slots" -File).Count -ne 34){throw 'Unexpected ledger change'}
+    if((Compare-Object $before $after -Property Path,Hash) -or (Get-ChildItem "$base\Authority\slots" -File).Count -ne (2+2*$slots)){throw 'Unexpected ledger change'}
 } finally {
     if((Get-Content $record -Raw|ConvertFrom-Json).ID -ne $id -or (Get-Item $base).Attributes -band 1024){throw 'Ownership changed'}
     if(Test-Path "$base\enabled"){Move-Item -LiteralPath "$base\enabled" -Destination "$base\revoked"}

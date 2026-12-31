@@ -87,6 +87,7 @@ internal static class SelectedTrial
                 Count(ActivityKind.Upload)==0 && Count(ActivityKind.Download)==0);
             var ops=store.Activities(250,kind:ActivityKind.Adopt).Select(e=>e.OperationId).ToHashSet();
             Require(ops.Count==plan.Header.Count);
+            Task<SelectedSession> reopening;
             await using (var active=await SelectedSession.Reconnect(ticket,token))
             {
                 await active.Start(token);
@@ -109,9 +110,12 @@ internal static class SelectedTrial
                 File.AppendAllText(Local(edit)," again");
                 await active.Scan();
                 Require(File.ReadAllText(Peer(edit))=="draft saved");
+                // Start reacquisition while the genuine previous session owns the lease.
+                reopening=SelectedSession.Reconnect(ticket,token);
+                Require(!reopening.IsCompleted);
             }
             stage="resume";
-            await using (var next=await SelectedSession.Reconnect(ticket,token))
+            await using (var next=await reopening)
             {
                 await next.Start(token);
                 Require(next.Paused && Count(ActivityKind.Upload)==1);
@@ -186,14 +190,7 @@ internal static class SelectedTrial
             }
             await KillAt("restore");
             stage="retire";
-            // Exercise transient sharing after a real kill without resending any work.
-            Task<SelectedSession> reopening;
-            using (var lease=File.Open(Path.Combine(library.Work,"active.lock"),FileMode.Open,FileAccess.ReadWrite,FileShare.None))
-            {
-                reopening=SelectedSession.Reconnect(ticket,token);
-                Require(!reopening.IsCompleted);
-            }
-            await using (var finish=await reopening)
+            await using (var finish=await SelectedSession.Reconnect(ticket,token))
             {
                 await finish.Start(token);
                 Require(finish.Detached && !SyncRootRegistrar.IsSyncRoot(library.Root));

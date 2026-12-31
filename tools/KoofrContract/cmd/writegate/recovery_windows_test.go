@@ -242,6 +242,8 @@ func TestRecoveryDispatch(t *testing.T) {
 }
 
 func dispatchServer(t *testing.T, scenario string, posts, created *atomic.Int32) *httptest.Server {
+	arrived := make(chan struct{})
+	paired := scenario == "collision" || scenario == "both" || scenario == "ambiguous" || scenario == "lost-pair"
 	return httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		const mount = `{"id":"fixture","type":"device","origin":"hosted","online":true,"isPrimary":true,"isShared":false,"owner":{"email":"test@example.invalid","id":"fixture-user"},"users":[{"id":"fixture-user"}],"groups":[],"permissions":{"OWNER":true,"READ":true,"WRITE":true},"canUpload":true,"canWrite":true,"spaceUsed":1,"spaceTotal":256,"overQuota":false,"almostOverQuota":false}`
 		obj := func(key, content string) map[string]any {
@@ -249,7 +251,11 @@ func dispatchServer(t *testing.T, scenario string, posts, created *atomic.Int32)
 			return map[string]any{"name": key, "type": "file", "size": m.Size, "modified": 1700000000000, "hash": m.MD5}
 		}
 		held := obj("held.md", "current")
-		item := obj("separate.md", "distinct synthetic bytes")
+		payload := "distinct synthetic bytes"
+		if paired {
+			payload = strings.Repeat("A", 36)
+		}
+		item := obj("separate.md", payload)
 		w.Header().Set("Content-Type", "application/json")
 		if r.Host != "app.koofr.net" {
 			t.Error("unexpected host")
@@ -290,7 +296,9 @@ func dispatchServer(t *testing.T, scenario string, posts, created *atomic.Int32)
 				t.Error("stat scope")
 			}
 		case "/content" + api + "/files/put":
-			posts.Add(1)
+			if posts.Add(1) == 2 && paired {
+				close(arrived)
+			}
 			if len(q) != 4 || r.Method != "POST" || q.Get("path") != root || q.Get("filename") != "separate.md" || q.Get("autorename") != "false" || q.Get("info") != "true" {
 				t.Error("unsafe post")
 				w.WriteHeader(400)
@@ -303,7 +311,33 @@ func dispatchServer(t *testing.T, scenario string, posts, created *atomic.Int32)
 			}
 			defer f.Close()
 			b, _ := io.ReadAll(f)
-			if h.Filename != "separate.md" || string(b) != "distinct synthetic bytes" {
+			if paired {
+				select {
+				case <-arrived:
+				case <-time.After(10 * time.Second):
+					t.Error("concurrent POST missing")
+					w.WriteHeader(503)
+					return
+				}
+				if string(b) == strings.Repeat("B", 36) && h.Filename == "separate.md" {
+					if scenario == "lost-pair" {
+						c, _, _ := w.(http.Hijacker).Hijack()
+						c.Close()
+						return
+					}
+					if scenario == "ambiguous" {
+						w.WriteHeader(400)
+						return
+					}
+					if scenario == "both" {
+						json.NewEncoder(w).Encode(obj("separate.md", string(b)))
+						return
+					}
+					w.WriteHeader(409)
+					return
+				}
+			}
+			if h.Filename != "separate.md" || string(b) != payload {
 				t.Error("body")
 			}
 			if scenario == "conflict" {
@@ -330,7 +364,7 @@ func dispatchServer(t *testing.T, scenario string, posts, created *atomic.Int32)
 			if q.Get("path") != root+"/separate.md" {
 				t.Error("content scope")
 			}
-			b := "distinct synthetic bytes"
+			b := payload
 			if scenario == "drift" {
 				b = "Distinct synthetic bytes"
 			}

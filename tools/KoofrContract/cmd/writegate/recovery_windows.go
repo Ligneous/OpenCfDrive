@@ -203,7 +203,7 @@ func (a recoveryAuthority) clean(j *libraryJournal, s recoveryEnvelope) bool {
 	if !validOperation(id) || digest(j.head) != a.witness.history {
 		return false
 	}
-	for _, suffix := range []string{"reserved", "charged", "dispatch", "headers", "body", "observation", "result"} {
+	for _, suffix := range []string{"reserved", "charged", "dispatch", "headers", "body", "headers-0", "headers-1", "body-0", "body-1", "observation", "result"} {
 		if !missingRecord(filepath.Join(a.witness.directory, "isolate-"+id+"."+suffix)) {
 			return false
 		}
