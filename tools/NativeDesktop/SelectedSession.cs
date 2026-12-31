@@ -49,7 +49,19 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
     internal long Delivered, Hashed;
     internal bool Paused => Store.GetConfig(SqliteMetadataStore.PairPause) == "yes";
     internal bool Detached => Store.GetConfig(Phase) == "Detached";
-    internal DesktopProgress? Progress => _sync?.Progress;
+    internal DesktopProgress? Progress
+    {
+        get
+        {
+            var progress = _sync?.Progress;
+            if (progress?.Active==true) return progress;
+            if (Store.SelectionPending().Count!=0)
+                return new("Pending revision check • Keep both copies",Blocked:true);
+            if (Store.GetConfig("selected-release")!="")
+                return new("Pending release check • Reconnect before opening",Blocked:true);
+            return progress;
+        }
+    }
     internal Action<string>? Checkpoint;
     internal Action<int>? Converted;
     private static void Require(bool condition) { if (!condition) throw new IOException("Selection evidence changed."); }
@@ -237,9 +249,13 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
             }
             else if (!state.InSync) Marshal.ThrowExceptionForHR(CfSetInSyncState(metadata,1,0,IntPtr.Zero));
             Checkpoint?.Invoke("version");
-            NativeAdmission.CheckIdentity(held,id,key);
+            // Keep the original object pinned. A handle opened before
+            // conversion can still report its previous placeholder state.
+            using var current=LocalInventory.Open(path,false);
+            NativeAdmission.CheckIdentity(current,id,key);
             stream.Position=0;
-            Require(LocalInventory.InspectResident(held,id)==next.Stamp && Hash(stream)==next.Digest &&
+            Require(LocalInventory.InspectResident(current,id)==next.Stamp &&
+                LocalInventory.InspectResident(held,id)==next.Stamp && Hash(stream)==next.Digest &&
                 _cloud.QueryState(path) is { Partial:false, InSync:true });
             Store.PublishSelection(_entries[key],before,next,op,db.Files[key]);
             _admission!.ReloadSelected(key);
