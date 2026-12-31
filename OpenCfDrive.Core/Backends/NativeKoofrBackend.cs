@@ -50,6 +50,75 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
     }
     private readonly SemaphoreSlim _fill = new(1, 1);
     private VerifiedBlocks? _large;
+    private sealed record VerifiedDisk(string Path, NativeMember Pin, FileStream File, long Size);
+    private readonly List<VerifiedDisk> _disk = new(2);
+
+    // Keep the complete, exclusively opened delete-on-close file charged
+    // until eviction. Ranges never copy or reopen it by name. Eviction
+    // closes the old handle, so existing slices cannot follow a new pin.
+    private void DropDisk(VerifiedDisk old)
+    {
+        if (!_disk.Remove(old)) return;
+        old.File.Dispose();
+        _reserved -= old.Size;
+    }
+
+    private Lease DiskLease(VerifiedDisk disk, long start, long count)
+    {
+        var lease = new Lease(this, new DiskSlice(disk.File, start, count), 0, disk);
+        _leases.Add(lease);
+        return lease;
+    }
+
+    private sealed class DiskSlice(FileStream source, long start, long count) : Stream
+    {
+        private long _at;
+        private bool _closed;
+        public override bool CanRead => !_closed && source.CanRead;
+        public override bool CanSeek => CanRead;
+        public override bool CanWrite => false;
+        public override long Length => count;
+        public override long Position { get => _at; set => Seek(value, SeekOrigin.Begin); }
+        public override long Seek(long offset, SeekOrigin origin)
+        {
+            if (!CanRead) throw Invalid();
+            long next = checked(offset + (origin switch
+            {
+                SeekOrigin.Begin => 0, SeekOrigin.Current => _at, SeekOrigin.End => count, _ => throw Invalid()
+            }));
+            if (next < 0 || next > count) throw Invalid();
+            return _at = next;
+        }
+        private int Limit(int length)
+        {
+            if (!CanRead) throw Invalid();
+            return (int)Math.Min(length, count - _at);
+        }
+        public override int Read(byte[] buffer, int offset, int length) => Read(buffer.AsSpan(offset, length));
+        public override int Read(Span<byte> buffer)
+        {
+            var n = Limit(buffer.Length);
+            if (n == 0) return 0;
+            int read = RandomAccess.Read(source.SafeFileHandle, buffer[..n], start + _at);
+            if (!CanRead || read == 0) throw Invalid();
+            _at += read;
+            return read;
+        }
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default)
+        {
+            token.ThrowIfCancellationRequested();
+            var n = Limit(buffer.Length);
+            if (n == 0) return 0;
+            int read = await RandomAccess.ReadAsync(source.SafeFileHandle, buffer[..n], start + _at, token).ConfigureAwait(false);
+            if (!CanRead || read == 0) throw Invalid();
+            _at += read;
+            return read;
+        }
+        public override void Flush() { }
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int length) => throw new NotSupportedException();
+        protected override void Dispose(bool disposing) { _closed = true; base.Dispose(disposing); }
+    }
     private long _epoch;
 
     internal void EvictVerified(string path)
@@ -59,6 +128,7 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
             _epoch++;
             _verified.RemoveAll(f => f.Path == path);
             if (_large?.Path == path) _large = null;
+            foreach (var disk in _disk.FindAll(d => d.Path == path)) DropDisk(disk);
         }
     }
 
@@ -374,6 +444,7 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
         var actual = await InfoAsync(new(path, Mount + "/files/info" + Query(path)), token).ConfigureAwait(false);
         if (actual.Member != pin)
         {
+            EvictVerified(path);
             State = ConnectionState.EvidenceChanged;
             throw Invalid();
         }
@@ -443,12 +514,13 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
         bool reserved = false, handedOff = false, filling = false;
         long requested = length, start = offset, epoch;
         bool blocks = bound && size > 256 * 1024;
+        bool disk = bound && size > MaxBound;
         try
         {
             lock (_leases) epoch = _epoch;
-            if (blocks)
+            if (bound)
             {
-                if (size > MaxBound || size > _scratchBudget) throw Invalid();
+                if (size > _scratchBudget) throw Invalid();
                 await _fill.WaitAsync(token).ConfigureAwait(false);
                 filling = true;
             }
@@ -463,8 +535,22 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
             lock (_leases)
             {
                 if (epoch != _epoch) throw Invalid();
+                if (disk && _disk.Find(d => d.Path == path && d.Pin == pin) is { } pinned)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var slice = DiskLease(pinned, start, requested);
+                    Interlocked.Add(ref _cached, requested);
+                    handedOff = true;
+                    return slice;
+                }
                 var warm = blocks && _large?.Path == path && _large.Pin == pin;
-                if (blocks && !warm) { offset = 0; length = size; }
+                if (bound && !warm && Lookup(path, pin) == null) { offset = 0; length = size; }
+                // Do not close a handle in use by a different reader to make space.
+                foreach (var idle in _disk.ToArray())
+                {
+                    if (length <= _scratchBudget - _reserved && (!disk || _disk.Count < 2)) break;
+                    if (!_leases.Any(l => ReferenceEquals(l.Backing, idle))) DropDisk(idle);
+                }
                 if (length > _scratchBudget - _reserved ||
                     new DriveInfo(Path.GetPathRoot(temp)!).AvailableFreeSpace < length + _reserved + (64L << 20))
                     throw Invalid();
@@ -532,6 +618,19 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
                         StringComparison.OrdinalIgnoreCase)) throw Invalid();
                 await VerifyVersion(path, pin, token).ConfigureAwait(false);
                 output.Position = 0;
+                if (disk)
+                {
+                    lock (_leases)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        if (epoch != _epoch || _disk.Count >= 2) throw Invalid();
+                        var verified = new VerifiedDisk(path, pin, output, size);
+                        var result = DiskLease(verified, start, requested);
+                        _disk.Add(verified);
+                        handedOff = true;
+                        return result;
+                    }
+                }
                 if (blocks)
                 {
                     var parts = new byte[(size + BlockSize - 1) / BlockSize][];
@@ -566,7 +665,17 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
                 {
                     token.ThrowIfCancellationRequested();
                     if (epoch != _epoch) throw Invalid();
-                    if (complete != null) Remember(path, pin, complete);
+                    if (complete != null)
+                    {
+                        Remember(path, pin, complete);
+                        output.Dispose();
+                        var slice = new MemoryStream(complete, (int)start, (int)requested, writable:false, publiclyVisible:false);
+                        var result = new Lease(this, slice, requested);
+                        _leases.Add(result);
+                        _reserved -= length - requested;
+                        handedOff = true;
+                        return result;
+                    }
                     var lease = new Lease(this, output, length);
                     _leases.Add(lease);
                     handedOff = true;
@@ -587,8 +696,9 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
     }
 
     // Keep both limits until the reader actually leaves the caller's hands.
-    private sealed class Lease(NativeKoofrBackend owner, Stream file, long length) : Stream
+    private sealed class Lease(NativeKoofrBackend owner, Stream file, long length, VerifiedDisk? disk = null) : Stream
     {
+        internal VerifiedDisk? Backing { get; } = disk;
         public override bool CanRead => file.CanRead;
         public override bool CanSeek => file.CanSeek;
         public override bool CanWrite => false;
@@ -629,6 +739,7 @@ internal sealed class NativeKoofrBackend : ICloudBackend, INativeMetadata, IDisp
         {
             _verified.Clear();
             _large = null;
+            foreach (var disk in _disk.ToArray()) DropDisk(disk);
             open = [.. _leases];
         }
         foreach (var lease in open) lease.Dispose();

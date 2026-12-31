@@ -370,7 +370,7 @@ public sealed class ActivityHistoryForm : Form
             if (reading.IsCancellationRequested || IsDisposed) return;
             foreach (var entry in items.Take(PageSize))
             {
-                var row = _grid.Rows[_grid.Rows.Add(entry.Time.LocalDateTime.ToString("g"), entry.Kind.ToString(),
+                var row = _grid.Rows[_grid.Rows.Add(entry.Time.LocalDateTime.ToString("g"), ActionLabel(entry),
                     entry.State.ToString(), entry.Target is null ? entry.Path : $"{entry.Path} → {entry.Target}")];
                 row.Tag = entry;
                 row.Cells[3].ToolTipText = (string)row.Cells[3].Value!;
@@ -409,6 +409,14 @@ public sealed class ActivityHistoryForm : Form
     }
 
     private ActivityEvent? Selected => _grid.CurrentRow?.Tag as ActivityEvent;
+    private static string ActionLabel(ActivityEvent entry) => entry switch
+    {
+        { Backend: "native-desktop", Kind: ActivityKind.Download, Reason: "Hydrated" or "Verified range only" } => "CFAPI recall",
+        { Backend: "native-desktop", Kind: ActivityKind.Review, Reason: "Editor replacement and revision verified" } => "Editor save",
+        { Backend: "native-desktop", Kind: ActivityKind.Review, Reason: "New resident revision verified" } => "Revision",
+        _ => entry.Kind.ToString()
+    };
+
     internal static string Guidance(ActivityEvent entry) => entry.State switch
     {
         ActivityState.Unknown => "Result unknown. Keep both copies. Do not repeat the operation until its result is verified.",
@@ -446,7 +454,7 @@ public sealed class ActivityHistoryForm : Form
         _detail.AccessibleDescription = entry == null ? "" : Guidance(entry);
         _detail.Text = entry == null ? "" : string.Join(Environment.NewLine, new[]
         {
-            $"{entry.Time.LocalDateTime:G}   ·   {entry.Source}   ·   {entry.Backend}   ·   {entry.Kind} / {entry.State}",
+            $"{entry.Time.LocalDateTime:G}   ·   {entry.Source}   ·   {entry.Backend}   ·   {ActionLabel(entry)} / {entry.State}",
             entry.Target == null ? entry.Path : $"{entry.Path} → {entry.Target}",
             Guidance(entry),
             entry.Reason ?? "",
