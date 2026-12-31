@@ -36,14 +36,32 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
     private EventWaitHandle? _owner;
     private ContinuousSync? _sync;
     private SyncScheduler? _scheduler;
-    internal IEnumerable<AdoptionEntry> Selection => _entries.Values;
+    private readonly SemaphoreSlim _update=new(1,1);
+    private NativeAdmission? _admission;
+    internal IEnumerable<AdoptionEntry> Selection => _entries.Values.Select(Store.CurrentSelection);
+    internal string? EditorState => _sync?.EditorState;
+    internal Exception? Failure {get; private set;}
+    internal bool ObservedTemporary(string path) => _sync?.ObservedTemporary(path)==true;
+    private AdoptionEntry Current(string key) => Store.CurrentSelection(_entries[key]);
     internal readonly MixedLibrary Library;
     internal readonly SqliteMetadataStore Store;
     internal string Root => Library.Root;
     internal long Delivered, Hashed;
     internal bool Paused => Store.GetConfig(SqliteMetadataStore.PairPause) == "yes";
     internal bool Detached => Store.GetConfig(Phase) == "Detached";
-    internal DesktopProgress? Progress => _sync?.Progress;
+    internal DesktopProgress? Progress
+    {
+        get
+        {
+            var progress = _sync?.Progress;
+            if (progress?.Active==true) return progress;
+            if (Store.SelectionPending().Count!=0)
+                return new("Pending revision check • Keep both copies",Blocked:true);
+            if (Store.GetConfig("selected-release")!="")
+                return new("Pending release check • Reconnect before opening",Blocked:true);
+            return progress;
+        }
+    }
     internal Action<string>? Checkpoint;
     internal Action<int>? Converted;
     private static void Require(bool condition) { if (!condition) throw new IOException("Selection evidence changed."); }
@@ -170,6 +188,83 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
         return stream;
     }
 
+    private void ConnectReader()
+    {
+        _connection = new SyncRootConnection(Store,_epoch!) { NativeRangeAccepted=(key,n,resident)=>{
+            Store.ObserveLabResidency(Store.GetByRemotePath(key) ?? throw new IOException(),
+                _native.Binding,n,resident);
+            Interlocked.Add(ref Delivered,n);
+        }};
+        Require(_connection.Connect(Root));
+    }
+
+    // A verified upload receipt remains durable across a process loss before,
+    // during or after retagging. Recovery never schedules another upload.
+    private async Task Publish(CancellationToken token)
+    {
+        var pending=Store.SelectionPending();
+        if (pending.Count==0) return;
+        Check();
+        var db=Store.Continuous(Store.GetConfig("desktop-roots"),false);
+        Require(db.Queue.Count==0);
+        await _epoch!.DrainAsync(token);
+        _connection!.Dispose();
+        _connection=null;
+        // Keep a provider attached during conversion. Pending keys still
+        // reject reads until the new identity and its receipt commit together.
+        _epoch.Replace(this);
+        ConnectReader();
+        foreach (var (key,op) in pending)
+        {
+            var before=Current(key);
+            var next=ContinuousSync.VerifiedSelection(before,db.Files[key]);
+            using var pins=new Pins();
+            Parents(pins,next);
+            Peer(pins,next,next.Digest);
+            var path=ContinuousFiles.Full(Root,key);
+            using var held=LocalInventory.Open(path,false);
+            var state=_cloud.QueryState(path);
+            long id=unchecked((long)next.Stamp.Id);
+            Require(!state.Partial && state.FileId==id);
+            if (state.IsPlaceholder) NativeAdmission.CheckIdentity(held,id,key);
+            Require((state.IsPlaceholder?LocalInventory.InspectResident(held,id):LocalInventory.Inspect(held,false))==next.Stamp);
+            using var stream=File.OpenRead(path);
+            Require(Hash(stream)==next.Digest);
+            Check();
+            token.ThrowIfCancellationRequested();
+            var identity=CloudPlaceholderService.BuildFileIdentity(key);
+            using var metadata=CreateFileW(path,0x40080,FileShare.ReadWrite | FileShare.Delete,
+                IntPtr.Zero,FileMode.Open,0x00300000,IntPtr.Zero);
+            Require(!metadata.IsInvalid);
+            if (!state.IsPlaceholder)
+            {
+                var pin=GCHandle.Alloc(identity,GCHandleType.Pinned);
+                try
+                {
+                    Marshal.ThrowExceptionForHR(CfApi.CfConvertToPlaceholder(metadata.DangerousGetHandle(),
+                        pin.AddrOfPinnedObject(),(uint)identity.Length,CF_CONVERT_FLAGS.CF_CONVERT_FLAG_MARK_IN_SYNC,
+                        out _,IntPtr.Zero));
+                }
+                finally { pin.Free(); }
+            }
+            else if (!state.InSync) Marshal.ThrowExceptionForHR(CfSetInSyncState(metadata,1,0,IntPtr.Zero));
+            Checkpoint?.Invoke("version");
+            // Keep the original object pinned. A handle opened before
+            // conversion can still report its previous placeholder state.
+            using var current=LocalInventory.Open(path,false);
+            NativeAdmission.CheckIdentity(current,id,key);
+            stream.Position=0;
+            Require(LocalInventory.InspectResident(current,id)==next.Stamp &&
+                LocalInventory.InspectResident(held,id)==next.Stamp && Hash(stream)==next.Digest &&
+                _cloud.QueryState(path) is { Partial:false, InSync:true });
+            Store.PublishSelection(_entries[key],before,next,op,db.Files[key]);
+            _admission!.ReloadSelected(key);
+        }
+    }
+
+    [DllImport("cldapi.dll", ExactSpelling=true)]
+    private static extern int CfSetInSyncState(SafeFileHandle file,int state,uint flags,IntPtr usn);
+
     internal async Task Start(CancellationToken token)
     {
         var plan = _ticket.Plan;
@@ -179,12 +274,10 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
         if (phase=="Register" && !Registered) Register();
         Check();
         _epoch = new NativeEpoch(this);
-        _connection = new SyncRootConnection(Store,_epoch) { NativeRangeAccepted=(key,n,resident)=>{
-            Store.ObserveLabResidency(Store.GetByRemotePath(key) ?? throw new IOException(),
-                _native.Binding,n,resident);
-            Interlocked.Add(ref Delivered,n);
-        }};
-        Require(_connection.Connect(Root));
+        // Until connected, Windows can project a placeholder as an ordinary
+        // file to this process. The durable release fence rejects callbacks.
+        ConnectReader();
+        RecoverRelease();
         if (phase=="Restore") { await _epoch.DrainAsync(token); Restore(token); return; }
         if (Store.GetConfig("SelectionActive")=="")
         {
@@ -210,6 +303,8 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
         _lease=Store.AcquireAdoption();
         var admission=await NativeAdmission.SelectedAsync(Store,_native.Backend,plan,_lease,_owner,Root,Check,token);
         _sync=CloudSyncEngine.OpenNativeLab(Store,_native.Backend,()=>_scheduler?.RequestLocalRun(),admission);
+        _admission=admission;
+        if (!admission.Initial) await Publish(token);
         if (admission.Initial)
         {
             await _sync.Run(token);
@@ -218,8 +313,19 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
         }
         Store.SetConfig(Phase,"Active");
         _scheduler = new SyncScheduler(async (_,ct)=>{
-            try { await _sync.Run(ct); }
-            catch (IOException) { if (!_sync.Progress.Blocked) throw; }
+            await _update.WaitAsync(ct);
+            try
+            {
+                await Publish(ct);
+                await _sync.Run(ct);
+                await Publish(ct);
+            }
+            catch (Exception ex)
+            {
+                Failure ??= ex;
+                if (ex is not IOException || !_sync.Progress.Blocked) throw;
+            }
+            finally { _update.Release(); }
         },TimeSpan.FromSeconds(30));
         await Scan();
     }
@@ -243,7 +349,8 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
     {
         Check();
         cancellationToken.ThrowIfCancellationRequested();
-        var e=_entries[path];
+        var e=Current(path);
+        Require(Store.GetConfig("selected-release")=="" && Store.GetConfig("selected-pending/"+path)=="");
         Require(Store.GetConfig(Phase) is "Active" or "Restore" && offset>=0 && length>0 &&
             offset<=e.Stamp.Size-length && ContinuousSync.SelectedHash(Store,e)==e.Digest);
         using var pins=new Pins();
@@ -277,7 +384,7 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
     internal async Task Pin(string key,bool pin)
     {
         Check();
-        var e=_entries[key];
+        var e=Current(key);
         using var locks=new Pins();
         Parents(locks,e);
         string path=ContinuousFiles.Full(Root,key);
@@ -294,16 +401,55 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
         Record(pin?ActivityKind.Pin:ActivityKind.Unpin,key,ActivityState.Succeeded,"Pin state verified");
     }
 
-    internal void Release(string key)
+    private sealed record Releasing(string Key,long Before,AdoptionEntry Version);
+    private void RecoverRelease()
+    {
+        var text=Store.GetConfig("selected-release");
+        if (text=="") return;
+        var intent=JsonSerializer.Deserialize<Releasing>(text) ?? throw new IOException();
+        var e=Current(intent.Key);
+        Require(e==intent.Version && ContinuousSync.SelectedHash(Store,e)==e.Digest);
+        using var pins=new Pins();
+        Parents(pins,e);
+        Peer(pins,e,e.Digest);
+        var path=ContinuousFiles.Full(Root,e.Path);
+        using var held=LocalInventory.Open(path,false);
+        var id=unchecked((long)e.Stamp.Id);
+        NativeAdmission.CheckIdentity(held,id,e.Path);
+        Require(LocalInventory.InspectOffline(held,id)==e.Stamp && _cloud.QueryState(path).InSync);
+        if (!_cloud.QueryState(path).Partial)
+        {
+            using var resident=File.OpenRead(path);
+            Require(Hash(resident)==e.Digest);
+            Record(ActivityKind.Release,e.Path,ActivityState.Unknown,"Release interrupted. Resident bytes verified.");
+            Store.SetConfig("selected-release","");
+            return;
+        }
+        var after=CloudPlaceholderService.GetOnDiskSize(path);
+        Require(intent.Before>=after && after>=0);
+        Store.ObserveLabResidency(Store.GetByRemotePath(e.Path) ?? throw new IOException(),
+            _native.Binding,0,false,intent.Before-after,releaseIntent:text);
+    }
+
+    internal async Task Release(string key)
+    {
+        await _update.WaitAsync();
+        try { ReleaseCurrent(key); }
+        finally { _update.Release(); }
+    }
+
+    private void ReleaseCurrent(string key)
     {
         Check();
-        var e=_entries[key];
+        Require(Store.GetConfig("selected-release")=="" && Store.SelectionPending().Count==0);
+        var e=Current(key);
         Require(e.Stamp.Size>0 && ContinuousSync.SelectedHash(Store,e)==e.Digest);
         using var pins=new Pins();
         Parents(pins,e);
         Peer(pins,e,e.Digest);
         string path=ContinuousFiles.Full(Root,key);
         var before=CloudPlaceholderService.GetOnDiskSize(path);
+        var intent=JsonSerializer.Serialize(new Releasing(key,before,e));
         using (var local=File.Open(path,FileMode.Open,FileAccess.ReadWrite,FileShare.Read))
         {
             var h=local.SafeFileHandle;
@@ -313,14 +459,16 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
                 _cloud.QueryState(path) is { Partial:false, InSync:true } &&
                 ((uint)File.GetAttributes(path)&0x80000)==0 && Hash(local)==e.Digest);
             Check();
+            Store.SetConfig("selected-release",intent);
             Require(CfApi.Succeeded(CfApi.CfDehydratePlaceholder(h.DangerousGetHandle(),0,-1,
                 CF_DEHYDRATE_FLAGS.CF_DEHYDRATE_FLAG_NONE,IntPtr.Zero)));
             GC.KeepAlive(h);
         }
+        Checkpoint?.Invoke("release");
         var after=CloudPlaceholderService.GetOnDiskSize(path);
         Require(before>=after && after>=0 && _cloud.QueryState(path).Partial);
         Store.ObserveLabResidency(Store.GetByRemotePath(key) ?? throw new IOException(),
-            _native.Binding,0,false,before-after);
+            _native.Binding,0,false,before-after,releaseIntent:intent);
     }
 
     [DllImport("cldapi.dll", ExactSpelling=true)]
@@ -339,7 +487,8 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
     internal async Task Detach(CancellationToken token)
     {
         Check();
-        foreach (var e in _entries.Values)
+        Require(Store.GetConfig("selected-release")=="" && Store.SelectionPending().Count==0);
+        foreach (var e in Selection)
         {
             using var pins = new Pins();
             Parents(pins,e);
@@ -400,7 +549,7 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
     {
         _connection?.Dispose(); _connection=null;
         using var pins=new Pins();
-        foreach(var e in _entries.Values)
+        foreach(var e in Selection)
         {
             Parents(pins,e);
             var path=ContinuousFiles.Full(Root,e.Path);

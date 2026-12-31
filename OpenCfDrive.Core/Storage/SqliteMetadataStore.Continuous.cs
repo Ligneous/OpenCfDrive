@@ -187,7 +187,7 @@ public sealed partial class SqliteMetadataStore
     // a release, even across a process restart. A partial transfer never
     // promotes the row to hydrated. Do not compute reclaimed bytes from EOF.
     internal void ObserveLabResidency(FileRecord row, string scope, long delivered, bool resident, long? released = null,
-        bool arrival = false)
+        bool arrival = false, string? releaseIntent = null)
     {
         if (row.FileId == 0 || (row.Size < 0 || row.Size == 0 && !arrival) || delivered < 0 || delivered > row.Size ||
             (delivered == 0 ? released is null or < 0 || resident : released != null)) throw ChangedPlan();
@@ -195,6 +195,14 @@ public sealed partial class SqliteMetadataStore
         using var tx = db.BeginTransaction(deferred: false);
         using var cmd = db.CreateCommand();
         cmd.Transaction = tx;
+        if (releaseIntent != null)
+        {
+            if (released == null || delivered != 0) throw ChangedPlan();
+            cmd.CommandText = "DELETE FROM Config WHERE Key='selected-release' AND Value=$intent;";
+            cmd.Parameters.AddWithValue("$intent",releaseIntent);
+            if (cmd.ExecuteNonQuery()!=1) throw ChangedPlan();
+            cmd.Parameters.Clear();
+        }
         cmd.CommandText = """
             UPDATE Files SET IsHydrated=$full WHERE RemotePath=$path AND FileId=$id AND Size=$size
                 AND Hash=$hash AND IsPlaceholder=1 AND InSync=1
@@ -387,6 +395,18 @@ public sealed partial class SqliteMetadataStore
         if (cmd.ExecuteNonQuery() != 1) throw ChangedPlan();
         if (activity.Target != null) SaveObservation(cmd, activity.Path, null);
         SaveObservation(cmd, activity.Target ?? activity.Path, receipt.Both);
+        if (activity.Kind == ActivityKind.Upload && activity.Target == null && receipt.Both != null)
+        {
+            // The index and this operation are durable before changing a placeholder.
+            cmd.Parameters.Clear();
+            cmd.CommandText = """
+                INSERT INTO Config(Key,Value)
+                SELECT $key,$op WHERE EXISTS(SELECT 1 FROM Config WHERE Key='SelectionActive' AND Value<>'');
+                """;
+            cmd.Parameters.AddWithValue("$key", "selected-pending/" + activity.Path);
+            cmd.Parameters.AddWithValue("$op", activity.Operation);
+            cmd.ExecuteNonQuery();
+        }
     }
 }
 #endif

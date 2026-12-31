@@ -1,4 +1,5 @@
 #if ADOPTION_FIXTURE
+using System.Text.Json;
 using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Control;
 using OpenCfDrive.Core.Migration;
@@ -21,6 +22,88 @@ public sealed partial class SqliteMetadataStore
         const string key = "SelectionActive";
         if (first && GetConfig(key) != "" || issue && (!first || !BindEvidence(key, receipt)) ||
             (!first || issue) && GetConfig(key) != receipt) throw ChangedPlan();
+    }
+
+    // Never rewrite the approved selection. A new binding must come from
+    // the independently verified pair that settled a queued operation.
+    private sealed record SelectedRevision(AdoptionEntry Entry, string Operation, string Seal);
+    internal AdoptionEntry CurrentSelection(AdoptionEntry original)
+    {
+        var raw = GetConfig("selected-version/" + original.Path);
+        if (raw == "") return original;
+        var revision = JsonSerializer.Deserialize<SelectedRevision>(raw) ?? throw ChangedPlan();
+        var next = revision.Entry;
+        if (original.Directory || next.Directory || next.Path != original.Path ||
+            next.Stamp.Volume != original.Stamp.Volume || next.Stamp.Id == 0 ||
+            !Guid.TryParseExact(revision.Operation, "N", out _) ||
+            revision.Seal != Evidence(new { original, next, revision.Operation, ExpectedGeneration,
+                Active = GetConfig("SelectionActive") })) throw ChangedPlan();
+        return next;
+    }
+
+    internal Dictionary<string,string> SelectionPending()
+    {
+        using var db = OpenGuard();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT substr(Key,18),Value FROM Config WHERE Key GLOB 'selected-pending/*'";
+        using var reader = cmd.ExecuteReader();
+        var result = new Dictionary<string,string>(StringComparer.Ordinal);
+        while (reader.Read()) result.Add(reader.GetString(0), reader.GetString(1));
+        return result;
+    }
+
+    internal void PublishSelection(AdoptionEntry original, AdoptionEntry before, AdoptionEntry next,
+        string operation, string pair)
+    {
+        var key = original.Path;
+        var active = GetConfig("SelectionActive");
+        if (active == "" || !Guid.TryParseExact(operation, "N", out _) ||
+            next.Path != key || CurrentSelection(original) != before ||
+            !StillCurrent(ExpectedGeneration) || PendingHold() != null) throw ChangedPlan();
+        var revision = new SelectedRevision(next, operation, Evidence(new { original, next,
+            Operation = operation, ExpectedGeneration, Active = active }));
+        using var db = OpenGuard();
+        using var tx = db.BeginTransaction(deferred:false);
+        using var cmd = db.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            DELETE FROM Config WHERE Key=$pending AND Value=$op
+                AND (SELECT State FROM LabIndex WHERE Path=$path)=$pair
+                AND NOT EXISTS (SELECT 1 FROM LabQueue)
+                AND (SELECT Value FROM Config WHERE Key='SelectionActive')=$active;
+            """;
+        cmd.Parameters.AddWithValue("$path", key);
+        cmd.Parameters.AddWithValue("$op", operation);
+        cmd.Parameters.AddWithValue("$pair", pair);
+        cmd.Parameters.AddWithValue("$active", active);
+        cmd.Parameters.AddWithValue("$pending", "selected-pending/" + key);
+        if (cmd.ExecuteNonQuery() != 1) throw ChangedPlan();
+        cmd.CommandText = """
+            UPDATE Files SET Size=$size, LocalSize=$size, Hash=$hash, LocalWriteUtc=$time,
+                FileId=$new, ModifiedUtc=NULL, IsHydrated=1
+            WHERE RemotePath=$path AND FileId=$old AND Hash=$prior AND Size=$prev
+                AND InSync=1 AND IsPlaceholder=1 AND IsDirectory=0;
+            """;
+        cmd.Parameters.AddWithValue("$size", next.Stamp.Size);
+        cmd.Parameters.AddWithValue("$hash", next.Digest);
+        cmd.Parameters.AddWithValue("$time", DateTime.FromFileTimeUtc(next.Stamp.WriteTime).Ticks);
+        cmd.Parameters.AddWithValue("$new", unchecked((long)next.Stamp.Id));
+        cmd.Parameters.AddWithValue("$old", unchecked((long)before.Stamp.Id));
+        cmd.Parameters.AddWithValue("$prior", before.Digest);
+        cmd.Parameters.AddWithValue("$prev", before.Stamp.Size);
+        if (cmd.ExecuteNonQuery() != 1) throw ChangedPlan();
+        cmd.CommandText = """
+            DELETE FROM Config WHERE Key='native-read/'||$path;
+            INSERT OR REPLACE INTO Config(Key,Value) VALUES('selected-version/'||$path,$value);
+            """;
+        cmd.Parameters.AddWithValue("$value", JsonSerializer.Serialize(revision));
+        cmd.ExecuteNonQuery();
+        var replaced = before.Stamp.Id != next.Stamp.Id;
+        Append(cmd, "bind/" + operation, ActivityKind.Review, ActivityState.Succeeded, key,
+            size: next.Stamp.Size, transferred: 0, related: operation,
+            reason: replaced ? "Editor replacement and revision verified" : "New resident revision verified",
+            backend: "native-desktop", scope: active);
+        tx.Commit();
     }
 
     // Terminal, non-activating exit for a partially selected, resident-only plan.
@@ -56,8 +139,9 @@ public sealed partial class SqliteMetadataStore
             return Seal(proof, candidate.Header);
         }
         int n = 0;
-        foreach (var item in ReviewSelection(plan))
+        foreach (var original in ReviewSelection(plan))
         {
+            var item = CurrentSelection(original);
             if (item.Directory) continue;
             Check();
             if (item.Path.Split('/').Any(p => !MigrationPreflight.ValidName(p) || p is "." or ".."))

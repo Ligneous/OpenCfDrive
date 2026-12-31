@@ -179,6 +179,62 @@ public sealed class NativeTlsTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task ColdBoundSliceRejectsCorruptionOutsideRequestedInterval()
+    {
+        await using var server = Server();
+        using var backend = server.Connect();
+        var reader = await backend.BindVersionAsync(await backend.StatAsync(Sample, default), default);
+        server.Fault = "corrupt";
+        await Refused(() => reader.OpenRangeAsync(Sample, 7, 2));
+        Assert.Equal(0, backend.ReservedBytes);
+        server.Fault = "";
+        await using var slice = await reader.OpenRangeAsync(Sample, 7, 2);
+        Assert.Equal(2, slice.Length);
+        Assert.Equal('h', (char)slice.ReadByte());
+        Assert.Equal(20, backend.BytesReceived);
+    }
+
+    [Fact]
+    public async Task OversizeBoundRangesRetainOneChargedPrivateFileAndRefuseStaleHandles()
+    {
+        var bytes = new byte[(40 << 20) + 17];
+        new Random(32).NextBytes(bytes);
+        await using var server = new NativeTlsFixture(new() { ["recording"] = bytes });
+        using var backend = server.Connect(scratchBudget: bytes.Length);
+        var reader = await backend.BindVersionAsync(await backend.StatAsync("recording", default), default);
+        var watch = Stopwatch.StartNew();
+        await using var first = await reader.OpenRangeAsync("recording", bytes.Length - 17, 17);
+        Assert.Equal(bytes[^17], (byte)first.ReadByte());
+        var firstMs = watch.ElapsedMilliseconds;
+        Assert.Equal(0, first.Seek(0, SeekOrigin.Begin));
+        Assert.Equal(17, first.Length);
+        Assert.Throws<IOException>(() => first.Seek(1, SeekOrigin.End));
+        var offsets = new[] { 0, 777777, 8191, 777777, bytes.Length - 4096 };
+        foreach (var i in offsets)
+        {
+            await using var next = await reader.OpenRangeAsync("recording", i, 4096);
+            var actual = new byte[4096];
+            await next.ReadExactlyAsync(actual);
+            Assert.Equal(bytes.AsSpan(i, 4096).ToArray(), actual);
+            Assert.Equal(-1, next.ReadByte());
+        }
+        Assert.Equal(bytes.Length, backend.ReservedBytes);
+        Assert.Equal(1, server.ContentRequests);
+        Assert.Equal(bytes.Length, backend.BytesReceived);
+        Assert.Equal(5 * 4096, backend.BytesFromCache);
+        output.WriteLine($"Synthetic disk fill to first byte {firstMs} ms, five further slices completed at {watch.ElapsedMilliseconds} ms.");
+        bytes[0] ^= 1;
+        await Refused(() => reader.OpenRangeAsync("recording", 512, 1));
+        backend.EvictVerified("recording");
+        Assert.Equal(0, backend.ReservedBytes);
+        Assert.Throws<IOException>(() => first.ReadByte());
+        using var limited = server.Connect(scratchBudget: bytes.Length - 1);
+        var tighter = await limited.BindVersionAsync(await limited.StatAsync("recording", default), default);
+        await Refused(() => tighter.OpenRangeAsync("recording", 3, 5));
+        Assert.Equal(1, server.ContentRequests);
+    }
+
+    [Fact]
     public async Task LargeBoundCallbacksShareOnlyCompleteVerifiedBlocks()
     {
         var content = new byte[(4 << 20) + 9];
