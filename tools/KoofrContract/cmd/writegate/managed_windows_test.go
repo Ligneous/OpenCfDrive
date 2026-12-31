@@ -23,9 +23,9 @@ func TestManagedRecovery(t *testing.T) {
 	server := dispatchServer(t, "service", &posts, &created)
 	defer server.Close()
 	start := time.Now().Unix()
-	f := dispatchFixture{Start: start}
+	f := dispatchFixture{Start: start, Certificate: server.Certificate().Raw, Address: server.Listener.Addr().String()}
 	j, _, n, r := f.create()
-	b := binding33{Address: server.Listener.Addr().String(), Certificate: server.Certificate().Raw,
+	b := binding33{Address: f.Address, Certificate: f.Certificate,
 		Root: n.Config.Root, Mount: n.Mount, Email: n.Config.Email, Account: n.Account, Issued: start, Order: r, Held: j.head.Disposal.Permit, First: []byte("prior"), Current: []byte("current")}
 	req, e := json.Marshal(b)
 	if e != nil {
