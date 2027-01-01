@@ -43,13 +43,14 @@ function Grant-Query($name,$sid) {
     $d.DiscretionaryAcl.InsertAce($d.DiscretionaryAcl.Count,[Security.AccessControl.CommonAce]::new('None','AccessAllowed',4,$sid,$false,$null))
     sc.exe sdset $name $d.GetSddlForm('All')|Out-Null
 }
-function Confirm-Route {
+function Confirm-Route([switch]$Narrow) {
     if($rules.Count -ne 2+$plan.Blocks.Count){throw 'Incomplete egress policy'}
     $set=Get-NetFirewallRule -PolicyStore ActiveStore -Name "OCFD33-$id-*"
     if($set.Count -ne $rules.Count){throw 'Policy set changed'}
     foreach($rule in $set){
         $key=$rule.Name
-        if(!$rules.ContainsKey($key) -or $rule.Enabled -ne 'True' -or $rule.Profile -ne 'Any' -or
+        $enabled=if($Narrow -and $key -eq "OCFD33-$id-$sender"){'False'}else{'True'}
+        if(!$rules.ContainsKey($key) -or $rule.Enabled -ne $enabled -or $rule.Profile -ne 'Any' -or
             $rule.Action -ne 'Block' -or $rule.Direction -ne 'Outbound' -or
             [Environment]::ExpandEnvironmentVariables(($rule|Get-NetFirewallApplicationFilter).Program) -ne $rules[$key]){
             throw 'Outbound block changed'
@@ -65,12 +66,12 @@ function Confirm-Route {
             $filter=$block[0].Filter
             if($filter.Protocol -and $ports.Protocol -ne $filter.Protocol){throw 'Unexpected protocol'}
             if($filter.RemotePort -and (Compare-Object $filter.RemotePort $ports.RemotePort)){throw 'Unexpected ports'}
-            if($filter.RemoteAddress -and $address.RemoteAddress -contains 'Any'){throw 'Missing address filter'}
+            if($filter.RemoteAddress -and (Compare-Object @($filter.RemoteAddress) @($address.RemoteAddress))){throw 'Address range changed'}
         }
     }
 }
 function Invoke-Pair([string]$phase){
-    if($phase -in 'provision','settle'){Confirm-Route}
+    if($phase -in 'provision','settle'){Confirm-Route -Narrow:($probe35 -and $phase -eq 'provision')}
     foreach ($name in $names) {
         $handle=Get-Service -Name $name
         try { $handle.Start() } finally { $handle.Dispose() }
@@ -150,9 +151,9 @@ try {
         if ($active.Enabled -ne 'True' -or $active.Action -ne 'Block' -or $active.Direction -ne 'Outbound' -or
             [Environment]::ExpandEnvironmentVariables(($active|Get-NetFirewallApplicationFilter).Program) -ne $exe){throw 'Missing outbound block'}
     }
-    # Install the narrower candidate beneath both full deny rules. No allow,
-    # DNS lookup, global default change or non-loopback activation.
-    $plan=& "$PSScriptRoot/RecoveryRoute.ps1" -Pin '192.0.2.33'
+    $probe35=$env:PROBE35 -eq 'handshake'
+    $plan=if($probe35){& "$PSScriptRoot/RecoveryRoute.ps1" -Mode HostedHandshake}
+          else{& "$PSScriptRoot/RecoveryRoute.ps1" -Pin '192.0.2.33'}
     $exe="$base\$sender.exe"
     foreach($block in $plan.Blocks){
         $key="OCFD33-$id-$($block.Suffix)"
@@ -180,7 +181,19 @@ try {
     $policy=@{Route=$route;Transfer=$TransferHash;Version=33;ID=$id;Image=$hash;Request=$RequestHash;Until=[DateTimeOffset]::UtcNow.AddMinutes(8).ToUnixTimeSeconds()}
     [IO.File]::WriteAllText("$base\policy.json",($policy|ConvertTo-Json -Compress))
     [IO.File]::WriteAllText("$base\provision",(Get-FileHash "$base\policy.json").Hash.ToLowerInvariant())
-    Invoke-Pair provision
+    if($probe35){
+        Confirm-Route
+        $full="OCFD33-$id-$sender"
+        try {
+            Disable-NetFirewallRule -Name $full
+            Invoke-Pair provision
+            Confirm-Route -Narrow
+            Write-Output 'SCM probe passed: issuer denied, sender rejected alternate address and port with WSAEACCES, pinned TLS verified.'
+        } finally {
+            Enable-NetFirewallRule -Name $full
+            Confirm-Route
+        }
+    } else {Invoke-Pair provision}
     [IO.File]::Copy("$base\Authority\verification","$base\public.key",$false)
     Set-RoleAccess "$base\Vault" @($sids[$sender]) $null
     & "$PSScriptRoot/EnrollRecovery.ps1" -Action Fixture -Binding $id

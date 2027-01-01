@@ -24,6 +24,8 @@ import (
 const issuer33 = "OCFDRecoveryIssuer33"
 const sender33 = "OCFDRecoverySender33"
 
+var routeProbe35 func(context.Context, bool, []byte) uint32
+
 type service33 struct {
 	role, peer, base string
 	issuer           bool
@@ -188,6 +190,15 @@ func (a service33) run(ctx context.Context) uint32 {
 		return 13
 	}
 	if active("provision") && missingRecord(file("enabled")) {
+		if routeProbe35 != nil {
+			route, err := readLabFile(file("route.json"), 4096)
+			if err != nil || fingerprint33(route) != d.Route {
+				return 60
+			}
+			if code := routeProbe35(ctx, a.issuer, route); code != 0 {
+				return code
+			}
+		}
 		return a.provision(b, d)
 	}
 	if !active("enabled") || !missingRecord(file("provision")) {

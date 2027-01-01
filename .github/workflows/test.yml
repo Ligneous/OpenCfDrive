@@ -63,7 +63,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        collision: ['no', 'yes', 'lost']
+        collision: ['no', 'yes', 'lost', 'route']
     name: Managed recovery under separate service identities (paired ${{ matrix.collision }})
     if: github.event_name == 'pull_request'
     runs-on: windows-latest
@@ -85,7 +85,13 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $exe = Join-Path $env:RUNNER_TEMP 'recovery33.exe'
-          go build -mod=readonly -trimpath -tags writelab,managed33 -o $exe ./cmd/writegate
+          $tags = 'writelab,managed33'
+          if ($env:COLLISION33 -eq 'route') {
+            $tags += ',routeprobe35'
+            $env:COLLISION33 = 'yes'
+            $env:PROBE35 = 'handshake'
+          }
+          go build -mod=readonly -trimpath -tags $tags -o $exe ./cmd/writegate
           $symbols = go tool nm $exe
           if (!($symbols -match 'main\.recoveryAuthority\.execute') -or
               ($symbols -match 'main\.(run$|serveLibrary|observeOnly|retire$)|writeprobe.*Workspace.*ConditionalRemove')) {
