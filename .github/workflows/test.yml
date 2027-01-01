@@ -59,7 +59,7 @@ jobs:
               ($symbols -match 'main\.(run$|serveLibrary|observeOnly|retire$)|writeprobe.*Workspace.*ConditionalRemove')) {
               throw 'Unexpected dispatch surface'
           }
-          go test -mod=readonly -tags writelab,managed33,hosted33 -count=1 -run '^Test(ManagedRecovery|CollisionContinuity)$' -v ./cmd/writegate
+          go test -mod=readonly -tags writelab,managed33,hosted33 -count=1 -run '^Test(ManagedRecovery|CollisionContinuity|Transfer34|Vault34)$' -v ./cmd/writegate
   inspection:
     name: Metadata inspection deployment
     if: github.event_name == 'pull_request'

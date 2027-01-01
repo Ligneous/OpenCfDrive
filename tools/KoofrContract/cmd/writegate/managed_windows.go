@@ -29,9 +29,9 @@ type service33 struct {
 	issuer           bool
 }
 type deployment33 struct {
-	Version            int
-	ID, Image, Request string
-	Until              int64
+	Version                      int
+	ID, Image, Request, Transfer string
+	Until                        int64
 }
 
 func main() {
@@ -185,7 +185,7 @@ func (a service33) run(ctx context.Context) uint32 {
 		return 13
 	}
 	if active("provision") && missingRecord(file("enabled")) {
-		return a.provision(b)
+		return a.provision(b, d)
 	}
 	if !active("enabled") || !missingRecord(file("provision")) {
 		return 14
@@ -209,7 +209,7 @@ func (a service33) run(ctx context.Context) uint32 {
 	}
 	pipe := recoveryPipe{conn, conn}
 	if a.issuer {
-		return a.issue(ctx, b, d, digest(raw), pub, pipe, valid)
+		return a.issue(ctx, b, d, sha256.Sum256(raw), pub, pipe, valid)
 	}
-	return a.deliver(ctx, b, d, digest(raw), pub, pipe, valid)
+	return a.deliver(ctx, b, d, sha256.Sum256(raw), pub, pipe, valid)
 }

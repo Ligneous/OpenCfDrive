@@ -3,8 +3,10 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	probe "example.org/koofrcontract/internal/writeprobe"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -77,10 +79,30 @@ func TestManagedRecovery(t *testing.T) {
 	defer server.Close()
 	req := serviceRequest33(t, server.Listener.Addr().String(), server.Certificate().Raw)
 	path := filepath.Join(t.TempDir(), "request.json")
+	var b binding33
+	if json.Unmarshal(req, &b) != nil {
+		t.Fatal("decode")
+	}
+	image, e := os.ReadFile(filepath.Join(os.Getenv("RUNNER_TEMP"), "recovery33.exe"))
+	if e != nil {
+		t.Fatal("image")
+	}
+	start := time.Now()
+	source := history34(t, b, fingerprint33(image), scaledPrefix34)
+	paid, err := source.debit(nil)
+	var snapshot handoff34
+	if err != nil || json.Unmarshal(paid, &snapshot) != nil || !snapshot.valid(b, source.Approval.Image, source.Approval.ID) {
+		t.Fatal("handoff")
+	}
+	cut := filepath.Join(filepath.Dir(path), "transfer.json")
+	if create(cut, paid) != nil {
+		t.Fatal("transfer")
+	}
+	t.Logf("Source verified %d old responses, %d journal pairs, reserved through %d in %s", snapshot.Before.Requests, snapshot.Head.Index, snapshot.After.Requests, time.Since(start))
 	if create(path, req) != nil {
 		t.Fatal("policy")
 	}
-	cmd := exec.Command("pwsh", "-NoProfile", "-NonInteractive", "-File", "../../ManagedRecovery.ps1", "-Request", path, "-RequestHash", fingerprint33(req))
+	cmd := exec.Command("pwsh", "-NoProfile", "-NonInteractive", "-File", "../../ManagedRecovery.ps1", "-Request", path, "-RequestHash", fingerprint33(req), "-Transfer", cut, "-TransferHash", fingerprint33(paid))
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
@@ -98,13 +120,27 @@ func TestManagedRecovery(t *testing.T) {
 		t.Fatal("retired state")
 	}
 	prefix := filepath.Join(retired[0], "Authority", "isolate-"+strings.Repeat("3", 32))
+	verify := func(res recoveryReservation) {
+		if res.First != snapshot.Before.Requests || res.After != snapshot.After.Tip || res.Before != snapshot.Before.Tip || res.Changes != snapshot.Changes || res.Slots != snapshot.After.Requests-snapshot.Before.Requests || int64(res.Upload) != snapshot.Upload {
+			t.Fatal("transfer mismatch")
+		}
+		for k := res.First * 2; k < 2*(res.First+res.Slots); k++ {
+			name := fmt.Sprintf("%04d.json", k)
+			src, e := os.ReadFile(filepath.Join(source.Dir, "slots", name))
+			mirror, f := os.ReadFile(filepath.Join(retired[0], "Authority", "slots", name))
+			if e != nil || f != nil || !bytes.Equal(src, mirror) {
+				t.Fatal("mirror")
+			}
+		}
+	}
 	if scenario == "collision" {
 		var c collisionResult
 		raw, err := readLabFile(prefix+".result", 16384)
 		if err != nil || json.Unmarshal(raw, &c) != nil || c.State != "one-create-one-conflict-observed" || c.Winner != 0 || !c.Sent || c.Status != [2]int{200, 409} || c.Calls != 23 ||
-			c.Reservation.Slots != 32 || c.Reservation.First != 1 || c.Reservation.Changes != 5 || c.Reservation.Upload != 72 {
+			c.Reservation.Slots != 32 || c.Reservation.First != scaledPrefix34 || c.Reservation.Changes != snapshot.Head.Changes+2 || c.Reservation.Upload != 72 {
 			t.Fatal("collision receipt")
 		}
+		verify(c.Reservation)
 		t.Log("Concurrent creation: 32 slots, 23 requests, two POSTs, one observed winner, no replay.")
 		return
 	}
@@ -117,8 +153,9 @@ func TestManagedRecovery(t *testing.T) {
 	raw, err := readLabFile(prefix+".result", 16384)
 	if err != nil || json.Unmarshal(raw, &outcome) != nil || outcome.State != "receipt-and-observation" ||
 		!outcome.Sent || outcome.Calls != 16 || outcome.Status != 200 || outcome.Reservation.Slots != 16 ||
-		outcome.Reservation.First != 1 || outcome.Reservation.Changes != 4 || outcome.Reservation.Upload != len("distinct synthetic bytes") {
+		outcome.Reservation.First != scaledPrefix34 || outcome.Reservation.Changes != snapshot.Head.Changes+1 || outcome.Reservation.Upload != len("distinct synthetic bytes") {
 		t.Fatal("invalid settlement")
 	}
+	verify(outcome.Reservation)
 	t.Log("Managed creation: 16 requests, one POST, independent readback, restart refused, audit retained.")
 }
