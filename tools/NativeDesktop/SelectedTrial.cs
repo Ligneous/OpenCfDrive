@@ -15,6 +15,104 @@ internal static class SelectedTrial
     private static void Report(string result) =>
         File.AppendAllText(Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY")!,result+"\n");
 
+    // A separate hosted load run. Keep the fault trial's time limits and
+    // assertions independent. Do work until the bounded workload completes.
+    internal static async Task<int> Endurance()
+    {
+        if (!HostedVerifier.Hosted) return 2;
+        var clock=Stopwatch.StartNew();
+        using var timer=new CancellationTokenSource(TimeSpan.FromMinutes(12));
+        var token=timer.Token;
+        int cycles=0;
+        long delivered=0;
+        string step="create";
+        try
+        {
+            const string key="Notes/caf\u00e9.txt", other="Media/silence-8192.wav";
+            var library=new MixedLibrary(12,token);
+            library.SavePair();
+            var pair=MixedLibrary.SelectPair(library.Work);
+            var db=library.Journal;
+            var store=SqliteMetadataStore.OpenPrimary(db,db+".unused",()=>!File.Exists(db));
+            var (plan,report)=await store.PreviewAdoptionAsync(pair.Root,MixedLibrary.Scope,pair,token,
+                includeFile:k=>k==key || k==other);
+            Require(!report.Partial && plan.Excluded>0);
+            string ticket=SelectedSession.Approve(pair,plan,store);
+            var cloud=new CloudPlaceholderService();
+            var local=Path.Combine(library.Root,key);
+            var peer=Path.Combine(library.Peer,key);
+            var id=cloud.QueryState(local).FileId;
+            string? area=null;
+            for(int restart=0; restart<8; restart++)
+            {
+                step="reconnect";
+                await using var session=await SelectedSession.Reconnect(ticket,token);
+                await session.Start(token);
+                if(restart==0)
+                {
+                    await session.EnableExchange();
+                    area=session.Exchange ?? throw new IOException();
+                }
+                Require(area!=null && area==session.Exchange);
+                var shared=Path.Combine(library.Root,area!);
+                var opposite=Path.Combine(library.Peer,area!);
+                for(int turn=0; turn<12; turn++)
+                {
+                    step="pause";
+                    await session.Pause(true);
+                    var version=RandomNumberGenerator.GetBytes(65537+cycles);
+                    var localBody=RandomNumberGenerator.GetBytes(4096+cycles);
+                    var inbound=RandomNumberGenerator.GetBytes(9000+cycles);
+                    step="stage";
+                    File.WriteAllBytes(peer,version);
+                    File.WriteAllBytes(Path.Combine(shared,"notes.md"),localBody);
+                    File.WriteAllBytes(Path.Combine(opposite,"data.csv"),inbound);
+                    step="resume";
+                    await session.Pause(false);
+                    if(session.Failure is {} ex) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex).Throw();
+                    Require(session.Progress is { Blocked:false });
+                    step="compare";
+                    Require(cloud.QueryState(local) is { Partial:true } online && online.FileId==id);
+                    Require(File.ReadAllBytes(local).SequenceEqual(version));
+                    Require(File.ReadAllBytes(Path.Combine(shared,"data.csv")).SequenceEqual(inbound));
+                    Require(File.ReadAllBytes(Path.Combine(opposite,"notes.md")).SequenceEqual(localBody));
+                    while(store.GetByRemotePath(key)?.IsHydrated!=true) await Task.Delay(20,token);
+                    if(turn%4==0)
+                    {
+                        step="release";
+                        await session.Pin(key,true);
+                        await session.Pin(key,false);
+                        await session.Release(key);
+                        Require(cloud.QueryState(local).Partial);
+                        Require(File.ReadAllBytes(local).SequenceEqual(version));
+                        while(store.GetByRemotePath(key)?.IsHydrated!=true) await Task.Delay(20,token);
+                    }
+                    step="receipt";
+                    Require(store.GetConfig(SqliteMetadataStore.PeerIntent)=="" && store.SelectionPending().Count==0 &&
+                        store.PendingHold()==null && store.Continuous(store.GetConfig("desktop-roots"),false).Queue.Count==0);
+                    cycles++;
+                }
+                delivered+=session.Delivered;
+                Report($"Endurance cycles {cycles}, opens {restart+1}, delivered {delivered}, elapsed {clock.ElapsedMilliseconds} ms, queue empty.");
+                if (restart==7)
+                {
+                    step="restore";
+                    await session.Detach(token);
+                    Require(session.Detached && !SyncRootRegistrar.IsSyncRoot(library.Root) &&
+                        cloud.QueryState(local).FileId==id && File.ReadAllBytes(local).SequenceEqual(File.ReadAllBytes(peer)));
+                }
+            }
+            Report($"Endurance restored after {cycles} cycles in {clock.ElapsedMilliseconds} ms. Queue clear.");
+            return 0;
+        }
+        catch(Exception ex)
+        {
+            Report($"Endurance stopped at {step} after {cycles} cycles in {clock.ElapsedMilliseconds} ms, {ex.GetType().Name} {ex.HResult:X8}. "+
+                string.Join(" / ",new StackTrace(ex,true).GetFrames().Take(8).Select(f=>$"{f.GetMethod()?.Name}@{f.GetFileLineNumber()}")));
+            return 5;
+        }
+    }
+
     internal static async Task<int> Run(string[] args)
     {
         if (!HostedVerifier.Hosted) return 2;

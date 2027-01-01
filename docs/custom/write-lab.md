@@ -19,3 +19,21 @@ Version discovery checks the requested historical bytes against the two fixed pr
 The strict slot checks describe one non-replayable sequence, including the recorded stops. They are additional constraints on top of the cumulative budget. Other enrollment histories require independent review. Do not edit journals to make the counts match. Move, restore and arbitrary transfers remain disabled.
 
 The metadata-only removal audit is specific to the final pending marker grant. Require a matching deletion window, sole path-bound trash row on the pinned mount, matching size, a direct missing-object response, and two consistent parent listings around the retained file's metadata. A missing type on a trash row can support only this combined absence check. A conflicting type fails. No inference about recoverable bytes, typed file inventory, or general deletion safety follows from this audit.
+
+## Prepaid service handoff
+
+The disposable runner verifies the old journal and witness chains, the
+traffic prefix, the incident and the pinned handoff inputs. Exclusive
+markers precede charging the old meter. One installation can project exactly
+that charged suffix into the issuer. A killed import, lost reply or unexpected
+observation never gives the slots back. Retain the source, the administrator
+start witness and the retired installation together. No local mechanism can
+exclude a privileged rollback of all of them.
+
+Only fixture principals and a loopback TLS peer are accepted. The sender
+unwraps its own installation-bound test secret. Its private state is separate
+from the issuer key. Both executables keep their outbound deny rules while
+the narrower address and protocol filters are checked. The route preview
+accepts documentation addresses only. A successful paired exercise is neither
+a provider concurrency guarantee nor authorization to switch to public
+egress. Keep the original hold and all existing write gates intact.

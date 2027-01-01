@@ -27,6 +27,33 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  selected-endurance:
+    name: Selected CFAPI continuity under repeated revisions
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+      - shell: pwsh
+        env:
+          ADOPTION_RUNNER: ${{ runner.environment }}
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $out = Join-Path $env:RUNNER_TEMP 'selection-continuity'
+          dotnet publish OpenCfDrive.App/OpenCfDrive.App.csproj -o $out -p:AdoptionLab=true -p:NativeDesktopLab=true -p:CfLab=true -p:SelectionTrial=true
+          $exe = "$out/OpenCfDriveCfLab.exe"
+          Write-Host "Commit $env:GITHUB_SHA image $((Get-FileHash $exe).Hash)"
+          $trial = Start-Process $exe -ArgumentList '--selection-endurance' -WindowStyle Hidden -PassThru
+          $exited = $trial.WaitForExit(780000)
+          Get-Content $env:GITHUB_STEP_SUMMARY
+          if (!$exited -or $trial.ExitCode -ne 0) { throw 'Incomplete endurance run' }
+
   recovery-deployment:
     strategy:
       fail-fast: false
