@@ -53,9 +53,15 @@ public sealed partial class SqliteMetadataStore
     }
 
     internal const string PeerIntent = "selected-peer-switch";
+    internal const string PeerPin = "selected-restore-pin";
 
     internal sealed record PeerRevision(string Operation, string Active, AdoptionEntry Before,
-        string PreviousPair, ContinuousFiles.Node Remote, long WriteTime);
+        string PreviousPair, ContinuousFiles.Node Remote, long WriteTime)
+    {
+        // Preserve the exact serialization of an older interrupted transition.
+        [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+        public bool RestorePin { get; init; }
+    }
 
     internal void BeginPeerRevision(PeerRevision proposal)
     {
@@ -66,6 +72,7 @@ public sealed partial class SqliteMetadataStore
         cmd.CommandText = """
             INSERT INTO Config(Key,Value)
             SELECT $intent,$data WHERE NOT EXISTS(SELECT 1 FROM LabQueue)
+                AND NOT EXISTS(SELECT 1 FROM Config WHERE Key='selected-restore-pin')
                 AND NOT EXISTS(SELECT 1 FROM Config WHERE Key GLOB 'selected-pending/*')
                 AND (SELECT State FROM LabIndex WHERE Path=$key)=$prior
                 AND (SELECT Value FROM Config WHERE Key='SelectionActive')=$active;
@@ -162,9 +169,18 @@ public sealed partial class SqliteMetadataStore
                 cmd.Parameters.AddWithValue("$arm",$"{stamp}/{Guid.NewGuid():N}/0");
                 cmd.ExecuteNonQuery();
             }
-            Append(cmd,operation,ActivityKind.Review,ActivityState.Succeeded,key,
+            if (peer.RestorePin)
+            {
+                cmd.Parameters.Clear();
+                cmd.CommandText="INSERT INTO Config(Key,Value) VALUES($pending,$revision);";
+                cmd.Parameters.AddWithValue("$pending",PeerPin);
+                cmd.Parameters.AddWithValue("$revision",JsonSerializer.Serialize(peer));
+                cmd.ExecuteNonQuery();
+            }
+            Append(cmd,operation,ActivityKind.Review,peer.RestorePin ? ActivityState.Running : ActivityState.Succeeded,key,
                 size:next.Stamp.Size,transferred:0,source:ActivitySource.Remote,
-                reason:"Peer revision verified. Old content retained.",backend:"native-desktop",scope:active);
+                reason:peer.RestorePin ? "Revision bound. Verifying pinned contents." : "Peer revision verified. Old content retained.",
+                backend:"native-desktop",scope:active);
             tx.Commit();
             return;
         }
@@ -173,6 +189,31 @@ public sealed partial class SqliteMetadataStore
             size: next.Stamp.Size, transferred: 0, related: operation,
             reason: replaced ? "Editor replacement and revision verified" : "New resident revision verified",
             backend: "native-desktop", scope: active);
+        tx.Commit();
+    }
+
+    internal void FinishPeerPin(PeerRevision peer, AdoptionEntry next)
+    {
+        using var db = OpenGuard();
+        using var tx = db.BeginTransaction(deferred:false);
+        using var cmd = db.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            DELETE FROM Config WHERE Key=$pending AND Value=$revision
+                AND (SELECT Value FROM Config WHERE Key='SelectionActive')=$active
+                AND (SELECT State FROM LabIndex WHERE Path=$key)=$pair
+                AND NOT EXISTS(SELECT 1 FROM LabQueue)
+                AND NOT EXISTS(SELECT 1 FROM Config WHERE Key='selected-peer-switch');
+            """;
+        cmd.Parameters.AddWithValue("$pending",PeerPin);
+        cmd.Parameters.AddWithValue("$revision",JsonSerializer.Serialize(peer));
+        cmd.Parameters.AddWithValue("$active",peer.Active);
+        cmd.Parameters.AddWithValue("$key",next.Path);
+        cmd.Parameters.AddWithValue("$pair",ContinuousSync.SelectedPair(next,peer.Remote));
+        if (!peer.RestorePin || cmd.ExecuteNonQuery()!=1) throw ChangedPlan();
+        Append(cmd,peer.Operation,ActivityKind.Review,ActivityState.Succeeded,next.Path,
+            size:next.Stamp.Size,transferred:0,source:ActivitySource.Remote,
+            reason:"Updated and verified on this device. Pin preserved.",backend:"native-desktop",scope:peer.Active);
         tx.Commit();
     }
 

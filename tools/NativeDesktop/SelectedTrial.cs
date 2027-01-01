@@ -324,6 +324,25 @@ internal static class SelectedTrial
                 await changed.Scan();
                 Require(store.GetConfig(SqliteMetadataStore.PeerIntent)=="" && changed.Progress is { Blocked:false });
                 Report($"Selection recovered peer and rotated two files, {changed.Delivered} synthetic CFAPI bytes.");
+                stage="pin-before-peer-change";
+                await changed.Pin(edit,true);
+                Require(((uint)File.GetAttributes(Local(edit))&0x80000)!=0);
+            }
+            replaced[edit]=RandomNumberGenerator.GetBytes(82937);
+            File.WriteAllBytes(Peer(edit),replaced[edit]);
+            await KillAt("repin");
+            Require(store.GetConfig(SqliteMetadataStore.PeerIntent)=="" &&
+                store.GetConfig(SqliteMetadataStore.PeerPin)!="");
+            stage="recover-pin";
+            await using (var resumed=await SelectedSession.Reconnect(ticket,token))
+            {
+                await resumed.Start(token);
+                Require(store.GetConfig(SqliteMetadataStore.PeerPin)=="" &&
+                    cloud.QueryState(Local(edit)) is { Partial:false, InSync:true } pinned &&
+                    pinned.FileId==ids[edit] && (pinned.RawAttributes&0x80000)!=0 &&
+                    File.ReadAllBytes(Local(edit)).SequenceEqual(replaced[edit]) && Count(ActivityKind.Upload)==6);
+                await resumed.Pin(edit,false);
+                Report("Selection recovered interrupted pin restoration with verified bytes and unchanged identity.");
             }
             stage="new-area";
             string area;

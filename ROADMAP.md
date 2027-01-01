@@ -40,19 +40,22 @@ The [isolated synthetic prototype](https://github.com/Ligneous/OpenCfDrive/pull/
 
 ## Current integration candidate
 
-Stage 34 keeps the live write hold in place. On disposable Windows, the
-[recovery exercise](docs/custom/write-lab.md#prepaid-service-handoff) mirrors
-a prepaid suffix into a separate issuer, rotates a synthetic sender envelope
-and checks program-scoped outbound blocks. Require a reviewed source export,
-a separate credential ceremony and route enforcement on a controlled
-non-loopback path before considering deployment. No live authority follows
-from a passing exercise.
+Stage 35 keeps the write hold in place. The separately compiled
+[paired recovery candidate](docs/custom/write-lab.md#prepaid-service-handoff)
+binds the historical meter, preserved incident, two payloads and a fixed
+TLS peer to one reviewed installation. The source retires the legacy
+allocator before exporting a single prepaid suffix. Loss during that
+transition requires review. Do not retry or refund an ambiguous claim.
+Exercise both service identities with non-loopback controls before enrollment.
+Deployment, budget transfer and any live experiment need separate approval.
+The metadata reader cannot activate this path.
 
 The [selected workspace](docs/custom/desktop.md#selected-workspace) journals
 peer revisions across process loss. Test new ordinary files in a separately
 approved empty subtree. Keep excluded files outside that scope. Next extend
-online arrivals and pin-aware updates, and reconcile ambiguous moves without
-losing either version. Full-body verification remains mandatory where reliable
+online arrivals and reconcile ambiguous moves without losing either version.
+For pinned revisions, preserve both versions and journal the obligation to
+restore the pin before reporting verified residency. Full-body verification remains mandatory where reliable
 server range binding is absent.
 
 The [joined native experiment](docs/custom/desktop.md#resident-continuation) tests
