@@ -43,7 +43,34 @@ function Grant-Query($name,$sid) {
     $d.DiscretionaryAcl.InsertAce($d.DiscretionaryAcl.Count,[Security.AccessControl.CommonAce]::new('None','AccessAllowed',4,$sid,$false,$null))
     sc.exe sdset $name $d.GetSddlForm('All')|Out-Null
 }
+function Confirm-Route {
+    if($rules.Count -ne 2+$plan.Blocks.Count){throw 'Incomplete egress policy'}
+    $set=Get-NetFirewallRule -PolicyStore ActiveStore -Name "OCFD33-$id-*"
+    if($set.Count -ne $rules.Count){throw 'Policy set changed'}
+    foreach($rule in $set){
+        $key=$rule.Name
+        if(!$rules.ContainsKey($key) -or $rule.Enabled -ne 'True' -or $rule.Profile -ne 'Any' -or
+            $rule.Action -ne 'Block' -or $rule.Direction -ne 'Outbound' -or
+            [Environment]::ExpandEnvironmentVariables(($rule|Get-NetFirewallApplicationFilter).Program) -ne $rules[$key]){
+            throw 'Outbound block changed'
+        }
+        $ports=$rule|Get-NetFirewallPortFilter
+        $address=$rule|Get-NetFirewallAddressFilter
+        if($key -in "OCFD33-$id-$sender","OCFD33-$id-$issuer"){
+            if($ports.Protocol -ne 'Any' -or ($address.RemoteAddress -join ',') -ne 'Any' -or
+                ($ports.RemotePort -join ',') -ne 'Any'){throw 'Unrestricted deny required'}
+        }else{
+            $block=@($plan.Blocks|Where-Object {"OCFD33-$id-$($_.Suffix)" -eq $key})
+            if($block.Count -ne 1){throw 'Unknown rule'}
+            $filter=$block[0].Filter
+            if($filter.Protocol -and $ports.Protocol -ne $filter.Protocol){throw 'Unexpected protocol'}
+            if($filter.RemotePort -and (Compare-Object $filter.RemotePort $ports.RemotePort)){throw 'Unexpected ports'}
+            if($filter.RemoteAddress -and $address.RemoteAddress -contains 'Any'){throw 'Missing address filter'}
+        }
+    }
+}
 function Invoke-Pair([string]$phase){
+    if($phase -in 'provision','settle'){Confirm-Route}
     foreach ($name in $names) {
         $handle=Get-Service -Name $name
         try { $handle.Start() } finally { $handle.Dispose() }
@@ -74,7 +101,7 @@ function Invoke-Pair([string]$phase){
         if ($phase -in 'replay','revoked','vault-revoked' -and $s.ExitCode -eq 0) {throw 'Service failed open'}
         if ($phase -eq 'replay' -and $name -eq $issuer -and $s.ServiceSpecificExitCode -ne 32) {throw 'Meter did not reject replay'}
         if ($phase -eq 'vault-revoked' -and $name -eq $sender -and $s.ServiceSpecificExitCode -ne 41){throw 'Vault not revoked'}
-        if ($phase -eq 'revoked' -and $s.ServiceSpecificExitCode -ne 14) {throw 'No revocation evidence'}
+        if ($phase -in 'route-changed','revoked' -and $s.ServiceSpecificExitCode -ne 14) {throw 'No revocation evidence'}
     }
 }
 $sids=@{}
@@ -100,6 +127,18 @@ try {
         if ($active.Enabled -ne 'True' -or $active.Action -ne 'Block' -or $active.Direction -ne 'Outbound' -or
             [Environment]::ExpandEnvironmentVariables(($active|Get-NetFirewallApplicationFilter).Program) -ne $exe){throw 'Missing outbound block'}
     }
+    # Install the narrower candidate beneath both full deny rules. No allow,
+    # DNS lookup, global default change or non-loopback activation.
+    $plan=& "$PSScriptRoot/RecoveryRoute.ps1" -Pin '192.0.2.33'
+    $exe="$base\$sender.exe"
+    foreach($block in $plan.Blocks){
+        $key="OCFD33-$id-$($block.Suffix)"
+        $filter=$block.Filter
+        [void](New-NetFirewallRule -Name $key -DisplayName $key -Action Block -Direction Outbound -Profile Any -Program $exe @filter)
+        $rules[$key]=$exe
+    }
+    [IO.File]::WriteAllText("$base\route.json",($plan|ConvertTo-Json -Depth 6 -Compress))
+    $route=(Get-FileHash -LiteralPath "$base\route.json").Hash.ToLowerInvariant()
     Grant-Query $issuer $sids[$sender]
     Grant-Query $sender $sids[$issuer]
     Set-RoleAccess $base @($sids[$issuer],$sids[$sender]) $null
@@ -115,7 +154,7 @@ try {
     [void](New-Item -ItemType Directory -Path "$base\Import")
     Set-RoleAccess "$base\Import" @($sids[$issuer]) $null
     [IO.File]::Copy($Transfer,"$base\Import\handoff.json",$false)
-    $policy=@{Transfer=$TransferHash;Version=33;ID=$id;Image=$hash;Request=$RequestHash;Until=[DateTimeOffset]::UtcNow.AddMinutes(8).ToUnixTimeSeconds()}
+    $policy=@{Route=$route;Transfer=$TransferHash;Version=33;ID=$id;Image=$hash;Request=$RequestHash;Until=[DateTimeOffset]::UtcNow.AddMinutes(8).ToUnixTimeSeconds()}
     [IO.File]::WriteAllText("$base\policy.json",($policy|ConvertTo-Json -Compress))
     [IO.File]::WriteAllText("$base\provision",(Get-FileHash "$base\policy.json").Hash.ToLowerInvariant())
     Invoke-Pair provision
@@ -124,6 +163,27 @@ try {
     & "$PSScriptRoot/EnrollRecovery.ps1" -Action Fixture -Binding $id
     & "$PSScriptRoot/EnrollRecovery.ps1" -Action RotateFixture -Binding $id
     Move-Item -LiteralPath "$base\provision" -Destination "$base\enabled"
+    # No process has been released yet. Losing the waiting issuer must not
+    # issue a ticket or write an extra reservation in its protected directory.
+    $unused=Get-ChildItem "$base\Authority" -File -Recurse|Sort-Object FullName|Get-FileHash
+    $svc=Get-Service -Name $issuer
+    try{
+        $svc.Start()
+        $svc.WaitForStatus('Running',[TimeSpan]::FromSeconds(15))
+        $instance=Get-CimInstance Win32_Service -Filter "Name='$issuer'"
+        $proc=Get-Process -Id $instance.ProcessId
+        if($proc.Path -ne "$base\$issuer.exe" -or $instance.StartName -ne "NT SERVICE\$issuer" -or
+            (Get-FileHash -LiteralPath $proc.Path).Hash -ne $hash){throw 'Unexpected process'}
+        $proc.Kill()
+        $svc.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(15))
+    }finally{$svc.Dispose()}
+    Move-Item -LiteralPath "$base\route.json" -Destination "$base\route.saved"
+    [IO.File]::WriteAllText("$base\route.json",'{}')
+    Invoke-Pair route-changed
+    Move-Item -LiteralPath "$base\route.json" -Destination "$base\route.rejected"
+    Move-Item -LiteralPath "$base\route.saved" -Destination "$base\route.json"
+    $still=Get-ChildItem "$base\Authority" -File -Recurse|Sort-Object FullName|Get-FileHash
+    if((Compare-Object $unused $still -Property Path,Hash) -or (Test-Path $spent)){throw 'Premature release'}
     Invoke-Pair settle
     $settled=@(Get-ChildItem "$base\Authority" -File -Filter 'isolate-*.result')
     if ($settled.Count -ne 1) {throw 'Missing settlement'}

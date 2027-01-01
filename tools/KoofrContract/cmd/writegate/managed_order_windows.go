@@ -132,8 +132,8 @@ func (a service33) deliver(ctx context.Context, b binding33, d deployment33, pol
 	pool := x509.NewCertPool()
 	pool.AddCert(cert)
 	t := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "example.com", MinVersion: tls.VersionTLS12},
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			if !active() {
+		DialContext: func(ctx context.Context, network, destination string) (net.Conn, error) {
+			if network != "tcp" || destination != "app.koofr.net:443" || !active() {
 				return nil, candidateDenied
 			}
 			return (&net.Dialer{}).DialContext(ctx, "tcp4", b.Address)

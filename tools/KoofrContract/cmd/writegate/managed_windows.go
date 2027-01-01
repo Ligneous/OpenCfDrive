@@ -29,9 +29,9 @@ type service33 struct {
 	issuer           bool
 }
 type deployment33 struct {
-	Version                      int
-	ID, Image, Request, Transfer string
-	Until                        int64
+	Version                             int
+	ID, Image, Request, Transfer, Route string
+	Until                               int64
 }
 
 func main() {
@@ -174,7 +174,10 @@ func (a service33) run(ctx context.Context) uint32 {
 	}
 	active := func(phase string) bool {
 		mark, e := readLabFile(file(phase), 80)
-		return ctx.Err() == nil && e == nil && string(mark) == fingerprint33(raw) && time.Now().Unix() < d.Until
+		route, er := readLabFile(file("route.json"), 4096)
+		pin, ep := readLabFile(file("policy.json"), 2048)
+		return er == nil && ep == nil && fingerprint33(pin) == fingerprint33(raw) &&
+			fingerprint33(route) == d.Route && ctx.Err() == nil && e == nil && string(mark) == fingerprint33(raw) && time.Now().Unix() < d.Until
 	}
 	// The other role's private files must not be accessible even on first use.
 	other := "Vault"
