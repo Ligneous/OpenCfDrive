@@ -1,4 +1,4 @@
-//go:build windows && writelab && managed33 && routeprobe35 && !metadata28 && !delegate29 && !held28
+//go:build windows && writelab && managed33 && (routeprobe35 || recovery35) && !metadata28 && !delegate29 && !held28
 
 package main
 
@@ -14,13 +14,17 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Available only on the disposable runner. No HTTP, secrets, or application
+// Executed before enrollment in the reviewed paired build or on the disposable runner. No HTTP, secrets, or application
 // payloads. A timeout or an unreachable host is never evidence of a block.
 func init() { routeProbe35 = checkRoute35 }
 
 func checkRoute35(ctx context.Context, issuer bool, raw []byte) uint32 {
-	var p struct{ Destination, Control, Mode string }
-	if json.Unmarshal(raw, &p) != nil || p.Mode != "HostedHandshake" {
+	var p struct{ Destination, Control, Mode, ServerKey string }
+	host, mode := "github.com", "HostedHandshake"
+	if liveBuild35 {
+		host, mode = "app.koofr.net", "Recovery"
+	}
+	if json.Unmarshal(raw, &p) != nil || p.Mode != mode {
 		return 61
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -59,9 +63,12 @@ func checkRoute35(ctx context.Context, issuer bool, raw []byte) uint32 {
 		return 66
 	}
 	defer conn.Close()
-	client := tls.Client(conn, &tls.Config{ServerName: "github.com", MinVersion: tls.VersionTLS12})
+	client := tls.Client(conn, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
 	if client.HandshakeContext(ctx) != nil || len(client.ConnectionState().VerifiedChains) == 0 {
 		return 67
+	}
+	if liveBuild35 && fingerprint33(client.ConnectionState().PeerCertificates[0].RawSubjectPublicKeyInfo) != p.ServerKey {
+		return 68
 	}
 	return 0
 }

@@ -90,6 +90,9 @@ jobs:
             $tags += ',routeprobe35'
             $env:COLLISION33 = 'yes'
             $env:PROBE35 = 'handshake'
+            go build -mod=readonly -trimpath -tags writelab,managed33,source35 -o "$env:RUNNER_TEMP/source35.exe" ./cmd/writegate
+            go build -mod=readonly -trimpath -tags writelab,managed33,recovery35 -o "$env:RUNNER_TEMP/paired35.exe" ./cmd/writegate
+            go test -mod=readonly -tags writelab,managed33,hosted33,recovery35 -count=1 -run '^Test(FencedTransfer35|BoundPair35)$' -v ./cmd/writegate
           }
           go build -mod=readonly -trimpath -tags $tags -o $exe ./cmd/writegate
           $symbols = go tool nm $exe
@@ -97,7 +100,7 @@ jobs:
               ($symbols -match 'main\.(run$|serveLibrary|observeOnly|retire$)|writeprobe.*Workspace.*ConditionalRemove')) {
               throw 'Unexpected dispatch surface'
           }
-          go test -mod=readonly -tags writelab,managed33,hosted33 -count=1 -run '^Test(ManagedRecovery|CollisionContinuity|Transfer34|Vault34)$' -v ./cmd/writegate
+          go test -mod=readonly -tags writelab,managed33,hosted33 -count=1 -run '^Test(ManagedRecovery|CollisionContinuity|Transfer34|Vault34|FencedTransfer35|BoundPair35)$' -v ./cmd/writegate
   inspection:
     name: Metadata inspection deployment
     if: github.event_name == 'pull_request'

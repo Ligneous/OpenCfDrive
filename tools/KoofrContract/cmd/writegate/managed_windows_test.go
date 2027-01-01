@@ -96,7 +96,17 @@ func TestManagedRecovery(t *testing.T) {
 	}
 	start := time.Now()
 	source := history34(t, b, fingerprint33(image), scaledPrefix34)
-	paid, err := source.debit(nil)
+	var paid []byte
+	var err error
+	if os.Getenv("PROBE35") == "handshake" {
+		m := &meter22{extension: &source.Base, increment: &source.Increase, dir: filepath.Join(source.Dir, "slots"), valid: func() bool { return true }}
+		paid, err = debitSource35(source.First, source.Dir, m, b, source.Approval, nil, true)
+		if _, e := source.debit(nil); e == nil {
+			t.Fatal("source still active")
+		}
+	} else {
+		paid, err = source.debit(nil)
+	}
 	var snapshot handoff34
 	if err != nil || json.Unmarshal(paid, &snapshot) != nil || !snapshot.valid(b, source.Approval.Image, source.Approval.ID) {
 		t.Fatal("handoff")

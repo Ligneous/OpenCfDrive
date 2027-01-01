@@ -36,7 +36,7 @@ type deployment33 struct {
 	Until                               int64
 }
 
-func main() {
+func serviceMain35() {
 	debug.SetTraceback("none")
 	exe, err := os.Executable()
 	ok, e := svc.IsWindowsService()
@@ -162,7 +162,7 @@ func (a service33) run(ctx context.Context) uint32 {
 	file := func(name string) string { return filepath.Join(a.base, name) }
 	raw, err := readLabFile(file("policy.json"), 2048)
 	var d deployment33
-	if err != nil || json.Unmarshal(raw, &d) != nil || !validOperation(d.ID) || d.Version != 33 || time.Now().Unix() >= d.Until || d.Until > time.Now().Unix()+900 {
+	if err != nil || json.Unmarshal(raw, &d) != nil || !validOperation(d.ID) || d.Version != 33+2*boolInt(liveBuild35) || time.Now().Unix() >= d.Until || d.Until > time.Now().Unix()+900 {
 		return 10
 	}
 	exe, err := readLabFile(file(a.role+".exe"), 64<<20)
@@ -171,14 +171,14 @@ func (a service33) run(ctx context.Context) uint32 {
 	}
 	req, e := readLabFile(file("request.json"), 3<<20)
 	var b binding33
-	if e != nil || fingerprint33(req) != d.Request || json.Unmarshal(req, &b) != nil || !b.allowed(d) {
+	if e != nil || fingerprint33(req) != d.Request || json.Unmarshal(req, &b) != nil {
 		return 12
 	}
 	active := func(phase string) bool {
 		mark, e := readLabFile(file(phase), 80)
 		route, er := readLabFile(file("route.json"), 4096)
 		pin, ep := readLabFile(file("policy.json"), 2048)
-		return er == nil && ep == nil && fingerprint33(pin) == fingerprint33(raw) &&
+		return er == nil && ep == nil && (!liveBuild35 || b.routeMatches35(route)) && fingerprint33(pin) == fingerprint33(raw) &&
 			fingerprint33(route) == d.Route && ctx.Err() == nil && e == nil && string(mark) == fingerprint33(raw) && time.Now().Unix() < d.Until
 	}
 	// The other role's private files must not be accessible even on first use.
@@ -189,8 +189,19 @@ func (a service33) run(ctx context.Context) uint32 {
 	if _, e := os.ReadFile(file(filepath.Join(other, "canary"))); !errors.Is(e, os.ErrPermission) {
 		return 13
 	}
+	if liveBuild35 && active("network-proof") {
+		route, err := readLabFile(file("route.json"), 4096)
+		if err != nil || fingerprint33(route) != d.Route || routeProbe35 == nil || !b.live35() || b.Issued != 0 ||
+			!missingRecord(file("enabled")) || !missingRecord(file("provision")) || d.Transfer != "" {
+			return 60
+		}
+		return routeProbe35(ctx, a.issuer, route)
+	}
+	if !b.allowed(d) {
+		return 12
+	}
 	if active("provision") && missingRecord(file("enabled")) {
-		if routeProbe35 != nil {
+		if !liveBuild35 && routeProbe35 != nil {
 			route, err := readLabFile(file("route.json"), 4096)
 			if err != nil || fingerprint33(route) != d.Route {
 				return 60

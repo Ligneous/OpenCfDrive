@@ -5,9 +5,14 @@ package writeprobe
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
+	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
+	"time"
 )
 
 // Recovery has one route and no arbitrary URL, method or directory argument.
@@ -17,6 +22,9 @@ type Recovery struct {
 	Account       [32]byte
 	Mount         string
 	TestTransport *http.Transport
+	Destination   string
+	ServerKey     string
+	Active        func() bool
 }
 
 func (a Recovery) open(ctx context.Context) (*Workspace, error) {
@@ -29,6 +37,39 @@ func (a Recovery) open(ctx context.Context) (*Workspace, error) {
 	}
 	p := endpoint(c)
 	t := p.transport.(*http.Transport)
+	if a.Destination != "" || a.Active != nil {
+		addr, e := netip.ParseAddrPort(a.Destination)
+		if a.TestTransport != nil || a.Active == nil || !a.Active() || e != nil || addr.Port() != 443 || !addr.Addr().Is4() ||
+			addr.Addr().IsPrivate() || !addr.Addr().IsGlobalUnicast() {
+			return nil, invalid
+		}
+		key, e := hex.DecodeString(a.ServerKey)
+		if e != nil || len(key) != 32 {
+			return nil, invalid
+		}
+		t.TLSClientConfig.VerifyConnection = func(state tls.ConnectionState) error {
+			if !a.Active() || len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 || sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo) != [32]byte(key) {
+				return invalid
+			}
+			return nil
+		}
+		t.Proxy = nil
+		t.TLSClientConfig.ServerName = "app.koofr.net"
+		t.DialContext = func(ctx context.Context, network, target string) (net.Conn, error) {
+			if network != "tcp" || target != "app.koofr.net:443" || !a.Active() {
+				return nil, invalid
+			}
+			conn, err := (&net.Dialer{Timeout: 8 * time.Second}).DialContext(ctx, "tcp4", addr.String())
+			if err != nil {
+				return nil, err
+			}
+			if !a.Active() || conn.RemoteAddr().String() != addr.String() {
+				conn.Close()
+				return nil, invalid
+			}
+			return conn, nil
+		}
+	}
 	if a.TestTransport != nil {
 		if c.Email != "test@example.invalid" || c.Password != "fixture-only" || a.Mount != "fixture" {
 			return nil, invalid

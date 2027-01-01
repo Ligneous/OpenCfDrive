@@ -139,6 +139,10 @@ type approval34 struct {
 // The caller holds the source session lock. Reopen and verify both complete
 // journals and the numbered response chain. Even a torn claim is terminal.
 func debit34(initial libraryEvent, dir string, original *meter22, b binding33, approval approval34, stop func(string)) ([]byte, error) {
+	return debitSource35(initial, dir, original, b, approval, stop, false)
+}
+
+func debitSource35(initial libraryEvent, dir string, original *meter22, b binding33, approval approval34, stop func(string), fence bool) ([]byte, error) {
 	if original == nil || original.increment == nil || original.extension == nil || original.pending != 0 ||
 		original.valid == nil || !original.valid() || initial.Index != 0 || !filepath.IsAbs(dir) {
 		return nil, candidateDenied
@@ -180,6 +184,17 @@ func debit34(initial libraryEvent, dir string, original *meter22, b binding33, a
 	}
 	// Both source directories are retained. Never infer an unused grant from a
 	// missing final receipt. The incident key is independent of installation ID.
+	if fence {
+		// Legacy binaries require a gap-free directory containing only numbered
+		// response rows. Permanently retire that allocator before the first
+		// debit, under the same exclusive scope lock used by the old gate.
+		if create(filepath.Join(m.dir, "allocator-retired"), []byte(fingerprint33(raw))) != nil {
+			return nil, candidateDenied
+		}
+		if stop != nil {
+			stop("fenced")
+		}
+	}
 	for _, name := range []string{"witness", "journal"} {
 		marker := filepath.Join(dir, "transfer-"+name+"-"+b.Held.Challenge)
 		if create(marker, []byte(fingerprint33(raw))) != nil {
