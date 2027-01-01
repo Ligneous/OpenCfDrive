@@ -20,7 +20,7 @@ func init() { routeProbe35 = checkRoute35 }
 
 func checkRoute35(ctx context.Context, issuer bool, raw []byte) uint32 {
 	var p struct{ Destination, Control, Mode, ServerKey string }
-	host, mode := "github.com", "HostedHandshake"
+	host, mode := "pages.github.com", "HostedHandshake"
 	if liveBuild35 {
 		host, mode = "app.koofr.net", "Recovery"
 	}

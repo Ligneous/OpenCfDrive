@@ -23,8 +23,10 @@ if($Mode -ne 'Preview'){
     if($Pin){throw 'No caller-selected destination'}
     if($Mode -eq 'HostedHandshake'){
         if($env:LAB_RUNNER -ne 'github-hosted' -or $env:GITHUB_EVENT_NAME -ne 'pull_request'){throw 'Hosted PR only'}
-        $Pin=Resolve-Route35 'github.com'
-        $control=Resolve-Route35 'api.github.com'
+        # Use two different addresses from a multi-address Pages origin.
+        # A sibling address serving the same name must still be denied.
+        $Pin=Resolve-Route35 'pages.github.com'
+        $control=Resolve-Route35 'pages.github.com' 1
         if($Pin -eq $control){throw 'Control overlaps destination'}
     }else{
         $Pin=Resolve-Route35 'app.koofr.net'
