@@ -348,8 +348,9 @@ public sealed partial class SqliteMetadataStore
                 backend: ContinuousBackend, scope: scope);
         }
         foreach (var a in conflicts)
-            Append(cmd, a.Operation, ActivityKind.Conflict, ActivityState.Blocked, a.Path,
-                reason: "Both versions retained. Resolve the difference in the lab folders.",
+            Append(cmd, a.Operation, ActivityKind.Conflict, ActivityState.Blocked, a.Path, a.Target,
+                reason: a.Target == null ? "Both versions retained. Resolve the difference in the lab folders."
+                    : "Move paused. Review the source and destination. No deletion inferred.",
                 backend: ContinuousBackend, scope: scope);
         tx.Commit();
     }

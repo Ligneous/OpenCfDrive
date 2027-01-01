@@ -303,6 +303,53 @@ public sealed class ContinuousTests : IDisposable
         Assert.Contains(successes, a => a.Kind == ActivityKind.LocalDelete);
     }
 
+    [Theory]
+    [InlineData(true, "occupied")]
+    [InlineData(false, "occupied")]
+    [InlineData(true, "divergent")]
+    [InlineData(false, "edited")]
+    [InlineData(true, "same-bytes")]
+    [InlineData(false, "edited-source")]
+    public async Task AmbiguousRenameNeverDegradesToIndependentDeleteAndCreate(bool local, string race)
+    {
+        var store = Open();
+        var source = local ? Local : Remote;
+        var peer = local ? Remote : Local;
+        using (var sync = new ContinuousSync(store, "test", () => { }))
+        {
+            File.WriteAllText(Path.Combine(source, "first"), "original");
+            await Sync(sync);
+            File.Move(Path.Combine(source, "first"), Path.Combine(source, "second"));
+            switch (race)
+            {
+                case "divergent": File.Move(Path.Combine(peer, "first"), Path.Combine(peer, "third")); break;
+                case "edited": File.WriteAllText(Path.Combine(source, "second"), "edited"); break;
+                case "edited-source": File.WriteAllText(Path.Combine(peer, "first"), "other edit"); break;
+                default: File.WriteAllText(Path.Combine(peer, "second"), race=="occupied" ? "occupied" : "original"); break;
+            }
+            File.WriteAllText(Path.Combine(peer, "unrelated"), "still eligible");
+            await sync.Run(default);
+            Assert.True(sync.Progress.Blocked);
+            Assert.Equal("still eligible", File.ReadAllText(Path.Combine(source, "unrelated")));
+        }
+        var reopened = Open();
+        using var next = new ContinuousSync(reopened, "test", () => { });
+        await next.Run(default);
+        Assert.True(next.Progress.Blocked);
+        Assert.Equal(race=="edited" ? "edited" : "original", File.ReadAllText(Path.Combine(source, "second")));
+        Assert.Equal(race=="edited-source" ? "other edit" : "original",
+            File.ReadAllText(Path.Combine(peer, race=="divergent" ? "third" : "first")));
+        Assert.False(File.Exists(Path.Combine(source, "third")));
+        Assert.False(File.Exists(Path.Combine(source, "first")));
+        if (race is "occupied" or "same-bytes")
+            Assert.Equal(race=="occupied" ? "occupied" : "original", File.ReadAllText(Path.Combine(peer, "second")));
+        else Assert.False(File.Exists(Path.Combine(peer, "second")));
+        Assert.DoesNotContain(reopened.Activities(state: ActivityState.Succeeded),
+            a => a.Kind is ActivityKind.RemoteDelete or ActivityKind.LocalDelete);
+        Assert.NotEmpty(reopened.Activities(kind: ActivityKind.Conflict, state: ActivityState.Blocked));
+        Assert.Empty(Directory.GetFiles(Vault));
+    }
+
     [Fact]
     public async Task CancellationPersistsOnlyUnsentWorkAndReplansAReplacedSource()
     {

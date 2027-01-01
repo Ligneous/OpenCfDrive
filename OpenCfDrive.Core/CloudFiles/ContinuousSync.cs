@@ -559,8 +559,38 @@ internal sealed class ContinuousSync : IDisposable
         var matched = new Dictionary<string, string?>();
         var changes = new List<Change>();
         var conflicts = new List<GuardActivity>();
+        // Detect a displaced identity even when the arrival is not a plain
+        // addition. Otherwise a collision, a concurrent edit or two different
+        // renames can silently turn the departure into a standalone deletion.
+        var fenced = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (_admitted == null && Session == null && EditWriter == null)
+        {
+            FenceMoves(left, right, true);
+            FenceMoves(right, left, false);
+        }
+        void FenceMoves(Dictionary<string, Node> source, Dictionary<string, Node> peer, bool upload)
+        {
+            var byId = source.ToDictionary(e => (e.Value.Stamp.Volume, e.Value.Stamp.Id), e => e.Key);
+            foreach (var (path, pair) in baseline)
+            {
+                var prior = upload ? pair.Local : pair.Remote;
+                if (!byId.TryGetValue((prior.Stamp.Volume, prior.Stamp.Id), out var destination) ||
+                    destination == path || !SameObject(prior.Stamp, source[destination].Stamp)) continue;
+                var other = peer.GetValueOrDefault(path);
+                var occupied = peer.GetValueOrDefault(destination);
+                var arrived = source[destination];
+                if (!source.ContainsKey(path) && prior == arrived && other == (upload ? pair.Remote : pair.Local)
+                    && occupied == null && !baseline.ContainsKey(destination)) continue;
+
+                fenced.Add(path);
+                fenced.Add(destination);
+                var proof = Digest(JsonSerializer.Serialize(new { path, destination, upload, pair, arrived, other, occupied }));
+                conflicts.Add(new(proof, Backend, _scope, ActivityKind.Conflict, path, destination, null, 0, proof));
+            }
+        }
         foreach (var path in names.Values)
         {
+            if (fenced.Contains(path) || Parents(path).Any(fenced.Contains)) continue;
             token.ThrowIfCancellationRequested();
             var a = left.GetValueOrDefault(path);
             var b = right.GetValueOrDefault(path);
@@ -651,7 +681,7 @@ internal sealed class ContinuousSync : IDisposable
         changes.AddRange(moves);
         // A parent with divergent versions must not turn a descendant
         // into a one-sided deletion. Keep unrelated paths eligible.
-        var blocked = conflicts.Select(c => c.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var blocked = conflicts.Select(c => c.Path).Concat(fenced).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var ancestors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         static IEnumerable<string> Parents(string path)
         {
