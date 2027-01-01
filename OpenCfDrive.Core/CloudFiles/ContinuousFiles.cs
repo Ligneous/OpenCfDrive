@@ -171,6 +171,10 @@ internal sealed class ContinuousFiles : IDisposable
                             throw new IOException();
                         continue;
                     }
+                    // Lock and staging files do not grant a sync operation.
+                    var leaf = Path.GetFileName(entry.Path);
+                    if (!entry.Directory && (leaf.StartsWith("~$", StringComparison.Ordinal) ||
+                        leaf.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))) continue;
                     // Old objects moved into the new directory need review.
                     var boundary = root == Local ? _area.Left : _area.Right;
                     if (entry.Snapshot is not { } seen || seen.Created < boundary.Stamp.Created ||

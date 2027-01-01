@@ -145,12 +145,13 @@ internal static class SelectedTrial
                 await latest.Start(token);
                 Require(File.ReadAllText(Local(edit))=="draft saved again revised"+new string('x',8192));
                 Require(Count(ActivityKind.Release)==2 && store.SelectionPending().Count==0);
-                async Task Replace(string key,bool office)
+                async Task Replace(string key,bool office,bool bare=false)
                 {
                     stage="sibling";
                     var data=RandomNumberGenerator.GetBytes(9001+replaced.Count);
                     string file=Local(key);
-                    string tmp=office ? Path.Combine(Path.GetDirectoryName(file)!,"~wrd"+Guid.NewGuid().ToString("N")+".tmp")
+                    string tmp=bare ? Path.Combine(Path.GetDirectoryName(file)!,Guid.NewGuid().ToString("D")+".tmp")
+                        : office ? Path.Combine(Path.GetDirectoryName(file)!,"~wrd"+Guid.NewGuid().ToString("N")+".tmp")
                         : file+"."+Guid.NewGuid().ToString("N")+".tmp";
                     File.WriteAllBytes(tmp,data);
                     using var timeout=CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -187,6 +188,8 @@ internal static class SelectedTrial
                 await Replace(second,true);
                 Require(Count(ActivityKind.Release)==4 && Count(ActivityKind.Upload)==5);
                 Report($"Selection replacement readback {latest.Delivered} CFAPI bytes, five uploads and four releases.");
+                await Replace(edit,false,true);
+                Require(Count(ActivityKind.Release)==5 && Count(ActivityKind.Upload)==6);
             }
             // Interrupt after CfUpdatePlaceholder, before the new SQLite binding.
             // The same root must finish the switch without redelivering old bytes.
@@ -211,7 +214,7 @@ internal static class SelectedTrial
                 await changed.Scan();
                 if (changed.Failure is {} failure)
                     System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
-                Require(changed.Delivered==0 && Count(ActivityKind.Upload)==5);
+                Require(changed.Delivered==0 && Count(ActivityKind.Upload)==6);
                 foreach (var key in new[]{edit,second})
                 {
                     var now=cloud.QueryState(Local(key));
@@ -229,7 +232,7 @@ internal static class SelectedTrial
             await using (var fresh=await SelectedSession.Reconnect(ticket,token))
             {
                 await fresh.Start(token);
-                Require(fresh.Exchange==null && Count(ActivityKind.Upload)==5);
+                Require(fresh.Exchange==null && Count(ActivityKind.Upload)==6);
                 await fresh.EnableExchange();
                 area=fresh.Exchange ?? throw new IOException();
                 await fresh.Pause(true);
@@ -250,12 +253,14 @@ internal static class SelectedTrial
             await using (var exchange=await SelectedSession.Reconnect(ticket,token))
             {
                 await exchange.Start(token);
-                Require(exchange.Exchange==area && Count(ActivityKind.Upload)==6);
+                Require(exchange.Exchange==area && Count(ActivityKind.Upload)==7);
                 File.Move(Peer(area+"/Projects/Notes/one.md"),Peer(area+"/Incoming/moved.md"));
                 await exchange.Scan();
                 Require(File.ReadAllText(Local(area+"/Incoming/moved.md"))=="note" &&
                     !File.Exists(Local(area+"/Projects/Notes/one.md")) && Count(ActivityKind.Move)==1);
                 stage="exchange-cycle";
+                File.WriteAllText(Local(area+"/Incoming/~$document.docx"),"lock");
+                File.WriteAllText(Local(area+"/Incoming/unsaved.tmp"),"transient");
                 for (int i=0; i<12; i++)
                 {
                     await exchange.Pause(true);
@@ -267,6 +272,8 @@ internal static class SelectedTrial
                     Require(File.ReadAllBytes(Peer(area+"/Incoming/moved.md")).SequenceEqual(data) &&
                         File.ReadAllBytes(Local(area+"/Incoming/photo.jpg")).SequenceEqual(incoming));
                 }
+                Require(!File.Exists(Peer(area+"/Incoming/~$document.docx")) &&
+                    !File.Exists(Peer(area+"/Incoming/unsaved.tmp")));
                 Require(!File.Exists(Peer("Review/local.txt")) && !File.Exists(Local("Review/remote.txt")) &&
                     store.Continuous(store.GetConfig("desktop-roots"),false).Queue.Count==0 && store.PendingHold()==null);
                 Report($"Selection exchange 12 bidirectional cycles plus restart and move in {started.ElapsedMilliseconds} ms, queue empty.");
@@ -278,7 +285,7 @@ internal static class SelectedTrial
                 await finish.Start(token);
                 Require(finish.Detached && !SyncRootRegistrar.IsSyncRoot(library.Root));
             }
-            Require(Count(ActivityKind.Detach)==24 && Count(ActivityKind.Upload)==5+1+12 &&
+            Require(Count(ActivityKind.Detach)==24 && Count(ActivityKind.Upload)==6+1+12 &&
                 File.ReadAllBytes(Local(area+"/Incoming/moved.md")).SequenceEqual(File.ReadAllBytes(Peer(area+"/Incoming/moved.md"))) &&
                 ops.SetEquals(store.Activities(250,kind:ActivityKind.Adopt).Select(e=>e.OperationId)));
             foreach(var (key,original) in library.Originals)
@@ -289,7 +296,7 @@ internal static class SelectedTrial
                         SHA256.HashData(File.ReadAllBytes(Local(key))).SequenceEqual(original)));
             }
             Require(!File.Exists(Local("Review/remote.txt")) && !File.Exists(Peer("Review/local.txt")));
-            Report("Selection: 24 adopted once, 7 excluded, 0 initial transfers, 5 verified selected edits, 13 additional uploads, 24 restored. Six process kills recovered.");
+            Report("Selection: 24 adopted once, 7 excluded, 0 initial transfers, 6 verified selected edits, 13 additional uploads, 24 restored. Six process kills recovered.");
             return 0;
         }
         catch(Exception ex)
