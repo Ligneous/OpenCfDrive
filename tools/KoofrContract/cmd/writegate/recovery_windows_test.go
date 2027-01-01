@@ -241,7 +241,7 @@ func TestRecoveryDispatch(t *testing.T) {
 	}
 }
 
-func dispatchServer(t *testing.T, scenario string, posts, created *atomic.Int32) *httptest.Server {
+func dispatchServer(t *testing.T, scenario string, posts, created *atomic.Int32, afterCommit ...func()) *httptest.Server {
 	arrived := make(chan struct{})
 	paired := scenario == "collision" || scenario == "both" || scenario == "ambiguous" || scenario == "lost-pair"
 	return httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -354,6 +354,15 @@ func dispatchServer(t *testing.T, scenario string, posts, created *atomic.Int32)
 				return
 			}
 			created.Add(1)
+			if scenario == "sender-killed" {
+				afterCommit[0]()
+				select {
+				case <-r.Context().Done():
+				case <-time.After(30 * time.Second):
+					t.Error("sender did not disconnect")
+				}
+				return
+			}
 			if scenario == "lost" {
 				c, _, _ := w.(http.Hijacker).Hijack()
 				c.Close()

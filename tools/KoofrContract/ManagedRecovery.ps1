@@ -85,7 +85,26 @@ function Invoke-Pair([string]$phase){
         $handle=[IO.File]::Open($spent,'CreateNew','Write','None')
         try{$handle.Write($release);$handle.Flush($true)}finally{$handle.Dispose()}
         [IO.File]::WriteAllBytes("$base\launch.pending",$release)
+        if($env:COLLISION33 -eq 'lost'){
+            $peer=Get-CimInstance Win32_Service -Filter "Name='$sender'"
+            $child=Get-Process -Id $peer.ProcessId
+            if($child.Path -ne "$base\$sender.exe" -or $peer.StartName -ne "NT SERVICE\$sender" -or
+                (Get-FileHash -LiteralPath $child.Path).Hash -ne $hash -or (Test-Path "$Request.committed")){
+                throw 'Unexpected sender or stale marker'
+            }
+        }
         [IO.File]::Move("$base\launch.pending","$base\launch")
+        if($env:COLLISION33 -eq 'lost'){
+            $timer=[Diagnostics.Stopwatch]::StartNew()
+            while(!(Test-Path -LiteralPath "$Request.committed")){
+                if($child.HasExited -or $timer.Elapsed.TotalSeconds -gt 20){throw 'No synthetic commit'}
+                Start-Sleep -Milliseconds 25
+            }
+            if($child.HasExited -or $child.Id -ne (Get-CimInstance Win32_Service -Filter "Name='$sender'").ProcessId){
+                throw 'Service changed'
+            }
+            $child.Kill()
+        }
     }
     $states=@{}
     foreach ($name in $sender,$issuer) {
@@ -97,6 +116,10 @@ function Invoke-Pair([string]$phase){
     }
     foreach ($name in $names) {
         $s=$states[$name]
+        if($phase -eq 'settle' -and $env:COLLISION33 -eq 'lost'){
+            if($name -eq $issuer -and $s.ServiceSpecificExitCode -ne 34){throw 'Unknown result not held'}
+            continue
+        }
         if ($phase -in 'provision','settle' -and $s.ExitCode -ne 0) {throw 'Service stopped early'}
         if ($phase -in 'replay','revoked','vault-revoked' -and $s.ExitCode -eq 0) {throw 'Service failed open'}
         if ($phase -eq 'replay' -and $name -eq $issuer -and $s.ServiceSpecificExitCode -ne 32) {throw 'Meter did not reject replay'}
@@ -191,7 +214,10 @@ try {
     $slots=16
     if ($v.Reservation.First -ne $cut.Before.Requests -or $v.Reservation.Changes -ne $cut.Changes -or
         $v.Reservation.Slots -ne ($cut.After.Requests-$cut.Before.Requests)) {throw 'Wrong source debit'}
-    if ($env:COLLISION33 -eq 'yes'){
+    if ($env:COLLISION33 -eq 'lost'){
+        if(!$v.Sent -or $v.Calls -ne 7 -or $v.Status -ne 0 -or $v.State -ne 'unknown' -or
+           $v.Reservation.Slots -ne 16 -or $v.Reservation.Changes -ne ($cut.Head.Changes+1)){throw 'Lost receipt was not preserved'}
+    } elseif ($env:COLLISION33 -eq 'yes'){
         $slots=32
         if (!$v.Sent -or $v.Calls -ne 23 -or $v.Winner -ne 0 -or $v.State -ne 'one-create-one-conflict-observed' -or
             $v.Reservation.Slots -ne 32 -or $v.Reservation.Upload -ne 72 -or $v.Reservation.Changes -ne ($cut.Head.Changes+2)) {throw 'Invalid paired settlement'}

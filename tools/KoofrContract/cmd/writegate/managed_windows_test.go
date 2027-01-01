@@ -75,10 +75,17 @@ func TestManagedRecovery(t *testing.T) {
 	if os.Getenv("COLLISION33") == "yes" {
 		scenario = "collision"
 	}
-	server := dispatchServer(t, scenario, &posts, &created)
+	if os.Getenv("COLLISION33") == "lost" {
+		scenario = "sender-killed"
+	}
+	path := filepath.Join(t.TempDir(), "request.json")
+	server := dispatchServer(t, scenario, &posts, &created, func() {
+		if create(path+".committed", []byte("synthetic commit")) != nil {
+			t.Error("unexpected second commit")
+		}
+	})
 	defer server.Close()
 	req := serviceRequest33(t, server.Listener.Addr().String(), server.Certificate().Raw)
-	path := filepath.Join(t.TempDir(), "request.json")
 	var b binding33
 	if json.Unmarshal(req, &b) != nil {
 		t.Fatal("decode")
@@ -151,6 +158,15 @@ func TestManagedRecovery(t *testing.T) {
 		Reservation   recoveryReservation
 	}
 	raw, err := readLabFile(prefix+".result", 16384)
+	if scenario == "sender-killed" {
+		if err != nil || json.Unmarshal(raw, &outcome) != nil || !outcome.Sent || outcome.Status != 0 || outcome.Calls != 7 ||
+			outcome.State != "unknown" || !missingRecord(prefix+".headers") || !missingRecord(prefix+".observation") {
+			t.Fatal("unexpected response evidence")
+		}
+		verify(outcome.Reservation)
+		t.Log("Sender killed after synthetic commit. One POST, 7 calls, 16 slots retained. Unknown outcome persisted across restart.")
+		return
+	}
 	if err != nil || json.Unmarshal(raw, &outcome) != nil || outcome.State != "receipt-and-observation" ||
 		!outcome.Sent || outcome.Calls != 16 || outcome.Status != 200 || outcome.Reservation.Slots != 16 ||
 		outcome.Reservation.First != scaledPrefix34 || outcome.Reservation.Changes != snapshot.Head.Changes+1 || outcome.Reservation.Upload != len("distinct synthetic bytes") {

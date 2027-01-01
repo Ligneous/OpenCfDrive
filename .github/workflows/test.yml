@@ -31,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        collision: ['no', 'yes']
+        collision: ['no', 'yes', 'lost']
     name: Managed recovery under separate service identities (paired ${{ matrix.collision }})
     if: github.event_name == 'pull_request'
     runs-on: windows-latest
