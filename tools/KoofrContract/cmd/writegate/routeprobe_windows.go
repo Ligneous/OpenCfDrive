@@ -25,20 +25,13 @@ func checkRoute35(ctx context.Context, issuer bool, raw []byte) uint32 {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	known := func(host, ip string) bool {
+	// DNS is owned by the controller. Neither service needs permission to
+	// send DNS traffic. The policy hash binds both literals and the port.
+	public := func(ip string) bool {
 		addr, err := netip.ParseAddr(ip)
-		if err != nil || !addr.Is4() || !addr.IsGlobalUnicast() || addr.IsPrivate() {
-			return false
-		}
-		answers, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
-		for _, a := range answers {
-			if err == nil && a.Unmap() == addr {
-				return true
-			}
-		}
-		return false
+		return err == nil && addr.Is4() && addr.IsGlobalUnicast() && !addr.IsPrivate()
 	}
-	if p.Destination == p.Control || !known("github.com", p.Destination) || !known("api.github.com", p.Control) {
+	if p.Destination == p.Control || !public(p.Destination) || !public(p.Control) {
 		return 62
 	}
 	dial := net.Dialer{Timeout: 5 * time.Second}

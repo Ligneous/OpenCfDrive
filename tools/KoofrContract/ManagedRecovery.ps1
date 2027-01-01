@@ -44,6 +44,10 @@ function Grant-Query($name,$sid) {
     sc.exe sdset $name $d.GetSddlForm('All')|Out-Null
 }
 function Confirm-Route([switch]$Narrow) {
+    if($probe35) {
+        $again=& "$PSScriptRoot/RecoveryRoute.ps1" -Mode HostedHandshake
+        if($again.Destination -cne $plan.Destination -or $again.Control -cne $plan.Control){throw 'DNS changed'}
+    }
     if($rules.Count -ne 2+$plan.Blocks.Count){throw 'Incomplete egress policy'}
     $set=Get-NetFirewallRule -PolicyStore ActiveStore -Name "OCFD33-$id-*"
     if($set.Count -ne $rules.Count){throw 'Policy set changed'}

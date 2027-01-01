@@ -43,7 +43,8 @@ internal static class SelectedTrial
             var peer=Path.Combine(library.Peer,key);
             var id=cloud.QueryState(local).FileId;
             string? area=null;
-            for(int restart=0; restart<8; restart++)
+            const int sessions=32;
+            for(int restart=0; restart<sessions; restart++)
             {
                 step="reconnect";
                 await using var session=await SelectedSession.Reconnect(ticket,token);
@@ -94,7 +95,7 @@ internal static class SelectedTrial
                 }
                 delivered+=session.Delivered;
                 Report($"Endurance cycles {cycles}, opens {restart+1}, delivered {delivered}, elapsed {clock.ElapsedMilliseconds} ms, queue empty.");
-                if (restart==7)
+                if (restart==sessions-1)
                 {
                     step="restore";
                     await session.Detach(token);
