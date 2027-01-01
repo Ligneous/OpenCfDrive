@@ -332,6 +332,11 @@ public sealed class NativeTlsTests(ITestOutputHelper output)
             output.Write(System.Text.Encoding.ASCII.GetBytes(id));
         try
         {
+            using var observer = new FileSystemWatcher(root) { NotifyFilter = NotifyFilters.FileName };
+            var removed = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            observer.Deleted += (_, e) => removed.TrySetResult(e.Name);
+            observer.Error += (_, e) => removed.TrySetException(e.GetException());
+            observer.EnableRaisingEvents = true;
             var assembly = typeof(NativeTlsTests).Assembly.Location;
             using var child = Process.Start(new ProcessStartInfo("dotnet")
             {
@@ -352,6 +357,9 @@ public sealed class NativeTlsTests(ITestOutputHelper output)
                 if (!child.HasExited) child.Kill();
                 await child.WaitForExitAsync();
             }
+            // Process exit signals before NTFS necessarily publishes the
+            // delete-on-close directory change. Observe the actual deletion.
+            await removed.Task.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Empty(Directory.EnumerateFileSystemEntries(root));
         }
         finally
