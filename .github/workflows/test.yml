@@ -27,11 +27,43 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  selected-endurance:
+    name: Selected CFAPI continuity under repeated revisions
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+      - shell: pwsh
+        env:
+          ADOPTION_RUNNER: ${{ runner.environment }}
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $out = Join-Path $env:RUNNER_TEMP 'selection-continuity'
+          # Attach and exercise the Cloud Files filter on a fresh runner
+          # volume first. Keep the product's exact not-registered check.
+          dotnet test OpenCfDrive.Tests/OpenCfDrive.Tests.csproj --filter "FullyQualifiedName~PreflightCloudContractTests.NoFetchOrRangeChangeForOnlinePartialAndFullPlaceholders" --logger trx --results-directory filter-check
+          [xml]$probe = Get-Content (Get-ChildItem filter-check -Filter *.trx).FullName -Raw
+          if ($probe.TestRun.ResultSummary.Counters.passed -ne 1) { throw 'Missing CFAPI volume check' }
+          dotnet publish OpenCfDrive.App/OpenCfDrive.App.csproj -o $out -p:AdoptionLab=true -p:NativeDesktopLab=true -p:CfLab=true -p:SelectionTrial=true
+          $exe = "$out/OpenCfDriveCfLab.exe"
+          Write-Host "Commit $env:GITHUB_SHA image $((Get-FileHash $exe).Hash)"
+          $trial = Start-Process $exe -ArgumentList '--selection-endurance' -WindowStyle Hidden -PassThru
+          $exited = $trial.WaitForExit(780000)
+          Get-Content $env:GITHUB_STEP_SUMMARY
+          if (!$exited -or $trial.ExitCode -ne 0) { throw 'Incomplete endurance run' }
+
   recovery-deployment:
     strategy:
       fail-fast: false
       matrix:
-        collision: ['no', 'yes']
+        collision: ['no', 'yes', 'lost']
     name: Managed recovery under separate service identities (paired ${{ matrix.collision }})
     if: github.event_name == 'pull_request'
     runs-on: windows-latest
@@ -59,7 +91,7 @@ jobs:
               ($symbols -match 'main\.(run$|serveLibrary|observeOnly|retire$)|writeprobe.*Workspace.*ConditionalRemove')) {
               throw 'Unexpected dispatch surface'
           }
-          go test -mod=readonly -tags writelab,managed33,hosted33 -count=1 -run '^Test(ManagedRecovery|CollisionContinuity)$' -v ./cmd/writegate
+          go test -mod=readonly -tags writelab,managed33,hosted33 -count=1 -run '^Test(ManagedRecovery|CollisionContinuity|Transfer34|Vault34)$' -v ./cmd/writegate
   inspection:
     name: Metadata inspection deployment
     if: github.event_name == 'pull_request'

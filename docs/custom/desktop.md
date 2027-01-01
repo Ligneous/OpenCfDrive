@@ -83,3 +83,23 @@ the locked handle without marking anything in sync, and explicitly revert
 each placeholder. Verify ordinary file identity and bytes before and after
 unregistration. Preserve the workspace on any failure. This does not settle
 an upload or authorize similar actions in an existing library.
+
+## Selected workspace
+
+In the synthetic desktop, approve the exact matching files before starting.
+Unselected paths stay outside reconciliation. A verified peer revision keeps
+the prior and incoming contents under the retention limit, records intent,
+drains readers, and updates the clean placeholder. The journal checks both
+identities again before publishing the new binding. A pin, edit, missing
+preimage or unresolved receipt prevents replacement. Read the latest version
+before detaching. Closing retains the registration for a later reconnect.
+
+After activation, **New files** asks for separate approval to create a fresh
+Exchange folder on each side. Use only newly generated synthetic data there.
+This additional scope uses ordinary files, the same queue and the same
+scheduler. It does not convert existing exclusions, authorize deletion or
+provide online-only arrivals. A witnessed move within the area can reuse
+bytes. A missing source without such evidence requires review. Preserve the
+entire pair after any interruption. Reopen the original receipt rather than
+starting a new adoption. The local directory identity checks are accident
+protection, not isolation from a malicious user who can edit the journal.

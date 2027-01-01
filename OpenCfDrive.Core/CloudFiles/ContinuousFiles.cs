@@ -63,6 +63,53 @@ internal sealed class ContinuousFiles : IDisposable
         catch { Dispose(); throw; }
     }
 
+    // A separately approved pair of empty directories. The original
+    // selection, including its exclusions, never expands by path inference.
+    private const string AreaKey = "selection-new-area";
+    private sealed record Area(string Name, Node Left, Node Right, string Approval);
+    private Area? _area;
+    internal string? NewArea => _area?.Name;
+    internal bool InsideArea(string path) => _area is { } a &&
+        path.StartsWith(a.Name + "/", StringComparison.Ordinal);
+
+    internal void BindArea(Storage.SqliteMetadataStore store, bool create)
+    {
+        if (_admitted is not { Selective:true, Initial:false } || _area != null) throw new IOException();
+        var text = store.GetConfig(AreaKey);
+        if (!create && text == "") return;
+        var active = store.GetConfig("SelectionActive");
+        if (active == "" || create && (text != "" || store.PendingHold() != null ||
+            store.Continuous(Binding, false).Queue.Count != 0)) throw new IOException();
+        var prior = create ? null : System.Text.Json.JsonSerializer.Deserialize<Area>(text) ?? throw new IOException();
+        var name = prior?.Name ?? "Exchange-" + Guid.NewGuid().ToString("N");
+        if (name == null || name.Length != 41 || !name.StartsWith("Exchange-", StringComparison.Ordinal) ||
+            !Guid.TryParseExact(name[9..], "N", out _) || _admitted.AliasOfSelection(name))
+            throw new IOException();
+
+        Node Pin(string root)
+        {
+            var path = Full(root, name);
+            if (create) NewFolder(path);
+            var handle = LocalInventory.Open(path, true);
+            _handles.Add(handle);
+            var stamp = LocalInventory.Inspect(handle, true);
+            if (stamp.Id == 0 || stamp.Created <= 0 || create && Directory.EnumerateFileSystemEntries(path).Any())
+                throw new IOException();
+            return Node.Folder(stamp);
+        }
+        var left = Pin(Local);
+        var right = Pin(Remote);
+        var approved = new Area(name, left, right, Storage.SqliteMetadataStore.Evidence(
+            new { active, Binding, name, left, right, store.ExpectedGeneration }));
+        var value = System.Text.Json.JsonSerializer.Serialize(approved);
+        if (create ? !store.BindEvidence(AreaKey, value) : prior != approved || text != value)
+            throw new IOException();
+        _area = approved;
+    }
+
+    internal Dictionary<string, Node> Original(Dictionary<string, Node> tree) => _area == null ? tree :
+        tree.Where(e => e.Key != NewArea && !InsideArea(e.Key)).ToDictionary(e => e.Key, e => e.Value, tree.Comparer);
+
     internal (int Slots, long Bytes)? Headroom { get; private set; }
 
     internal void Check(int reserveEntries = 0, long reserveBytes = 0)
@@ -117,7 +164,22 @@ internal sealed class ContinuousFiles : IDisposable
                 if (_admitted is { Selective: true } && !_admitted.InSelection(entry.Path))
                 {
                     if (_admitted.AliasOfSelection(entry.Path)) throw new IOException();
-                    continue;
+                    if (_area == null) continue;
+                    if (entry.Path != _area.Name && !InsideArea(entry.Path))
+                    {
+                        if (string.Equals(entry.Path.Normalize(), _area.Name, StringComparison.OrdinalIgnoreCase))
+                            throw new IOException();
+                        continue;
+                    }
+                    // Lock and staging files do not grant a sync operation.
+                    var leaf = Path.GetFileName(entry.Path);
+                    if (!entry.Directory && (leaf.StartsWith("~$", StringComparison.Ordinal) ||
+                        leaf.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))) continue;
+                    // Old objects moved into the new directory need review.
+                    var boundary = root == Local ? _area.Left : _area.Right;
+                    if (entry.Snapshot is not { } seen || seen.Created < boundary.Stamp.Created ||
+                        entry.Path == _area.Name && (!entry.Directory || Node.Folder(seen) != boundary))
+                        throw new IOException();
                 }
                 if (entry.Busy) throw new LocalInventory.BusyFile();
                 if (_admitted != null && root == Local && _admitted.Contains(entry.Path) &&
@@ -151,8 +213,10 @@ internal sealed class ContinuousFiles : IDisposable
         await Scan("", null, 0);
         if (_admitted != null && (root == Local || _admitted.Selective))
         {
-            if (root == Local) _admitted.RequireAll(all);
-            else if (all.Count != _admitted.SelectionCount) throw new IOException();
+            if (_area != null && !all.ContainsKey(_area.Name)) throw new IOException();
+            var original = Original(all);
+            if (root == Local) _admitted.RequireAll(original);
+            else if (original.Count != _admitted.SelectionCount) throw new IOException();
         }
         return all;
     }

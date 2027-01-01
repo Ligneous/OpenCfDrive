@@ -46,7 +46,8 @@ internal sealed class MixedReview : Form
             if(IsDisposed || _closing || _active!=session) return;
             static string Describe(OpenCfDrive.Core.Control.ActivityEvent e)
             {
-                var label=e.Reason=="Hydrated" ? "Hydrated" : e.Kind.ToString();
+                var label=e.Reason=="Hydrated" ? "CFAPI hydration" :
+                    e.Reason?.StartsWith("Peer revision",StringComparison.Ordinal)==true ? "Peer revision" : e.Kind.ToString();
                 var quantity=e.Released is >0 ? $"  {e.Released:N0} B freed" : e.Transferred is >0 ? $"  {e.Transferred:N0} B" : "";
                 return $"{e.Time.LocalDateTime:t}    {label} / {e.State}{quantity}    {e.Path}";
             }
@@ -87,7 +88,7 @@ internal sealed class MixedReview : Form
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
         for(int i=0;i<7;i++) layout.RowStyles.Add(new RowStyle(i==4?SizeType.Percent:SizeType.AutoSize,100));
         layout.Controls.Add(new Label{Text="Review a mixed library",AutoSize=true,Font=new Font("Segoe UI Semibold",17)});
-        layout.Controls.Add(new Label{Text="Synthetic Local and Cloud folders   /   Only verified edits and witnessed editor saves can propagate.",AutoSize=true});
+        layout.Controls.Add(new Label{Text="Synthetic Local and Cloud folders   /   Verified edits and peer updates. New files require a separate Exchange folder.",AutoSize=true});
         layout.Controls.Add(_summary);
         layout.Controls.Add(_root);
         _rows.BackColor=Theme.Card;
@@ -144,8 +145,21 @@ internal sealed class MixedReview : Form
             };
             return b;
         }
+        var exchange=Theme.Button("New files");
+        exchange.Click+=async (_,_)=>{
+            if (_active is not {} s || _busy) return;
+            if (s.Exchange==null)
+            {
+                if (MessageBox.Show(this,"Add a fresh Exchange folder on each side? Only new synthetic files placed there will sync as ordinary files. Deletions stay on hold. Existing exclusions remain outside.",
+                    "Add a separate sync area",MessageBoxButtons.OKCancel,MessageBoxIcon.Information)!=DialogResult.OK)
+                    return;
+                await Action(active=>active.EnableExchange());
+            }
+            if (s.Exchange is {} name)
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Path.Combine(s.Root,name)){UseShellExecute=true});
+        };
         var dock=new TableLayoutPanel{Dock=DockStyle.Fill,AutoSize=true,ColumnCount=1};
-        _actions=Theme.ButtonRow(folder,history,_pause,Item("Pin",(s,k)=>s.Pin(k,true)),
+        _actions=Theme.ButtonRow(folder,exchange,history,_pause,Item("Pin",(s,k)=>s.Pin(k,true)),
             Item("Unpin",(s,k)=>s.Pin(k,false)),Item("Free space",(s,k)=>s.Release(k)),_detach);
         _actions.Visible=false;
         dock.Controls.Add(_actions);
@@ -342,9 +356,10 @@ internal sealed class MixedReview : Form
             var p=s.Progress;
             _pause.Text=s.Paused?"Resume":"Pause";
             var state=s.Paused?"Paused":p?.Status??"Review required";
+            if (p is { Blocked:false } && s.Exchange!=null) state+="  /  Exchange enabled";
             var caption="Native selection  /  "+state;
             _icon.Text=caption[..Math.Min(63,caption.Length)];
-            _status.Text=p is { Active:true } ? $"{state}   {p.Path}   {p.Done:N0} / {p.Size:N0} B   {p.Speed:N0} B/s   {p.Remaining} left ({p.RemainingBytes:N0} B)" :
+            _status.Text=p is { Active:true } ? $"{state}   {p.Done:N0}/{p.Size:N0} B   /   {(p.Speed>0 ? $"{p.Speed:N0} B/s  ~{Math.Ceiling((double)p.RemainingBytes/p.Speed):N0}s" : "Measuring")}   /   {p.Remaining} left ({p.RemainingBytes:N0} B)   /   {p.Path}" :
                 $"{state}   /   Synthetic CFAPI delivery {Interlocked.Read(ref s.Delivered):N0} B   /   Network 0 B";
         }
         catch { _status.Text="Unable to verify the selection journal. Preserve both folders."; }

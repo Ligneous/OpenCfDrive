@@ -15,6 +15,104 @@ internal static class SelectedTrial
     private static void Report(string result) =>
         File.AppendAllText(Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY")!,result+"\n");
 
+    // A separate hosted load run. Keep the fault trial's time limits and
+    // assertions independent. Do work until the bounded workload completes.
+    internal static async Task<int> Endurance()
+    {
+        if (!HostedVerifier.Hosted) return 2;
+        var clock=Stopwatch.StartNew();
+        using var timer=new CancellationTokenSource(TimeSpan.FromMinutes(12));
+        var token=timer.Token;
+        int cycles=0;
+        long delivered=0;
+        string step="create";
+        try
+        {
+            const string key="Notes/caf\u00e9.txt", other="Media/silence-8192.wav";
+            var library=new MixedLibrary(12,token);
+            library.SavePair();
+            var pair=MixedLibrary.SelectPair(library.Work);
+            var db=library.Journal;
+            var store=SqliteMetadataStore.OpenPrimary(db,db+".unused",()=>!File.Exists(db));
+            var (plan,report)=await store.PreviewAdoptionAsync(pair.Root,MixedLibrary.Scope,pair,token,
+                includeFile:k=>k==key || k==other);
+            Require(!report.Partial && plan.Excluded>0);
+            string ticket=SelectedSession.Approve(pair,plan,store);
+            var cloud=new CloudPlaceholderService();
+            var local=Path.Combine(library.Root,key);
+            var peer=Path.Combine(library.Peer,key);
+            var id=cloud.QueryState(local).FileId;
+            string? area=null;
+            for(int restart=0; restart<8; restart++)
+            {
+                step="reconnect";
+                await using var session=await SelectedSession.Reconnect(ticket,token);
+                await session.Start(token);
+                if(restart==0)
+                {
+                    await session.EnableExchange();
+                    area=session.Exchange ?? throw new IOException();
+                }
+                Require(area!=null && area==session.Exchange);
+                var shared=Path.Combine(library.Root,area!);
+                var opposite=Path.Combine(library.Peer,area!);
+                for(int turn=0; turn<12; turn++)
+                {
+                    step="pause";
+                    await session.Pause(true);
+                    var version=RandomNumberGenerator.GetBytes(65537+cycles);
+                    var localBody=RandomNumberGenerator.GetBytes(4096+cycles);
+                    var inbound=RandomNumberGenerator.GetBytes(9000+cycles);
+                    step="stage";
+                    File.WriteAllBytes(peer,version);
+                    File.WriteAllBytes(Path.Combine(shared,"notes.md"),localBody);
+                    File.WriteAllBytes(Path.Combine(opposite,"data.csv"),inbound);
+                    step="resume";
+                    await session.Pause(false);
+                    if(session.Failure is {} ex) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex).Throw();
+                    Require(session.Progress is { Blocked:false });
+                    step="compare";
+                    Require(cloud.QueryState(local) is { Partial:true } online && online.FileId==id);
+                    Require(File.ReadAllBytes(local).SequenceEqual(version));
+                    Require(File.ReadAllBytes(Path.Combine(shared,"data.csv")).SequenceEqual(inbound));
+                    Require(File.ReadAllBytes(Path.Combine(opposite,"notes.md")).SequenceEqual(localBody));
+                    while(store.GetByRemotePath(key)?.IsHydrated!=true) await Task.Delay(20,token);
+                    if(turn%4==0)
+                    {
+                        step="release";
+                        await session.Pin(key,true);
+                        await session.Pin(key,false);
+                        await session.Release(key);
+                        Require(cloud.QueryState(local).Partial);
+                        Require(File.ReadAllBytes(local).SequenceEqual(version));
+                        while(store.GetByRemotePath(key)?.IsHydrated!=true) await Task.Delay(20,token);
+                    }
+                    step="receipt";
+                    Require(store.GetConfig(SqliteMetadataStore.PeerIntent)=="" && store.SelectionPending().Count==0 &&
+                        store.PendingHold()==null && store.Continuous(store.GetConfig("desktop-roots"),false).Queue.Count==0);
+                    cycles++;
+                }
+                delivered+=session.Delivered;
+                Report($"Endurance cycles {cycles}, opens {restart+1}, delivered {delivered}, elapsed {clock.ElapsedMilliseconds} ms, queue empty.");
+                if (restart==7)
+                {
+                    step="restore";
+                    await session.Detach(token);
+                    Require(session.Detached && !SyncRootRegistrar.IsSyncRoot(library.Root) &&
+                        cloud.QueryState(local).FileId==id && File.ReadAllBytes(local).SequenceEqual(File.ReadAllBytes(peer)));
+                }
+            }
+            Report($"Endurance restored after {cycles} cycles in {clock.ElapsedMilliseconds} ms. Queue clear.");
+            return 0;
+        }
+        catch(Exception ex)
+        {
+            Report($"Endurance stopped at {step} after {cycles} cycles in {clock.ElapsedMilliseconds} ms, {ex.GetType().Name} {ex.HResult:X8}. "+
+                string.Join(" / ",new StackTrace(ex,true).GetFrames().Take(8).Select(f=>$"{f.GetMethod()?.Name}@{f.GetFileLineNumber()}")));
+            return 5;
+        }
+    }
+
     internal static async Task<int> Run(string[] args)
     {
         if (!HostedVerifier.Hosted) return 2;
@@ -145,12 +243,13 @@ internal static class SelectedTrial
                 await latest.Start(token);
                 Require(File.ReadAllText(Local(edit))=="draft saved again revised"+new string('x',8192));
                 Require(Count(ActivityKind.Release)==2 && store.SelectionPending().Count==0);
-                async Task Replace(string key,bool office)
+                async Task Replace(string key,bool office,bool bare=false)
                 {
                     stage="sibling";
                     var data=RandomNumberGenerator.GetBytes(9001+replaced.Count);
                     string file=Local(key);
-                    string tmp=office ? Path.Combine(Path.GetDirectoryName(file)!,"~wrd"+Guid.NewGuid().ToString("N")+".tmp")
+                    string tmp=bare ? Path.Combine(Path.GetDirectoryName(file)!,Guid.NewGuid().ToString("D")+".tmp")
+                        : office ? Path.Combine(Path.GetDirectoryName(file)!,"~wrd"+Guid.NewGuid().ToString("N")+".tmp")
                         : file+"."+Guid.NewGuid().ToString("N")+".tmp";
                     File.WriteAllBytes(tmp,data);
                     using var timeout=CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -187,6 +286,95 @@ internal static class SelectedTrial
                 await Replace(second,true);
                 Require(Count(ActivityKind.Release)==4 && Count(ActivityKind.Upload)==5);
                 Report($"Selection replacement readback {latest.Delivered} CFAPI bytes, five uploads and four releases.");
+                await Replace(edit,false,true);
+                Require(Count(ActivityKind.Release)==5 && Count(ActivityKind.Upload)==6);
+            }
+            // Interrupt after CfUpdatePlaceholder, before the new SQLite binding.
+            // The same root must finish the switch without redelivering old bytes.
+            replaced[second]=RandomNumberGenerator.GetBytes(12345);
+            File.WriteAllBytes(Peer(second),replaced[second]);
+            await KillAt("peer");
+            Require(store.GetConfig(SqliteMetadataStore.PeerIntent)!="");
+            stage="restart-peer";
+            await using (var changed=await SelectedSession.Reconnect(ticket,token))
+            {
+                await changed.Start(token);
+                Require(store.GetConfig(SqliteMetadataStore.PeerIntent)=="" && changed.Delivered==0);
+                Require(cloud.QueryState(Local(second)) is { Partial:true, InSync:true } online &&
+                    online.FileId==ids[second]);
+                stage="multiple-peer";
+                // One fully resident and one already online object change together.
+                foreach (var key in new[]{edit,second})
+                {
+                    replaced[key]=RandomNumberGenerator.GetBytes(key==edit ? 70000 : 16397);
+                    File.WriteAllBytes(Peer(key),replaced[key]);
+                }
+                await changed.Scan();
+                if (changed.Failure is {} failure)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+                Require(changed.Delivered==0 && Count(ActivityKind.Upload)==6);
+                foreach (var key in new[]{edit,second})
+                {
+                    var now=cloud.QueryState(Local(key));
+                    Require(now.Partial && now.InSync && now.FileId==ids[key]);
+                    Require(File.ReadAllBytes(Local(key)).SequenceEqual(replaced[key]));
+                    while (store.GetByRemotePath(key)?.IsHydrated!=true) await Task.Delay(20,token);
+                }
+                await changed.Scan();
+                Require(store.GetConfig(SqliteMetadataStore.PeerIntent)=="" && changed.Progress is { Blocked:false });
+                Report($"Selection recovered peer and rotated two files, {changed.Delivered} synthetic CFAPI bytes.");
+            }
+            stage="new-area";
+            string area;
+            var started=Stopwatch.StartNew();
+            await using (var fresh=await SelectedSession.Reconnect(ticket,token))
+            {
+                await fresh.Start(token);
+                Require(fresh.Exchange==null && Count(ActivityKind.Upload)==6);
+                await fresh.EnableExchange();
+                area=fresh.Exchange ?? throw new IOException();
+                await fresh.Pause(true);
+                Directory.CreateDirectory(Local(area+"/Projects/Notes"));
+                Directory.CreateDirectory(Peer(area+"/Incoming"));
+                File.WriteAllText(Local(area+"/Projects/Notes/one.md"),"note");
+                File.WriteAllBytes(Peer(area+"/Incoming/empty.dat"),[]);
+                File.WriteAllBytes(Peer(area+"/Incoming/photo.jpg"),RandomNumberGenerator.GetBytes(12345));
+                await fresh.Scan();
+                Require(!File.Exists(Local(area+"/Incoming/empty.dat")) && !Directory.Exists(Peer(area+"/Projects")));
+                await fresh.Pause(false);
+                if (fresh.Failure is {} fault) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(fault).Throw();
+                Require(File.ReadAllText(Peer(area+"/Projects/Notes/one.md"))=="note" &&
+                    File.ReadAllBytes(Local(area+"/Incoming/empty.dat")).Length==0 &&
+                    File.ReadAllBytes(Local(area+"/Incoming/photo.jpg")).SequenceEqual(File.ReadAllBytes(Peer(area+"/Incoming/photo.jpg"))));
+            }
+            stage="exchange-resume";
+            await using (var exchange=await SelectedSession.Reconnect(ticket,token))
+            {
+                await exchange.Start(token);
+                Require(exchange.Exchange==area && Count(ActivityKind.Upload)==7);
+                File.Move(Peer(area+"/Projects/Notes/one.md"),Peer(area+"/Incoming/moved.md"));
+                await exchange.Scan();
+                Require(File.ReadAllText(Local(area+"/Incoming/moved.md"))=="note" &&
+                    !File.Exists(Local(area+"/Projects/Notes/one.md")) && Count(ActivityKind.Move)==1);
+                stage="exchange-cycle";
+                File.WriteAllText(Local(area+"/Incoming/~$document.docx"),"lock");
+                File.WriteAllText(Local(area+"/Incoming/unsaved.tmp"),"transient");
+                for (int i=0; i<12; i++)
+                {
+                    await exchange.Pause(true);
+                    var data=RandomNumberGenerator.GetBytes(256+i);
+                    var incoming=RandomNumberGenerator.GetBytes(1024+i);
+                    File.WriteAllBytes(Local(area+"/Incoming/moved.md"),data);
+                    File.WriteAllBytes(Peer(area+"/Incoming/photo.jpg"),incoming);
+                    await exchange.Pause(false);
+                    Require(File.ReadAllBytes(Peer(area+"/Incoming/moved.md")).SequenceEqual(data) &&
+                        File.ReadAllBytes(Local(area+"/Incoming/photo.jpg")).SequenceEqual(incoming));
+                }
+                Require(!File.Exists(Peer(area+"/Incoming/~$document.docx")) &&
+                    !File.Exists(Peer(area+"/Incoming/unsaved.tmp")));
+                Require(!File.Exists(Peer("Review/local.txt")) && !File.Exists(Local("Review/remote.txt")) &&
+                    store.Continuous(store.GetConfig("desktop-roots"),false).Queue.Count==0 && store.PendingHold()==null);
+                Report($"Selection exchange 12 bidirectional cycles plus restart and move in {started.ElapsedMilliseconds} ms, queue empty.");
             }
             await KillAt("restore");
             stage="retire";
@@ -195,7 +383,8 @@ internal static class SelectedTrial
                 await finish.Start(token);
                 Require(finish.Detached && !SyncRootRegistrar.IsSyncRoot(library.Root));
             }
-            Require(Count(ActivityKind.Detach)==24 && Count(ActivityKind.Upload)==5 &&
+            Require(Count(ActivityKind.Detach)==24 && Count(ActivityKind.Upload)==6+1+12 &&
+                File.ReadAllBytes(Local(area+"/Incoming/moved.md")).SequenceEqual(File.ReadAllBytes(Peer(area+"/Incoming/moved.md"))) &&
                 ops.SetEquals(store.Activities(250,kind:ActivityKind.Adopt).Select(e=>e.OperationId)));
             foreach(var (key,original) in library.Originals)
             {
@@ -205,7 +394,7 @@ internal static class SelectedTrial
                         SHA256.HashData(File.ReadAllBytes(Local(key))).SequenceEqual(original)));
             }
             Require(!File.Exists(Local("Review/remote.txt")) && !File.Exists(Peer("Review/local.txt")));
-            Report("Selection: 24 adopted once, 7 excluded, 0 initial transfers, 5 verified edits, 24 restored. Five process kills recovered.");
+            Report("Selection: 24 adopted once, 7 excluded, 0 initial transfers, 6 verified selected edits, 13 additional uploads, 24 restored. Six process kills recovered.");
             return 0;
         }
         catch(Exception ex)

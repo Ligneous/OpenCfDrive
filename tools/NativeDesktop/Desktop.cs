@@ -26,6 +26,7 @@ internal static class NativeDesktop
 #endif
 #if PORTABLE_CFAPI && !LIVE_LAB
 #if SELECTION_TRIAL
+            if (args is ["--selection-endurance"]) return SelectedTrial.Endurance().GetAwaiter().GetResult();
             if (args is ["--selection-trial", ..]) return SelectedTrial.Run(args).GetAwaiter().GetResult();
 #endif
             if (args is ["--mixed-review"])

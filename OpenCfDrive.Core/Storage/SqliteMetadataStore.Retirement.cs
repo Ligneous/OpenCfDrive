@@ -52,8 +52,38 @@ public sealed partial class SqliteMetadataStore
         return result;
     }
 
+    internal const string PeerIntent = "selected-peer-switch";
+
+    internal sealed record PeerRevision(string Operation, string Active, AdoptionEntry Before,
+        string PreviousPair, ContinuousFiles.Node Remote, long WriteTime);
+
+    internal void BeginPeerRevision(PeerRevision proposal)
+    {
+        using var db = OpenGuard();
+        using var tx = db.BeginTransaction(deferred:false);
+        using var cmd = db.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO Config(Key,Value)
+            SELECT $intent,$data WHERE NOT EXISTS(SELECT 1 FROM LabQueue)
+                AND NOT EXISTS(SELECT 1 FROM Config WHERE Key GLOB 'selected-pending/*')
+                AND (SELECT State FROM LabIndex WHERE Path=$key)=$prior
+                AND (SELECT Value FROM Config WHERE Key='SelectionActive')=$active;
+            """;
+        cmd.Parameters.AddWithValue("$intent",PeerIntent);
+        cmd.Parameters.AddWithValue("$data",JsonSerializer.Serialize(proposal));
+        cmd.Parameters.AddWithValue("$key",proposal.Before.Path);
+        cmd.Parameters.AddWithValue("$prior",proposal.PreviousPair);
+        cmd.Parameters.AddWithValue("$active",proposal.Active);
+        if (cmd.ExecuteNonQuery()!=1) throw ChangedPlan();
+        Append(cmd,proposal.Operation,ActivityKind.Review,ActivityState.Running,proposal.Before.Path,
+            reason:"Peer revision validated. Waiting for placeholder update.",transferred:0,
+            source:ActivitySource.Remote,backend:"native-desktop",scope:proposal.Active);
+        tx.Commit();
+    }
+
     internal void PublishSelection(AdoptionEntry original, AdoptionEntry before, AdoptionEntry next,
-        string operation, string pair)
+        string operation, string pair, PeerRevision? peer = null, string? scope = null)
     {
         var key = original.Path;
         var active = GetConfig("SelectionActive");
@@ -66,6 +96,27 @@ public sealed partial class SqliteMetadataStore
         using var tx = db.BeginTransaction(deferred:false);
         using var cmd = db.CreateCommand();
         cmd.Transaction = tx;
+        if (peer != null)
+        {
+            if (peer.Before != before || peer.Operation != operation || peer.Active != active ||
+                before.Stamp.Id != next.Stamp.Id || scope == null ||
+                pair != ContinuousSync.SelectedPair(next,peer.Remote)) throw ChangedPlan();
+            cmd.CommandText = """
+                UPDATE LabIndex SET State=$next WHERE Path=$key AND State=$prior
+                    AND NOT EXISTS(SELECT 1 FROM LabQueue)
+                    AND NOT EXISTS(SELECT 1 FROM Config WHERE Key GLOB 'selected-pending/*')
+                    AND (SELECT Value FROM Config WHERE Key=$intent)=$data
+                    AND (SELECT Binding FROM SyncScope WHERE Id=1)=$scope;
+                """;
+            cmd.Parameters.AddWithValue("$next",pair);
+            cmd.Parameters.AddWithValue("$key",key);
+            cmd.Parameters.AddWithValue("$prior",peer.PreviousPair);
+            cmd.Parameters.AddWithValue("$data",JsonSerializer.Serialize(peer));
+            cmd.Parameters.AddWithValue("$intent",PeerIntent);
+            cmd.Parameters.AddWithValue("$scope",scope);
+            if (cmd.ExecuteNonQuery()!=1) throw ChangedPlan();
+            cmd.Parameters.Clear();
+        }
         cmd.CommandText = """
             DELETE FROM Config WHERE Key=$pending AND Value=$op
                 AND (SELECT State FROM LabIndex WHERE Path=$path)=$pair
@@ -73,17 +124,18 @@ public sealed partial class SqliteMetadataStore
                 AND (SELECT Value FROM Config WHERE Key='SelectionActive')=$active;
             """;
         cmd.Parameters.AddWithValue("$path", key);
-        cmd.Parameters.AddWithValue("$op", operation);
+        cmd.Parameters.AddWithValue("$op", peer == null ? operation : JsonSerializer.Serialize(peer));
         cmd.Parameters.AddWithValue("$pair", pair);
         cmd.Parameters.AddWithValue("$active", active);
-        cmd.Parameters.AddWithValue("$pending", "selected-pending/" + key);
+        cmd.Parameters.AddWithValue("$pending", peer == null ? "selected-pending/" + key : PeerIntent);
         if (cmd.ExecuteNonQuery() != 1) throw ChangedPlan();
         cmd.CommandText = """
             UPDATE Files SET Size=$size, LocalSize=$size, Hash=$hash, LocalWriteUtc=$time,
-                FileId=$new, ModifiedUtc=NULL, IsHydrated=1
+                FileId=$new, ModifiedUtc=NULL, IsHydrated=$resident
             WHERE RemotePath=$path AND FileId=$old AND Hash=$prior AND Size=$prev
                 AND InSync=1 AND IsPlaceholder=1 AND IsDirectory=0;
             """;
+        cmd.Parameters.AddWithValue("$resident", peer == null || next.Stamp.Size == 0);
         cmd.Parameters.AddWithValue("$size", next.Stamp.Size);
         cmd.Parameters.AddWithValue("$hash", next.Digest);
         cmd.Parameters.AddWithValue("$time", DateTime.FromFileTimeUtc(next.Stamp.WriteTime).Ticks);
@@ -98,6 +150,24 @@ public sealed partial class SqliteMetadataStore
             """;
         cmd.Parameters.AddWithValue("$value", JsonSerializer.Serialize(revision));
         cmd.ExecuteNonQuery();
+        if (peer != null)
+        {
+            if (next.Stamp.Size > 0)
+            {
+                var stamp = Evidence(new { scope, FileId = unchecked((long)next.Stamp.Id), next.Stamp.Size,
+                    Hash = next.Digest, LocalWriteUtc = DateTime.FromFileTimeUtc(next.Stamp.WriteTime) });
+                cmd.Parameters.Clear();
+                cmd.CommandText = "INSERT INTO Config(Key,Value) VALUES($read,$arm);";
+                cmd.Parameters.AddWithValue("$read","native-read/"+key);
+                cmd.Parameters.AddWithValue("$arm",$"{stamp}/{Guid.NewGuid():N}/0");
+                cmd.ExecuteNonQuery();
+            }
+            Append(cmd,operation,ActivityKind.Review,ActivityState.Succeeded,key,
+                size:next.Stamp.Size,transferred:0,source:ActivitySource.Remote,
+                reason:"Peer revision verified. Old content retained.",backend:"native-desktop",scope:active);
+            tx.Commit();
+            return;
+        }
         var replaced = before.Stamp.Id != next.Stamp.Id;
         Append(cmd, "bind/" + operation, ActivityKind.Review, ActivityState.Succeeded, key,
             size: next.Stamp.Size, transferred: 0, related: operation,

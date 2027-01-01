@@ -1,4 +1,5 @@
 using System.Net;
+using OpenCfDrive.Core.Backends;
 using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Storage;
 
@@ -17,8 +18,19 @@ public static class Probe
         var path = Path.Combine(temp, "test.db");
         if (new[] { temp, root, path }.Any(p => File.GetAttributes(p).HasFlag(FileAttributes.ReparsePoint)) ||
             File.ReadAllText(Path.Combine(temp, "marker")) != id.ToString("N")) return 3;
-        var store = new SqliteMetadataStore(path);
         var operation = Console.ReadLine();
+        if (operation == "cache" && Console.IsOutputRedirected)
+        {
+            using var cache = NativeKoofrBackend.CreateScratch(root, (33L << 20) + 1);
+            cache.Write("verified scratch"u8);
+            cache.Flush(true);
+            Console.WriteLine(Path.GetFileName(cache.Name));
+            // The parent kills this exact child while the cache is live.
+            // If the parent disappears the pipe closes and we exit normally.
+            Console.ReadLine();
+            return 7;
+        }
+        var store = new SqliteMetadataStore(path);
         var queue = store.GetPendingChanges();
         var directory = Path.Combine(root, "d");
         var source = Path.Combine(directory, "x");

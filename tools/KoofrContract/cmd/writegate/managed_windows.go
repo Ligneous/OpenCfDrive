@@ -29,9 +29,9 @@ type service33 struct {
 	issuer           bool
 }
 type deployment33 struct {
-	Version            int
-	ID, Image, Request string
-	Until              int64
+	Version                             int
+	ID, Image, Request, Transfer, Route string
+	Until                               int64
 }
 
 func main() {
@@ -174,7 +174,10 @@ func (a service33) run(ctx context.Context) uint32 {
 	}
 	active := func(phase string) bool {
 		mark, e := readLabFile(file(phase), 80)
-		return ctx.Err() == nil && e == nil && string(mark) == fingerprint33(raw) && time.Now().Unix() < d.Until
+		route, er := readLabFile(file("route.json"), 4096)
+		pin, ep := readLabFile(file("policy.json"), 2048)
+		return er == nil && ep == nil && fingerprint33(pin) == fingerprint33(raw) &&
+			fingerprint33(route) == d.Route && ctx.Err() == nil && e == nil && string(mark) == fingerprint33(raw) && time.Now().Unix() < d.Until
 	}
 	// The other role's private files must not be accessible even on first use.
 	other := "Vault"
@@ -185,7 +188,7 @@ func (a service33) run(ctx context.Context) uint32 {
 		return 13
 	}
 	if active("provision") && missingRecord(file("enabled")) {
-		return a.provision(b)
+		return a.provision(b, d)
 	}
 	if !active("enabled") || !missingRecord(file("provision")) {
 		return 14
@@ -209,7 +212,7 @@ func (a service33) run(ctx context.Context) uint32 {
 	}
 	pipe := recoveryPipe{conn, conn}
 	if a.issuer {
-		return a.issue(ctx, b, d, digest(raw), pub, pipe, valid)
+		return a.issue(ctx, b, d, sha256.Sum256(raw), pub, pipe, valid)
 	}
-	return a.deliver(ctx, b, d, digest(raw), pub, pipe, valid)
+	return a.deliver(ctx, b, d, sha256.Sum256(raw), pub, pipe, valid)
 }

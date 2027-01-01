@@ -40,6 +40,21 @@ The [isolated synthetic prototype](https://github.com/Ligneous/OpenCfDrive/pull/
 
 ## Current integration candidate
 
+Stage 34 keeps the live write hold in place. On disposable Windows, the
+[recovery exercise](docs/custom/write-lab.md#prepaid-service-handoff) mirrors
+a prepaid suffix into a separate issuer, rotates a synthetic sender envelope
+and checks program-scoped outbound blocks. Require a reviewed source export,
+a separate credential ceremony and route enforcement on a controlled
+non-loopback path before considering deployment. No live authority follows
+from a passing exercise.
+
+The [selected workspace](docs/custom/desktop.md#selected-workspace) journals
+peer revisions across process loss. Test new ordinary files in a separately
+approved empty subtree. Keep excluded files outside that scope. Next extend
+online arrivals and pin-aware updates, and reconcile ambiguous moves without
+losing either version. Full-body verification remains mandatory where reliable
+server range binding is absent.
+
 The [joined native experiment](docs/custom/desktop.md#resident-continuation) tests
 activation and background reconciliation on an adopted root. Keep live library
 admission closed. A single bounded recall is not general random access.

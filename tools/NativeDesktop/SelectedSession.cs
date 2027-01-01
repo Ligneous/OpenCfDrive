@@ -55,6 +55,8 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
         {
             var progress = _sync?.Progress;
             if (progress?.Active==true) return progress;
+            if (Store.GetConfig(PeerIntent)!="")
+                return new("Peer update waiting • Close open files. Keep both copies and reconnect.",Blocked:true);
             if (Store.SelectionPending().Count!=0)
                 return new("Pending revision check • Keep both copies",Blocked:true);
             if (Store.GetConfig("selected-release")!="")
@@ -290,6 +292,160 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
     [DllImport("cldapi.dll", ExactSpelling=true)]
     private static extern int CfSetInSyncState(SafeFileHandle file,int state,uint flags,IntPtr usn);
 
+    private const string PeerIntent = SqliteMetadataStore.PeerIntent;
+
+    // The exact preimage must remain available through a switch or release.
+    // Both paths share the existing retention limit and never evict old files.
+    private FileStream Retained(Pins pins, string hash, long size, Stream? source)
+    {
+        Require(hash.Length==71 && hash.StartsWith("sha256:",StringComparison.Ordinal) &&
+            hash[7..].All(Uri.IsHexDigit) && size is >=0 and <= (128L<<20));
+        var directory=Path.Combine(Library.Work,"LabVault");
+        pins.Keep(new LocalInventory(directory,null));
+        var path=Path.Combine(directory,hash[7..]+".selected");
+        if (!File.Exists(path) && source!=null)
+        {
+            _sync!.CheckRetention(1,size);
+            source.Position=0;
+            var stage=Path.Combine(directory,Guid.NewGuid().ToString("N")+".preimage");
+            using (var writer=new FileStream(stage,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None))
+            {
+                source.CopyTo(writer);
+                writer.Flush(true);
+                writer.Position=0;
+                Require(writer.Length==size && Hash(writer)==hash);
+            }
+            File.Move(stage,path);
+        }
+        var held=pins.Keep(LocalInventory.Open(path,false));
+        var stamp=LocalInventory.Inspect(held,false);
+        var body=pins.Keep(File.OpenRead(path));
+        Require(stamp.Size==size && LocalInventory.Inspect(body.SafeFileHandle,false)==stamp && Hash(body)==hash);
+        body.Position=0;
+        return body;
+    }
+
+    // No other path, even another file in the same folder, is admitted by
+    // observing an edit. The scheduler has already checked both hierarchies.
+    private async Task<bool> SwitchPeer(string key,ContinuousFiles.Node observed,CancellationToken token)
+    {
+        Check();
+        var baseline=Current(key);
+        var path=ContinuousFiles.Full(Root,key);
+        var db=Store.Continuous(Store.GetConfig("desktop-roots"),false);
+        if (Paused || Store.GetConfig(PeerIntent)!="" || Store.SelectionPending().Count!=0 ||
+            Store.GetConfig("selected-release")!="" || db.Queue.Count!=0 ||
+            ContinuousSync.SelectedHash(Store,baseline)!=baseline.Digest ||
+            observed.Hash is not { Length:71 } digest || observed.Size > 128L<<20 ||
+            observed.Stamp.WriteTime<=0 || digest==baseline.Digest) return false;
+        var state=_cloud.QueryState(path);
+        if (!state.IsPlaceholder || !state.InSync || (state.RawAttributes & 0x80000)!=0) return false;
+        using var pins=new Pins();
+        Parents(pins,baseline);
+        var incoming=Peer(pins,baseline,digest);
+        if (LocalInventory.Inspect(incoming.SafeFileHandle,false)!=observed.Stamp) return false;
+        var id=unchecked((long)baseline.Stamp.Id);
+        using (var handle=LocalInventory.Open(path,false))
+        {
+            NativeAdmission.CheckIdentity(handle,id,key);
+            if (LocalInventory.InspectOffline(handle,id)!=baseline.Stamp) return false;
+            if (state.Partial)
+            {
+                // No speculative hydration or reliance on an old metadata hash.
+                // A prior release or rotation retained this exact version.
+                try { Retained(pins,baseline.Digest,baseline.Stamp.Size,null); }
+                catch (IOException) { return false; }
+            }
+            else
+            {
+                using var body=File.OpenRead(path);
+                if (Hash(body)!=baseline.Digest) return false;
+                Retained(pins,baseline.Digest,baseline.Stamp.Size,body);
+            }
+        }
+        Retained(pins,digest,observed.Size,incoming);
+        token.ThrowIfCancellationRequested();
+        // A distinct expected timestamp disambiguates equal-length revisions
+        // across a process loss after the CF update and before SQLite commits.
+        long write=observed.Stamp.WriteTime;
+        if (write==baseline.Stamp.WriteTime) write=checked(write+1);
+        var intent=new SqliteMetadataStore.PeerRevision(Guid.NewGuid().ToString("N"),
+            Store.GetConfig("SelectionActive"),baseline,db.Files[key],observed,write);
+        Store.BeginPeerRevision(intent);
+        await ResumePeer(token);
+        return true;
+    }
+
+    private async Task ResumePeer(CancellationToken token)
+    {
+        var text=Store.GetConfig(PeerIntent);
+        if (text=="") return;
+        var intent=JsonSerializer.Deserialize<SqliteMetadataStore.PeerRevision>(text) ?? throw new IOException();
+        var prior=intent.Before;
+        var key=prior.Path;
+        var desired=intent.Remote;
+        Check();
+        _admission!.Verify(token);
+        var db=Store.Continuous(Store.GetConfig("desktop-roots"),false);
+        Require(Store.GetConfig(Phase)=="Active" && Store.GetConfig("selected-release")=="" &&
+            Store.SelectionPending().Count==0 && Store.GetPendingChanges().Count==0 && db.Queue.Count==0 &&
+            intent.Active==Store.GetConfig("SelectionActive") && Guid.TryParseExact(intent.Operation,"N",out _) &&
+            Current(key)==prior && db.Files[key]==intent.PreviousPair &&
+            ContinuousSync.SelectedHash(Store,prior)==prior.Digest && desired.Hash!=prior.Digest &&
+            intent.WriteTime>0 && intent.WriteTime!=prior.Stamp.WriteTime &&
+            intent.WriteTime==(desired.Stamp.WriteTime==prior.Stamp.WriteTime ?
+                checked(desired.Stamp.WriteTime+1) : desired.Stamp.WriteTime));
+        var id=unchecked((long)prior.Stamp.Id);
+        var path=ContinuousFiles.Full(Root,key);
+        using var pins=new Pins();
+        Parents(pins,prior);
+        Retained(pins,prior.Digest,prior.Stamp.Size,null);
+        Retained(pins,desired.Hash!,desired.Size,null);
+        var remote=Peer(pins,prior,desired.Hash!);
+        Require(LocalInventory.Inspect(remote.SafeFileHandle,false)==desired.Stamp);
+        await _epoch!.DrainAsync(token);
+        Require(_connection!.ActiveDownloads==0);
+        _connection.Dispose();
+        _connection=null;
+        _epoch.Replace(this);
+        ConnectReader();
+        Check();
+        token.ThrowIfCancellationRequested();
+        bool needsUpdate;
+        using (var held=LocalInventory.Open(path,false))
+        {
+            NativeAdmission.CheckIdentity(held,id,key);
+            var now=LocalInventory.InspectOffline(held,id);
+            var state=_cloud.QueryState(path);
+            Require(state.InSync && (state.RawAttributes & 0x80000)==0);
+            needsUpdate=now==prior.Stamp;
+            if (needsUpdate && !state.Partial)
+            {
+                using var file=File.OpenRead(path);
+                Require(Hash(file)==prior.Digest);
+            }
+        }
+        if (needsUpdate)
+        {
+            var time=new DateTimeOffset(DateTime.FromFileTimeUtc(intent.WriteTime));
+            var status=CloudPlaceholderService.ReplaceSelected(path,key,prior.Stamp,desired.Size,time);
+            if (!CfApi.Succeeded(status)) throw new IOException("Peer revision awaiting exclusive access.",status);
+            Checkpoint?.Invoke("peer");
+        }
+        using var current=LocalInventory.Open(path,false);
+        NativeAdmission.CheckIdentity(current,id,key);
+        var stamp=LocalInventory.InspectOffline(current,id);
+        var check=_cloud.QueryState(path);
+        Require(ContinuousSync.SameObject(prior.Stamp,stamp) && stamp.WriteTime==intent.WriteTime &&
+            stamp.Size==desired.Size && check.InSync && check.IsPlaceholder &&
+            (desired.Size==0 || check.Partial && CloudPlaceholderService.GetOnDiskSize(path)==0));
+        Check();
+        var next=prior with { Stamp=stamp, Digest=desired.Hash!, Modified=null };
+        Store.PublishSelection(_entries[key],prior,next,intent.Operation,
+            ContinuousSync.SelectedPair(next,desired),intent,_native.Binding);
+        _admission.ReloadSelected(key);
+    }
+
     internal async Task Start(CancellationToken token)
     {
         var plan = _ticket.Plan;
@@ -329,7 +485,12 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
         var admission=await NativeAdmission.SelectedAsync(Store,_native.Backend,plan,_lease,_owner,Root,Check,token);
         _sync=CloudSyncEngine.OpenNativeLab(Store,_native.Backend,()=>_scheduler?.RequestLocalRun(),admission);
         _admission=admission;
-        if (!admission.Initial) await Publish(token);
+        _sync.SwitchPeer=SwitchPeer;
+        if (!admission.Initial)
+        {
+            await ResumePeer(token);
+            await Publish(token);
+        }
         if (admission.Initial)
         {
             await _sync.Run(token);
@@ -341,6 +502,7 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
             await _update.WaitAsync(ct);
             try
             {
+                if (!Paused) await ResumePeer(ct);
                 await Publish(ct);
                 await _sync.Run(ct);
                 await Publish(ct);
@@ -348,10 +510,25 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
             catch (Exception ex)
             {
                 Failure ??= ex;
-                if (ex is not IOException || !_sync.Progress.Blocked) throw;
+                if (ex is not IOException || (!_sync.Progress.Blocked && Store.GetConfig(PeerIntent)=="")) throw;
             }
             finally { _update.Release(); }
         },TimeSpan.FromSeconds(30));
+        await Scan();
+    }
+
+    internal string? Exchange => _sync?.Exchange;
+    internal async Task EnableExchange()
+    {
+        await _update.WaitAsync();
+        try
+        {
+            Check();
+            Require(!Paused && Progress is { Blocked:false } && Store.GetConfig(PeerIntent)=="" &&
+                Store.GetConfig("selected-release")=="" && Store.SelectionPending().Count==0);
+            _sync!.CreateExchange();
+        }
+        finally { _update.Release(); }
         await Scan();
     }
 
@@ -375,22 +552,24 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
         Check();
         cancellationToken.ThrowIfCancellationRequested();
         var e=Current(path);
-        Require(Store.GetConfig("selected-release")=="" && Store.GetConfig("selected-pending/"+path)=="");
+        Require(Store.GetConfig("selected-release")=="" && Store.GetConfig("selected-pending/"+path)=="" &&
+            Store.GetConfig(PeerIntent)=="");
         Require(Store.GetConfig(Phase) is "Active" or "Restore" && offset>=0 && length>0 &&
             offset<=e.Stamp.Size-length && ContinuousSync.SelectedHash(Store,e)==e.Digest);
-        using var pins=new Pins();
-        Parents(pins,e);
-        using var file=LocalInventory.Open(ContinuousFiles.Full(Root,path),false);
-        NativeAdmission.CheckIdentity(file,unchecked((long)e.Stamp.Id),path);
-        var stamp = LocalInventory.InspectOffline(file,unchecked((long)e.Stamp.Id));
-        Require(stamp == e.Stamp && Store.GetConfig("native-read/"+path)!="" &&
-            _cloud.QueryState(ContinuousFiles.Full(Root,path)).InSync);
-        var stream=Peer(pins,e,e.Digest);
-        stream.Position=offset;
-        var bytes=new byte[checked((int)length)];
-        stream.ReadExactly(bytes);
-        cancellationToken.ThrowIfCancellationRequested();
-        return Task.FromResult<Stream>(new MemoryStream(bytes,false));
+        var pins=new Pins();
+        try
+        {
+            Parents(pins,e);
+            var file=pins.Keep(LocalInventory.Open(ContinuousFiles.Full(Root,path),false));
+            NativeAdmission.CheckIdentity(file,unchecked((long)e.Stamp.Id),path);
+            var stamp=LocalInventory.InspectOffline(file,unchecked((long)e.Stamp.Id));
+            Require(stamp==e.Stamp && Store.GetConfig("native-read/"+path)!="" &&
+                _cloud.QueryState(ContinuousFiles.Full(Root,path)).InSync);
+            var stream=Peer(pins,e,e.Digest);
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(VerifiedSlice.Hold(stream,pins,offset,length));
+        }
+        catch { pins.Dispose(); throw; }
     }
 
     private void Parents(Pins locks,AdoptionEntry entry)
@@ -408,7 +587,15 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
 
     internal async Task Pin(string key,bool pin)
     {
+        await _update.WaitAsync();
+        try { await PinCurrent(key,pin); }
+        finally { _update.Release(); }
+    }
+
+    private async Task PinCurrent(string key,bool pin)
+    {
         Check();
+        Require(Store.GetConfig(PeerIntent)=="");
         var e=Current(key);
         using var locks=new Pins();
         Parents(locks,e);
@@ -466,7 +653,7 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
     private void ReleaseCurrent(string key)
     {
         Check();
-        Require(Store.GetConfig("selected-release")=="" && Store.SelectionPending().Count==0);
+        Require(Store.GetConfig(PeerIntent)=="" && Store.GetConfig("selected-release")=="" && Store.SelectionPending().Count==0);
         var e=Current(key);
         Require(e.Stamp.Size>0 && ContinuousSync.SelectedHash(Store,e)==e.Digest);
         using var pins=new Pins();
@@ -484,6 +671,7 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
                 _cloud.QueryState(path) is { Partial:false, InSync:true } &&
                 ((uint)File.GetAttributes(path)&0x80000)==0 && Hash(local)==e.Digest);
             Check();
+            Retained(pins,e.Digest,e.Stamp.Size,local);
             Store.SetConfig("selected-release",intent);
             Require(CfApi.Succeeded(CfApi.CfDehydratePlaceholder(h.DangerousGetHandle(),0,-1,
                 CF_DEHYDRATE_FLAGS.CF_DEHYDRATE_FLAG_NONE,IntPtr.Zero)));
@@ -512,7 +700,7 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
     internal async Task Detach(CancellationToken token)
     {
         Check();
-        Require(Store.GetConfig("selected-release")=="" && Store.SelectionPending().Count==0);
+        Require(Store.GetConfig(PeerIntent)=="" && Store.GetConfig("selected-release")=="" && Store.SelectionPending().Count==0);
         foreach (var e in Selection)
         {
             using var pins = new Pins();
@@ -523,7 +711,7 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
         await Stop();
         await _epoch!.DrainAsync(token);
         Check();
-        Require(Store.Continuous(Store.GetConfig("desktop-roots"),false).Queue.Count==0);
+        Require(Store.GetConfig(PeerIntent)=="" && Store.Continuous(Store.GetConfig("desktop-roots"),false).Queue.Count==0);
         Store.SetConfig(Phase,"Restore");
         Restore(token);
     }

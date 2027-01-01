@@ -123,6 +123,19 @@ internal sealed class ContinuousSync : IDisposable
     }
     internal IBoundSession? Session { get; set; }
 
+    // Closed-pair admission only. A peer revision has its own CFAPI and
+    // journal receipt, never an ordinary file replacement or an upload.
+    internal Func<string,Node,CancellationToken,Task<bool>>? SwitchPeer { get; set; }
+
+    internal static string SelectedPair(AdoptionEntry next, Node peer)
+    {
+        var local = new Node(next.Stamp, next.Digest);
+        if (next.Directory || !local.SameBytes(peer)) throw new IOException();
+        return JsonSerializer.Serialize(new Pair(local, peer));
+    }
+
+    internal void CheckRetention(int entries, long bytes) => _files.Check(entries, bytes);
+
     private readonly NativeAdmission? _admitted;
     internal ContinuousSync(SqliteMetadataStore store, string scope, Action request, NativeAdmission? admitted = null)
     {
@@ -137,6 +150,7 @@ internal sealed class ContinuousSync : IDisposable
             admitted?.Bind(_files.Binding);
             _files.Check();
             store.Continuous(_files.Binding, initialize);
+            if (admitted is { Selective:true, Initial:false }) _files.BindArea(store, false);
             foreach (var root in new[] { _files.Local, _files.Remote })
             {
                 var watcher = new FileSystemWatcher(root) { IncludeSubdirectories = true };
@@ -179,6 +193,16 @@ internal sealed class ContinuousSync : IDisposable
             !SameObject(entry.Stamp, pair.Local.Stamp) || !pair.Local.SameBytes(pair.Remote) ||
             pair.Local.Hash == null) throw new IOException();
         return pair.Local.Hash;
+    }
+
+    internal string? Exchange => _files.NewArea;
+    internal void CreateExchange()
+    {
+        if (Session != null || EditWriter != null || _admitted is not { Selective:true, Initial:false })
+            throw new IOException();
+        _admitted.Verify(default);
+        _files.Check();
+        _files.BindArea(_store,true);
     }
 
     internal bool CanOpen()
@@ -281,6 +305,8 @@ internal sealed class ContinuousSync : IDisposable
         if (admission.Initial || _siblings.Count >= 64) return;
         string name = Path.GetFileName(path);
         bool office = name.Length == 8 && name.All(Uri.IsHexDigit) ||
+            name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) &&
+            (Guid.TryParseExact(name[..^4], "N", out _) || Guid.TryParseExact(name[..^4], "D", out _)) ||
             name.StartsWith("~", StringComparison.Ordinal) && name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase);
         if (!office || !MigrationPreflight.ValidName(name)) return;
         try
@@ -495,7 +521,7 @@ internal sealed class ContinuousSync : IDisposable
         var baseline = db.Files.ToDictionary(x => x.Key, x =>
             JsonSerializer.Deserialize<Pair>(x.Value) ?? throw new IOException(), StringComparer.OrdinalIgnoreCase);
         if (_admitted is { Initial: false })
-            _admitted.RequireAll(baseline.ToDictionary(x => x.Key, x => x.Value.Local, StringComparer.Ordinal), baseline: true);
+            _admitted.RequireAll(_files.Original(baseline.ToDictionary(x => x.Key, x => x.Value.Local, StringComparer.Ordinal)), baseline: true);
         if (_admitted is { Selective:true, Initial:false } selected && db.Queue.Count == 0)
         {
             foreach (var key in selected.SelectedKeys)
@@ -544,12 +570,62 @@ internal sealed class ContinuousSync : IDisposable
         var matched = new Dictionary<string, string?>();
         var changes = new List<Change>();
         var conflicts = new List<GuardActivity>();
+        // Detect a displaced identity even when the arrival is not a plain
+        // addition. Otherwise a collision, a concurrent edit or two different
+        // renames can silently turn the departure into a standalone deletion.
+        var fenced = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if ((_admitted == null || Exchange != null) && Session == null && EditWriter == null)
+        {
+            FenceMoves(left, right, true);
+            FenceMoves(right, left, false);
+        }
+        void FenceMoves(Dictionary<string, Node> source, Dictionary<string, Node> peer, bool upload)
+        {
+            var byId = source.ToDictionary(e => (e.Value.Stamp.Volume, e.Value.Stamp.Id), e => e.Key);
+            foreach (var (path, pair) in baseline)
+            {
+                if (_admitted != null && !_files.InsideArea(path)) continue;
+                var prior = upload ? pair.Local : pair.Remote;
+                if (!byId.TryGetValue((prior.Stamp.Volume, prior.Stamp.Id), out var destination) ||
+                    destination == path || !SameObject(prior.Stamp, source[destination].Stamp)) continue;
+                var other = peer.GetValueOrDefault(path);
+                var occupied = peer.GetValueOrDefault(destination);
+                var arrived = source[destination];
+                if (!source.ContainsKey(path) && prior == arrived && other == (upload ? pair.Remote : pair.Local)
+                    && occupied == null && !baseline.ContainsKey(destination)) continue;
+
+                fenced.Add(path);
+                fenced.Add(destination);
+                var proof = Digest(JsonSerializer.Serialize(new { path, destination, upload, pair, arrived, other, occupied }));
+                conflicts.Add(new(proof, Backend, _scope, ActivityKind.Conflict, path, destination, null, 0, proof));
+            }
+        }
         foreach (var path in names.Values)
         {
+            if (fenced.Contains(path) || Parents(path).Any(fenced.Contains)) continue;
             token.ThrowIfCancellationRequested();
             var a = left.GetValueOrDefault(path);
             var b = right.GetValueOrDefault(path);
             var old = baseline.GetValueOrDefault(path);
+            if (_admitted is { Selective: true, Initial: false } partial && partial.Contains(path) &&
+                SwitchPeer != null && old != null && a != null && b is { Directory: false } &&
+                !b.SameBytes(old.Remote))
+            {
+                // A local change, a queued operation or a different parent
+                // never authorizes a destructive reset of resident bytes.
+                var parents = Parents(path).ToArray();
+                if (db.Queue.Count == 0 && a.Stamp == old.Local.Stamp &&
+                    (a == old.Local || a.Hash == Node.Deferred) && old.Local.SameBytes(old.Remote) &&
+                    parents.All(p => baseline.TryGetValue(p, out var known) &&
+                        known.Remote == right[p] && known.Local == left[p]))
+                {
+                    using var parent = _files.Parent(_files.Remote, path, right, out _);
+                    if (await SwitchPeer(path, b, token)) continue;
+                }
+                conflicts.Add(new(Digest(JsonSerializer.Serialize(new { path, a, b, old })), Backend,
+                    _scope, ActivityKind.Conflict, path, null, null, 0, "adopted"));
+                continue;
+            }
             if (a?.Hash == Node.Deferred)
             {
                 if (Session?.OnlinePaths.Contains(path) == true && old == null &&
@@ -615,9 +691,18 @@ internal sealed class ContinuousSync : IDisposable
             moves.Add(remove with { From = arrival.From, To = arrival.Path });
         }
         changes.AddRange(moves);
+        // A disappearance can also mean the file left the approved subtree.
+        // Only witnessed moves inside it are eligible. Do not infer deletion.
+        if (Exchange != null)
+        {
+            foreach (var c in changes.Where(c => _files.InsideArea(c.Path) && c.From == null))
+                conflicts.Add(new(Digest(JsonSerializer.Serialize(c)), Backend, _scope,
+                    ActivityKind.Conflict, c.Path, null, c.Prior?.Size, 0, "missing"));
+            changes.RemoveAll(c => _files.InsideArea(c.Path) && c.From == null);
+        }
         // A parent with divergent versions must not turn a descendant
         // into a one-sided deletion. Keep unrelated paths eligible.
-        var blocked = conflicts.Select(c => c.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var blocked = conflicts.Select(c => c.Path).Concat(fenced).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var ancestors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         static IEnumerable<string> Parents(string path)
         {
@@ -660,8 +745,8 @@ internal sealed class ContinuousSync : IDisposable
             }
         }
         if (_admitted is { Selective: true } restricted &&
-            (jobs.Any(j => !restricted.Contains(j.Change.Path) || !j.Change.Upload ||
-                j.Change.From is not { Directory: false } || j.Change.Prior == null || j.Change.To != null) ||
+            (jobs.Any(j => !InExchange(j.Change) && (!restricted.Contains(j.Change.Path) || !j.Change.Upload ||
+                j.Change.From is not { Directory: false } || j.Change.Prior == null || j.Change.To != null)) ||
              restricted.Initial && (db.Queue.Count != 0 || jobs.Length != 0 || conflicts.Count != 0)))
             throw new IOException();
         if (jobs.Length + conflicts.Count + matched.Count + db.Queue.Count != 0)
@@ -696,6 +781,9 @@ internal sealed class ContinuousSync : IDisposable
             : new("Needs attention • Conflicting edits", Blocked: true));
     }
 
+    private bool InExchange(Change c) => Session == null && EditWriter == null && c.From != null &&
+        _files.InsideArea(c.Path) && (c.To == null || _files.InsideArea(c.To));
+
     private async Task Apply(bool reviewed, Change c, GuardActivity activity, Dictionary<string, Node> source,
         Dictionary<string, Node> target, Action<long> progress, CancellationToken token)
     {
@@ -710,7 +798,7 @@ internal sealed class ContinuousSync : IDisposable
         var prior = ContinuousFiles.Full(into, c.Path);
         var output = ContinuousFiles.Full(into, current);
         var adopted = _admitted?.Contains(current) == true;
-        if (_admitted is { Selective: true } && !adopted) throw new IOException();
+        if (_admitted is { Selective: true } && !adopted && !InExchange(c)) throw new IOException();
         if (adopted && (!c.Upload || c.To != null || c.From == null || c.Prior == null)) throw new IOException();
         var plainSave = adopted && (Session?.AdmitsResidentSave(current) == true || _admitted!.Selective) &&
             (reviewed || _admitted!.SameAdoptedFile(current, c.From!.Stamp)) &&
@@ -826,7 +914,7 @@ internal sealed class ContinuousSync : IDisposable
             throw;
         }
         _store.RecordProgress(reserved.Id, 1, GuardState.Completed,
-            activity with { LabReceipt = new ContinuousReceipt(after) });
+            activity with { LabReceipt = new ContinuousReceipt(after, InExchange(c)) });
     }
 
     public void Dispose()

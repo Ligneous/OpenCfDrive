@@ -195,6 +195,183 @@ public sealed class NativeTlsTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task BoundCacheReadsTwoObjectsConcurrentlyAndKeepsReservationsUntilEviction()
+    {
+        var payload = new byte[(32 << 20) + 13];
+        new Random(34).NextBytes(payload);
+        await using var server = new NativeTlsFixture(new() { ["recording.wav"] = payload, ["archive.zip"] = payload });
+        using var backend = server.Connect(scratchBudget: payload.LongLength * 2);
+        var left = await backend.BindVersionAsync(await backend.StatAsync("recording.wav", default), default);
+        var right = await backend.BindVersionAsync(await backend.StatAsync("archive.zip", default), default);
+        server.HoldUntil = 2;
+        var a = left.OpenRangeAsync("recording.wav", 0, 1);
+        var b = right.OpenRangeAsync("archive.zip", 65532, 18);
+        try
+        {
+            await server.Holding.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.Equal(payload.LongLength * 2, backend.ReservedBytes);
+        }
+        finally { server.Release.TrySetResult(); }
+        using var first = await a;
+        using var second = await b;
+        Assert.Equal(payload[0], first.ReadByte());
+        var data = new byte[18];
+        await second.ReadExactlyAsync(data);
+        Assert.Equal(payload[65532..65550], data);
+        first.Dispose();
+        backend.EvictVerified("recording.wav");
+        Assert.Equal(payload.LongLength, backend.ReservedBytes);
+        await using var again = await right.OpenRangeAsync("archive.zip", 29, 123);
+        Assert.Equal(0, backend.BytesFromCache);
+        using var abort = new CancellationTokenSource();
+        abort.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => again.ReadAsync(data, abort.Token).AsTask());
+        Assert.Equal(0, again.Position);
+        Assert.Equal(payload[29], again.ReadByte());
+        Assert.Equal(1, backend.BytesFromCache);
+        Assert.Equal(2, server.Peak);
+        Assert.Equal(2, server.ContentRequests);
+        Assert.Equal(2 * payload.LongLength, backend.BytesReceived);
+        backend.EvictVerified("archive.zip");
+        Assert.Equal(0, backend.ReservedBytes);
+        Assert.Throws<IOException>(() => again.ReadByte());
+        Assert.Throws<IOException>(() => second.Seek(0, SeekOrigin.Begin));
+    }
+
+    [Fact]
+    public async Task BoundCacheCancellationUnblocksTheNextFillAndNeverRetiresOtherObjects()
+    {
+        var payload = new byte[(32 << 20) + 1];
+        await using var server = new NativeTlsFixture(new() { ["document.pdf"] = payload });
+        using var backend = server.Connect(scratchBudget: payload.LongLength);
+        var reader = await backend.BindVersionAsync(await backend.StatAsync("document.pdf", default), default);
+        using var stop = new CancellationTokenSource();
+        server.HoldUntil = 1;
+        var first = reader.OpenRangeAsync("document.pdf", 10, 2, stop.Token);
+        try
+        {
+            await server.Holding.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.Equal(payload.Length, backend.ReservedBytes);
+            var waiting = reader.OpenRangeAsync("document.pdf", 14, 2);
+            backend.EvictVerified("unrelated");
+            await stop.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+            server.Release.TrySetResult();
+            using var next = await waiting;
+            Assert.Equal(0, next.ReadByte());
+            Assert.Equal(2, server.ContentRequests);
+            Assert.Equal(payload.LongLength, backend.ReservedBytes);
+            Assert.Equal(0, backend.BytesFromCache);
+        }
+        finally { server.Release.TrySetResult(); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BoundCacheRejectsDamagedPagesBeforeDelivery(bool truncate)
+    {
+        byte[] data = new byte[VerifiedSlice.PageSize];
+        new Random(35).NextBytes(data);
+        using var file = NativeKoofrBackend.CreateScratch(Path.GetTempPath(), data.Length);
+        file.Write(data);
+        file.Flush();
+        int rejected = 0, delivered = 0;
+        using var slice = VerifiedSlice.Cached(file, 90, 3, data.Length, SHA256.HashData(data),
+            () => rejected++, n => delivered += n);
+        // Damage outside the requested three bytes on the same page. Only
+        // the creator's private handle can modify the underlying cache file.
+        if (truncate) file.SetLength(data.Length - 1);
+        else RandomAccess.Write(file.SafeFileHandle, new byte[] { (byte)(data[0] ^ 1) }, 0);
+        var buffer = new byte[] { 22, 33, 44 };
+        await Assert.ThrowsAsync<IOException>(() => slice.ReadAsync(buffer).AsTask());
+        Assert.Equal(new byte[] { 22, 33, 44 }, buffer);
+        Assert.Equal(0, slice.Position);
+        Assert.Equal(1, rejected);
+        Assert.Equal(0, delivered);
+    }
+
+    [Fact]
+    public async Task BoundCacheKeepsAdoptedPeerPinnedUntilSliceDisposal()
+    {
+        var name = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
+        using (var output = new FileStream(name, FileMode.CreateNew))
+        {
+            output.SetLength(45L << 20);
+            output.Position = output.Length - 1;
+            output.WriteByte(18);
+        }
+        try
+        {
+            using var peer = File.OpenRead(name);
+            using var slice = VerifiedSlice.Hold(peer, peer, 695, peer.Length - 695);
+            Assert.Throws<IOException>(() => File.Open(name, FileMode.Open, FileAccess.Write).Dispose());
+            Assert.Equal(VerifiedSlice.PageSize, await slice.ReadAsync(new byte[VerifiedSlice.PageSize + 1]));
+            Assert.Equal(slice.Length - 1, slice.Seek(-1, SeekOrigin.End));
+            Assert.Equal(18, slice.ReadByte());
+            Assert.Equal(-1, slice.ReadByte());
+            slice.Dispose();
+            Assert.False(peer.CanRead);
+            using var writer = File.Open(name, FileMode.Open, FileAccess.Write);
+        }
+        finally { File.Delete(name); }
+    }
+
+    [Fact]
+    public async Task BoundCacheIsRemovedWhenItsProcessIsKilled()
+    {
+        var id = Guid.NewGuid().ToString("N");
+        var folder = Path.Combine(Path.GetTempPath(), "sync-probe-" + id);
+        var marker = Path.Combine(folder, "marker");
+        var root = Path.Combine(folder, "root");
+        Assert.False(Directory.Exists(folder));
+        Directory.CreateDirectory(root);
+        var journal = Path.Combine(folder, "test.db");
+        using (File.Open(journal, FileMode.CreateNew)) { }
+        using (var output = new FileStream(marker, FileMode.CreateNew))
+            output.Write(System.Text.Encoding.ASCII.GetBytes(id));
+        try
+        {
+            using var observer = new FileSystemWatcher(root) { NotifyFilter = NotifyFilters.FileName };
+            var removed = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            observer.Deleted += (_, e) => removed.TrySetResult(e.Name);
+            observer.Error += (_, e) => removed.TrySetException(e.GetException());
+            observer.EnableRaisingEvents = true;
+            var assembly = typeof(NativeTlsTests).Assembly.Location;
+            using var child = Process.Start(new ProcessStartInfo("dotnet")
+            {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true,
+                ArgumentList = { "exec", "--runtimeconfig", Path.ChangeExtension(assembly, "runtimeconfig.json"),
+                    "--depsfile", Path.ChangeExtension(assembly, "deps.json"), typeof(SyncCrashProbe.Probe).Assembly.Location }
+            })!;
+            try
+            {
+                child.StandardInput.WriteLine(id);
+                child.StandardInput.WriteLine("1024");
+                child.StandardInput.WriteLine("cache");
+                string? name = await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(15));
+                Assert.Equal(Path.GetFileName(Assert.Single(Directory.EnumerateFiles(root))), name);
+            }
+            finally
+            {
+                if (!child.HasExited) child.Kill();
+                await child.WaitForExitAsync();
+            }
+            // Process exit signals before NTFS necessarily publishes the
+            // delete-on-close directory change. Observe the actual deletion.
+            await removed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Empty(Directory.EnumerateFileSystemEntries(root));
+        }
+        finally
+        {
+            Directory.Delete(root);
+            File.Delete(journal);
+            File.Delete(marker);
+            Directory.Delete(folder);
+        }
+    }
+
+    [Fact]
     public async Task OversizeBoundRangesRetainOneChargedPrivateFileAndRefuseStaleHandles()
     {
         var bytes = new byte[(40 << 20) + 17];
