@@ -223,6 +223,54 @@ internal static class SelectedTrial
                 Require(store.GetConfig(SqliteMetadataStore.PeerIntent)=="" && changed.Progress is { Blocked:false });
                 Report($"Selection recovered peer and rotated two files, {changed.Delivered} synthetic CFAPI bytes.");
             }
+            stage="new-area";
+            string area;
+            var started=Stopwatch.StartNew();
+            await using (var fresh=await SelectedSession.Reconnect(ticket,token))
+            {
+                await fresh.Start(token);
+                Require(fresh.Exchange==null && Count(ActivityKind.Upload)==5);
+                await fresh.EnableExchange();
+                area=fresh.Exchange ?? throw new IOException();
+                await fresh.Pause(true);
+                Directory.CreateDirectory(Local(area+"/Projects/Notes"));
+                Directory.CreateDirectory(Peer(area+"/Incoming"));
+                File.WriteAllText(Local(area+"/Projects/Notes/one.md"),"note");
+                File.WriteAllBytes(Peer(area+"/Incoming/empty.dat"),[]);
+                File.WriteAllBytes(Peer(area+"/Incoming/photo.jpg"),RandomNumberGenerator.GetBytes(12345));
+                await fresh.Scan();
+                Require(!File.Exists(Local(area+"/Incoming/empty.dat")) && !Directory.Exists(Peer(area+"/Projects")));
+                await fresh.Pause(false);
+                if (fresh.Failure is {} fault) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(fault).Throw();
+                Require(File.ReadAllText(Peer(area+"/Projects/Notes/one.md"))=="note" &&
+                    File.ReadAllBytes(Local(area+"/Incoming/empty.dat")).Length==0 &&
+                    File.ReadAllBytes(Local(area+"/Incoming/photo.jpg")).SequenceEqual(File.ReadAllBytes(Peer(area+"/Incoming/photo.jpg"))));
+            }
+            stage="exchange-resume";
+            await using (var exchange=await SelectedSession.Reconnect(ticket,token))
+            {
+                await exchange.Start(token);
+                Require(exchange.Exchange==area && Count(ActivityKind.Upload)==6);
+                File.Move(Peer(area+"/Projects/Notes/one.md"),Peer(area+"/Incoming/moved.md"));
+                await exchange.Scan();
+                Require(File.ReadAllText(Local(area+"/Incoming/moved.md"))=="note" &&
+                    !File.Exists(Local(area+"/Projects/Notes/one.md")) && Count(ActivityKind.Move)==1);
+                stage="exchange-cycle";
+                for (int i=0; i<12; i++)
+                {
+                    await exchange.Pause(true);
+                    var data=RandomNumberGenerator.GetBytes(256+i);
+                    var incoming=RandomNumberGenerator.GetBytes(1024+i);
+                    File.WriteAllBytes(Local(area+"/Incoming/moved.md"),data);
+                    File.WriteAllBytes(Peer(area+"/Incoming/photo.jpg"),incoming);
+                    await exchange.Pause(false);
+                    Require(File.ReadAllBytes(Peer(area+"/Incoming/moved.md")).SequenceEqual(data) &&
+                        File.ReadAllBytes(Local(area+"/Incoming/photo.jpg")).SequenceEqual(incoming));
+                }
+                Require(!File.Exists(Peer("Review/local.txt")) && !File.Exists(Local("Review/remote.txt")) &&
+                    store.Continuous(store.GetConfig("desktop-roots"),false).Queue.Count==0 && store.PendingHold()==null);
+                Report($"Selection exchange 12 bidirectional cycles plus restart and move in {started.ElapsedMilliseconds} ms, queue empty.");
+            }
             await KillAt("restore");
             stage="retire";
             await using (var finish=await SelectedSession.Reconnect(ticket,token))
@@ -230,7 +278,8 @@ internal static class SelectedTrial
                 await finish.Start(token);
                 Require(finish.Detached && !SyncRootRegistrar.IsSyncRoot(library.Root));
             }
-            Require(Count(ActivityKind.Detach)==24 && Count(ActivityKind.Upload)==5 &&
+            Require(Count(ActivityKind.Detach)==24 && Count(ActivityKind.Upload)==5+1+12 &&
+                File.ReadAllBytes(Local(area+"/Incoming/moved.md")).SequenceEqual(File.ReadAllBytes(Peer(area+"/Incoming/moved.md"))) &&
                 ops.SetEquals(store.Activities(250,kind:ActivityKind.Adopt).Select(e=>e.OperationId)));
             foreach(var (key,original) in library.Originals)
             {
@@ -240,7 +289,7 @@ internal static class SelectedTrial
                         SHA256.HashData(File.ReadAllBytes(Local(key))).SequenceEqual(original)));
             }
             Require(!File.Exists(Local("Review/remote.txt")) && !File.Exists(Peer("Review/local.txt")));
-            Report("Selection: 24 adopted once, 7 excluded, 0 initial transfers, 5 verified edits, 24 restored. Six process kills recovered.");
+            Report("Selection: 24 adopted once, 7 excluded, 0 initial transfers, 5 verified selected edits, 13 additional uploads, 24 restored. Six process kills recovered.");
             return 0;
         }
         catch(Exception ex)

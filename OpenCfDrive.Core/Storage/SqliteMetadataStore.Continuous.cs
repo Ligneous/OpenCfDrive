@@ -4,7 +4,7 @@ using OpenCfDrive.Core.Control;
 
 namespace OpenCfDrive.Core.Storage;
 
-internal sealed record ContinuousReceipt(string? Both);
+internal sealed record ContinuousReceipt(string? Both, bool OrdinaryArea = false);
 internal sealed record ContinuousJob(GuardActivity Activity, string Proof);
 internal sealed record ContinuousState(Dictionary<string, string> Files, Dictionary<string, string> Queue);
 
@@ -349,7 +349,8 @@ public sealed partial class SqliteMetadataStore
         }
         foreach (var a in conflicts)
             Append(cmd, a.Operation, ActivityKind.Conflict, ActivityState.Blocked, a.Path, a.Target,
-                reason: a.Target == null ? "Both versions retained. Resolve the difference in the lab folders."
+                reason: a.Evidence == "missing" ? "Missing or moved outside the approved area. The other copy was kept." :
+                    a.Target == null ? "Both versions retained. Resolve the difference in the lab folders."
                     : "Move paused. Review the source and destination. No deletion inferred.",
                 backend: ContinuousBackend, scope: scope);
         tx.Commit();
@@ -396,7 +397,7 @@ public sealed partial class SqliteMetadataStore
         if (cmd.ExecuteNonQuery() != 1) throw ChangedPlan();
         if (activity.Target != null) SaveObservation(cmd, activity.Path, null);
         SaveObservation(cmd, activity.Target ?? activity.Path, receipt.Both);
-        if (activity.Kind == ActivityKind.Upload && activity.Target == null && receipt.Both != null)
+        if (!receipt.OrdinaryArea && activity.Kind == ActivityKind.Upload && activity.Target == null && receipt.Both != null)
         {
             // The index and this operation are durable before changing a placeholder.
             cmd.Parameters.Clear();

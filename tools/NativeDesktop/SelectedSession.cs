@@ -517,6 +517,21 @@ internal sealed class SelectedSession : IAsyncDisposable, IRangeSource
         await Scan();
     }
 
+    internal string? Exchange => _sync?.Exchange;
+    internal async Task EnableExchange()
+    {
+        await _update.WaitAsync();
+        try
+        {
+            Check();
+            Require(!Paused && Progress is { Blocked:false } && Store.GetConfig(PeerIntent)=="" &&
+                Store.GetConfig("selected-release")=="" && Store.SelectionPending().Count==0);
+            _sync!.CreateExchange();
+        }
+        finally { _update.Release(); }
+        await Scan();
+    }
+
     internal Task Scan() => _scheduler!.SyncNowAsync();
     internal async Task Pause(bool value)
     {
