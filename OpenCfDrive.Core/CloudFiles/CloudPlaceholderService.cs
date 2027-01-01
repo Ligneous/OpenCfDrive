@@ -279,6 +279,22 @@ public sealed class CloudPlaceholderService
     public const int ChangedSinceLookedAt = unchecked((int)0x80070179);
 
 #if ADOPTION_FIXTURE
+    // Keep data handles out during a selected revision, including on a partial
+    // file. Preserve its path identity and require the platform's clean bit.
+    internal static int ReplaceSelected(string path, string key, Migration.LocalInventory.Stamp before,
+        long size, DateTimeOffset modified) =>
+        WithSoleHandle(path, raw =>
+        {
+            using var h = new Microsoft.Win32.SafeHandles.SafeFileHandle(raw, ownsHandle: false);
+            var id = unchecked((long)before.Id);
+            NativeAdmission.CheckIdentity(h, id, key);
+            if (Migration.LocalInventory.InspectOffline(h, id) != before ||
+                !GetFileInformationByHandle(raw, out var info) || (info.FileAttributes & 0x80000) != 0)
+                return ChangedSinceLookedAt;
+            return WithMetadataHandle(path,
+                meta => UpdateFromRemote(meta, size, modified, discardLocalChanges: false));
+        });
+
     internal static int ReplaceResident(string path, long id, (long Length, DateTime WriteUtc) expected,
         long size, DateTimeOffset modified) =>
         WithWin32Handle(path, handle =>

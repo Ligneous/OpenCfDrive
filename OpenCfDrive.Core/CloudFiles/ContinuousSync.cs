@@ -123,6 +123,19 @@ internal sealed class ContinuousSync : IDisposable
     }
     internal IBoundSession? Session { get; set; }
 
+    // Closed-pair admission only. A peer revision has its own CFAPI and
+    // journal receipt, never an ordinary file replacement or an upload.
+    internal Func<string,Node,CancellationToken,Task<bool>>? SwitchPeer { get; set; }
+
+    internal static string SelectedPair(AdoptionEntry next, Node peer)
+    {
+        var local = new Node(next.Stamp, next.Digest);
+        if (next.Directory || !local.SameBytes(peer)) throw new IOException();
+        return JsonSerializer.Serialize(new Pair(local, peer));
+    }
+
+    internal void CheckRetention(int entries, long bytes) => _files.Check(entries, bytes);
+
     private readonly NativeAdmission? _admitted;
     internal ContinuousSync(SqliteMetadataStore store, string scope, Action request, NativeAdmission? admitted = null)
     {
@@ -281,6 +294,8 @@ internal sealed class ContinuousSync : IDisposable
         if (admission.Initial || _siblings.Count >= 64) return;
         string name = Path.GetFileName(path);
         bool office = name.Length == 8 && name.All(Uri.IsHexDigit) ||
+            name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) &&
+            (Guid.TryParseExact(name[..^4], "N", out _) || Guid.TryParseExact(name[..^4], "D", out _)) ||
             name.StartsWith("~", StringComparison.Ordinal) && name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase);
         if (!office || !MigrationPreflight.ValidName(name)) return;
         try
@@ -550,6 +565,25 @@ internal sealed class ContinuousSync : IDisposable
             var a = left.GetValueOrDefault(path);
             var b = right.GetValueOrDefault(path);
             var old = baseline.GetValueOrDefault(path);
+            if (_admitted is { Selective: true, Initial: false } partial && partial.Contains(path) &&
+                SwitchPeer != null && old != null && a != null && b is { Directory: false } &&
+                !b.SameBytes(old.Remote))
+            {
+                // A local change, a queued operation or a different parent
+                // never authorizes a destructive reset of resident bytes.
+                var parents = Parents(path).ToArray();
+                if (db.Queue.Count == 0 && a.Stamp == old.Local.Stamp &&
+                    (a == old.Local || a.Hash == Node.Deferred) && old.Local.SameBytes(old.Remote) &&
+                    parents.All(p => baseline.TryGetValue(p, out var known) &&
+                        known.Remote == right[p] && known.Local == left[p]))
+                {
+                    using var parent = _files.Parent(_files.Remote, path, right, out _);
+                    if (await SwitchPeer(path, b, token)) continue;
+                }
+                conflicts.Add(new(Digest(JsonSerializer.Serialize(new { path, a, b, old })), Backend,
+                    _scope, ActivityKind.Conflict, path, null, null, 0, "adopted"));
+                continue;
+            }
             if (a?.Hash == Node.Deferred)
             {
                 if (Session?.OnlinePaths.Contains(path) == true && old == null &&

@@ -188,6 +188,41 @@ internal static class SelectedTrial
                 Require(Count(ActivityKind.Release)==4 && Count(ActivityKind.Upload)==5);
                 Report($"Selection replacement readback {latest.Delivered} CFAPI bytes, five uploads and four releases.");
             }
+            // Interrupt after CfUpdatePlaceholder, before the new SQLite binding.
+            // The same root must finish the switch without redelivering old bytes.
+            replaced[second]=RandomNumberGenerator.GetBytes(12345);
+            File.WriteAllBytes(Peer(second),replaced[second]);
+            await KillAt("peer");
+            Require(store.GetConfig(SqliteMetadataStore.PeerIntent)!="");
+            stage="restart-peer";
+            await using (var changed=await SelectedSession.Reconnect(ticket,token))
+            {
+                await changed.Start(token);
+                Require(store.GetConfig(SqliteMetadataStore.PeerIntent)=="" && changed.Delivered==0);
+                Require(cloud.QueryState(Local(second)) is { Partial:true, InSync:true } online &&
+                    online.FileId==ids[second]);
+                stage="multiple-peer";
+                // One fully resident and one already online object change together.
+                foreach (var key in new[]{edit,second})
+                {
+                    replaced[key]=RandomNumberGenerator.GetBytes(key==edit ? 70000 : 16397);
+                    File.WriteAllBytes(Peer(key),replaced[key]);
+                }
+                await changed.Scan();
+                if (changed.Failure is {} failure)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+                Require(changed.Delivered==0 && Count(ActivityKind.Upload)==5);
+                foreach (var key in new[]{edit,second})
+                {
+                    var now=cloud.QueryState(Local(key));
+                    Require(now.Partial && now.InSync && now.FileId==ids[key]);
+                    Require(File.ReadAllBytes(Local(key)).SequenceEqual(replaced[key]));
+                    while (store.GetByRemotePath(key)?.IsHydrated!=true) await Task.Delay(20,token);
+                }
+                await changed.Scan();
+                Require(store.GetConfig(SqliteMetadataStore.PeerIntent)=="" && changed.Progress is { Blocked:false });
+                Report($"Selection recovered peer and rotated two files, {changed.Delivered} synthetic CFAPI bytes.");
+            }
             await KillAt("restore");
             stage="retire";
             await using (var finish=await SelectedSession.Reconnect(ticket,token))
@@ -205,7 +240,7 @@ internal static class SelectedTrial
                         SHA256.HashData(File.ReadAllBytes(Local(key))).SequenceEqual(original)));
             }
             Require(!File.Exists(Local("Review/remote.txt")) && !File.Exists(Peer("Review/local.txt")));
-            Report("Selection: 24 adopted once, 7 excluded, 0 initial transfers, 5 verified edits, 24 restored. Five process kills recovered.");
+            Report("Selection: 24 adopted once, 7 excluded, 0 initial transfers, 5 verified edits, 24 restored. Six process kills recovered.");
             return 0;
         }
         catch(Exception ex)
