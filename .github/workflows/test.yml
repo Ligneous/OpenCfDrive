@@ -46,6 +46,11 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $out = Join-Path $env:RUNNER_TEMP 'selection-continuity'
+          # Attach and exercise the Cloud Files filter on a fresh runner
+          # volume first. Keep the product's exact not-registered check.
+          dotnet test OpenCfDrive.Tests/OpenCfDrive.Tests.csproj --filter "FullyQualifiedName~PreflightCloudContractTests.NoFetchOrRangeChangeForOnlinePartialAndFullPlaceholders" --logger trx --results-directory filter-check
+          [xml]$probe = Get-Content (Get-ChildItem filter-check -Filter *.trx).FullName -Raw
+          if ($probe.TestRun.ResultSummary.Counters.passed -ne 1) { throw 'Missing CFAPI volume check' }
           dotnet publish OpenCfDrive.App/OpenCfDrive.App.csproj -o $out -p:AdoptionLab=true -p:NativeDesktopLab=true -p:CfLab=true -p:SelectionTrial=true
           $exe = "$out/OpenCfDriveCfLab.exe"
           Write-Host "Commit $env:GITHUB_SHA image $((Get-FileHash $exe).Hash)"
