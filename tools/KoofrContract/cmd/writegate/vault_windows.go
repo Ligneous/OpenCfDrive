@@ -16,8 +16,6 @@ import (
 
 // A service key belongs to one purpose, installation, executable and policy.
 // No sender-side IPC request can select a key, a password or an account.
-const vaultPurpose34 = "OpenCfDrive/SCM/create-fixture-v1"
-
 type senderVault34 struct {
 	base, sid, policy string
 }
@@ -121,7 +119,11 @@ func (v senderVault34) open(active func() bool) ([]byte, func() bool, error) {
 	defer clear(plain)
 	// The fixture build cannot use an enrolled account secret, even with a
 	// structurally correct envelope encrypted to the current sender key.
-	if err != nil || len(plain) <= len(pin) || !bytes.Equal(plain[:len(pin)], pin[:]) || !bytes.Equal(plain[len(pin):], []byte("fixture-only")) {
+	if err != nil || len(plain) <= len(pin) || !bytes.Equal(plain[:len(pin)], pin[:]) {
+		return nil, nil, candidateDenied
+	}
+	password := plain[len(pin):]
+	if liveBuild35 == bytes.Equal(password, []byte("fixture-only")) || len(password) < 8 || len(password) > 256 || bytes.IndexAny(password, "\x00\r\n") >= 0 {
 		return nil, nil, candidateDenied
 	}
 	valid := func() bool {

@@ -5,9 +5,15 @@ package writeprobe
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"slices"
 	"strings"
+	"time"
 )
 
 // Recovery has one route and no arbitrary URL, method or directory argument.
@@ -17,6 +23,9 @@ type Recovery struct {
 	Account       [32]byte
 	Mount         string
 	TestTransport *http.Transport
+	Destination   string
+	ServerKey     string
+	Active        func() bool
 }
 
 func (a Recovery) open(ctx context.Context) (*Workspace, error) {
@@ -29,6 +38,39 @@ func (a Recovery) open(ctx context.Context) (*Workspace, error) {
 	}
 	p := endpoint(c)
 	t := p.transport.(*http.Transport)
+	if a.Destination != "" || a.Active != nil {
+		addr, e := netip.ParseAddrPort(a.Destination)
+		if a.TestTransport != nil || a.Active == nil || !a.Active() || e != nil || addr.Port() != 443 || !addr.Addr().Is4() ||
+			addr.Addr().IsPrivate() || !addr.Addr().IsGlobalUnicast() {
+			return nil, invalid
+		}
+		key, e := hex.DecodeString(a.ServerKey)
+		if e != nil || len(key) != 32 {
+			return nil, invalid
+		}
+		t.TLSClientConfig.VerifyConnection = func(state tls.ConnectionState) error {
+			if !a.Active() || len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 || sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo) != [32]byte(key) {
+				return invalid
+			}
+			return nil
+		}
+		t.Proxy = nil
+		t.TLSClientConfig.ServerName = "app.koofr.net"
+		t.DialContext = func(ctx context.Context, network, target string) (net.Conn, error) {
+			if network != "tcp" || target != "app.koofr.net:443" || !a.Active() {
+				return nil, invalid
+			}
+			conn, err := (&net.Dialer{Timeout: 8 * time.Second}).DialContext(ctx, "tcp4", addr.String())
+			if err != nil {
+				return nil, err
+			}
+			if !a.Active() || conn.RemoteAddr().String() != addr.String() {
+				conn.Close()
+				return nil, invalid
+			}
+			return conn, nil
+		}
+	}
 	if a.TestTransport != nil {
 		if c.Email != "test@example.invalid" || c.Password != "fixture-only" || a.Mount != "fixture" {
 			return nil, invalid
@@ -109,4 +151,70 @@ func (a Recovery) Create(ctx context.Context, expected Catalog, held Member, r L
 
 func (w *Workspace) ListTop(ctx context.Context, expected Catalog) (Catalog, error) {
 	return w.subtree(ctx, expected, "", false)
+}
+
+// ObservePair takes a fresh look at an unresolved pair. No retry, creation,
+// historical inference or alternate name lookup. The list must agree with
+// the original immediate members plus exactly one known candidate.
+func (a Recovery) ObservePair(ctx context.Context, expected Catalog, held Member, pair [2]LibraryRequest) (int, error) {
+	for _, r := range pair {
+		if r.Kind != "create" || r.Prior != nil || !r.Validate(expected, true) || strings.Contains(r.Path, "/") ||
+			len(r.Data) != 36 || Hash(r.Data) != r.SHA256 || r.Path != pair[0].Path {
+			return -1, invalid
+		}
+	}
+	if held.Dir || held.Path == "" || expected[held.Path] != held || pair[0].Target().MD5 == pair[1].Target().MD5 {
+		return -1, invalid
+	}
+	w, e := a.open(ctx)
+	if e != nil {
+		return -1, e
+	}
+	defer w.Close()
+	o, err := w.p.read(ctx, "library-list", w.base+"list?path="+url.QueryEscape(w.rootPath))
+	rows := value[[]object](o["files"])
+	top := Catalog{}
+	for k, m := range expected {
+		if !strings.Contains(k, "/") {
+			top[k] = m
+		}
+	}
+	if err != nil || len(o) != 1 || len(rows) != len(top)+1 || len(rows) > 100 {
+		return -1, invalid
+	}
+	var target Member
+	lane := -1
+	for _, f := range rows {
+		k := value[string](f["name"])
+		if k == pair[0].Path {
+			if lane != -1 {
+				return -1, invalid
+			}
+			for i, r := range pair {
+				if m, e := w.row(f, r.Target()); e == nil {
+					target, lane = m, i
+				}
+			}
+			if lane < 0 {
+				return -1, invalid
+			}
+			continue
+		}
+		m, ok := top[k]
+		if !ok || m.Path != k {
+			return -1, invalid
+		}
+		if _, e := w.row(f, m); e != nil {
+			return -1, invalid
+		}
+		delete(top, k)
+	}
+	if len(top) != 0 || lane < 0 || w.Stat(ctx, held) != nil {
+		return -1, invalid
+	}
+	data, e := w.Read(ctx, target)
+	if e != nil || !slices.Equal(data, pair[lane].Data) {
+		return -1, invalid
+	}
+	return lane, nil
 }

@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -20,8 +21,8 @@ import (
 )
 
 // Deployment-specific inputs come exclusively from administrator-owned files.
-// This build has no real account transport. Enabling a production destination
-// requires a reviewed conflict contract and a witnessed historical allocation.
+// The default build has no account transport. The separately pinned variant
+// accepts only a reviewed paired challenge against the original scope.
 type binding33 struct {
 	Address            string
 	Certificate        []byte
@@ -32,9 +33,16 @@ type binding33 struct {
 	Second             *probe.LibraryRequest
 	Held               disposalPermit
 	First, Current     []byte
+	ExcludedAccount    [32]byte
+	ExcludedMount      string
+	ServerKey          string
+	Tunnel             bool
 }
 
 func (b binding33) allowed(d deployment33) bool {
+	if liveBuild35 {
+		return d.Version == 35 && b.live35() && d.Request == fmt.Sprintf("%x", digest(b)) && b.Issued <= time.Now().Unix() && d.Until > b.Issued && d.Until-b.Issued <= 900
+	}
 	ip, e := netip.ParseAddrPort(b.Address)
 	return e == nil && ip.Addr() == netip.MustParseAddr("127.0.0.1") && ip.Port() > 0 &&
 		b.Account == sha256.Sum256([]byte("fixture-user")) && b.Mount == "fixture" &&
@@ -118,12 +126,20 @@ func (a service33) issue(ctx context.Context, b binding33, d deployment33, polic
 func (a service33) deliver(ctx context.Context, b binding33, d deployment33, policy [32]byte, pub ed25519.PublicKey, pipe recoveryPipe, active func() bool) uint32 {
 	secret, valid, e := a.openVault34(active)
 	defer clear(secret)
-	if e != nil || !valid() || string(secret) != "fixture-only" || !b.allowed(d) {
+	if e != nil || !valid() || !b.allowed(d) {
 		return 41
 	}
 	active = valid
 	if n, err := pipe.Out.Write([]byte{34}); err != nil || n != 1 {
 		return 45
+	}
+	if liveBuild35 {
+		cfg := probe.Config{Email: b.Email, Root: b.Root, Password: string(secret), ProtectedAccount: b.ExcludedAccount, ProtectedMount: b.ExcludedMount}
+		n := probe.Recovery{Config: cfg, Account: b.Account, Mount: b.Mount, Destination: b.Address, Active: valid, ServerKey: b.ServerKey}
+		if pipe.compete(ctx, b, d, n, policy, pub) != nil {
+			return 44
+		}
+		return 0
 	}
 	cert, e := x509.ParseCertificate(b.Certificate)
 	if e != nil {

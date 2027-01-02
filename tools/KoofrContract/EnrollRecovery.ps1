@@ -1,14 +1,13 @@
 #Requires -Version 7.4
 #Requires -RunAsAdministrator
-# No verb in the offline deployment accepts interactive or real secrets.
+# A separate service build is required for interactive enrollment.
 param(
-    [Parameter(Mandatory)][ValidateSet('Fixture','RotateFixture','Revoke')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Fixture','RotateFixture','Pair35','Observe35','Revoke')][string]$Action,
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{32}$')][string]$Binding
 )
 $ErrorActionPreference='Stop'
 
-# Reserved for a separately reviewed installer with a distinct purpose. No
-# caller below can open a window. Read the native edit control without ever
+# Only the paired installer may open this window. Read the control without
 # returning the password to the PowerShell pipeline or creating a script string.
 function New-InteractiveEnvelope34([Security.Cryptography.RSA]$Key,[byte[]]$Pin) {
     if (![Environment]::UserInteractive -or $env:GITHUB_ACTIONS -or $Pin.Length -ne 32) { throw 'No interactive enrollment' }
@@ -45,7 +44,7 @@ public static class RecoveryInput34 {
     $form=[Windows.Forms.Form]::new()
     $inputBox=[Windows.Forms.TextBox]::new()
     try {
-        $form.Text='Recovery sender / dedicated test account only'
+        $form.Text=if($Action -eq 'Observe35'){'Read-only verification / dedicated test account only'}else{'Recovery sender / dedicated test account only'}
         $form.StartPosition='CenterScreen'
         $form.ClientSize=[Drawing.Size]::new(520,130)
         $label=[Windows.Forms.Label]::new()
@@ -83,13 +82,17 @@ foreach ($name in $base,$dir,"$base\ownership.json","$base\policy.json"){
 }
 $owner=Get-Content -LiteralPath "$base\ownership.json" -Raw|ConvertFrom-Json
 $policy=Get-Content -LiteralPath "$base\policy.json" -Raw|ConvertFrom-Json
-if($owner.ID -cne $Binding -or $policy.ID -cne $Binding -or $policy.Version -ne 33){ throw 'Deployment mismatch' }
+if($owner.ID -cne $Binding -or $policy.ID -cne $Binding -or $policy.Version -notin 33,35,36){ throw 'Deployment mismatch' }
 $revoked="$dir\revoked"
 $active="$dir\enrollment.active"
 if($Action -eq 'Revoke'){
     if(!(Test-Path -LiteralPath $revoked)){Write-VaultRecord34 $revoked ([Text.Encoding]::ASCII.GetBytes($Binding))}
     return
 }
+$live=$Action -in 'Pair35','Observe35'
+if (($Action -eq 'Observe35') -ne ($policy.Version -eq 36) -or $live -ne ($policy.Version -in 35,36) -or ($live -and ($env:CI -or $env:GITHUB_ACTIONS -or
+    $policy.Request -cne (Get-FileHash -LiteralPath "$base\request.json").Hash.ToLowerInvariant() -or
+    $policy.Transfer -cne (Get-FileHash -LiteralPath "$base\Import\handoff.json").Hash.ToLowerInvariant()))) {throw 'Wrong enrollment purpose'}
 $service=Get-CimInstance Win32_Service -Filter "Name='$sender'"
 $sid=([Security.Principal.NTAccount]::new("NT SERVICE\$sender")).Translate([Security.Principal.SecurityIdentifier])
 $admins=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
@@ -135,10 +138,16 @@ try {
     $key.ImportSubjectPublicKeyInfo($der,[ref]$read)
     if($read -ne $der.Length -or $key.KeySize -ne 3072){throw 'Invalid sender key'}
     $fingerprint=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($der)).ToLowerInvariant()
-    $context="OpenCfDrive/SCM/create-fixture-v1|$($sid.Value)|$base|$stamp|$fingerprint"
+    $purpose=if($Action -eq 'Observe35'){'observe-pair-v1'}elseif($live){'restricted-pair-v1'}else{'create-fixture-v1'}
+    $context="OpenCfDrive/SCM/$purpose|$($sid.Value)|$base|$stamp|$fingerprint"
     $pin=[Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($context))
-    $fixture=[byte[]]($pin+[Text.Encoding]::ASCII.GetBytes('fixture-only'))
-    $cipher=$key.Encrypt($fixture,[Security.Cryptography.RSAEncryptionPadding]::OaepSHA256)
+    if($live){
+        if(Test-Path -LiteralPath $active){throw 'Already provisioned'}
+        $cipher=New-InteractiveEnvelope34 $key $pin
+    }else{
+        $fixture=[byte[]]($pin+[Text.Encoding]::ASCII.GetBytes('fixture-only'))
+        $cipher=$key.Encrypt($fixture,[Security.Cryptography.RSAEncryptionPadding]::OaepSHA256)
+    }
     if($Action -eq 'RotateFixture'){
         $old=(Get-FileHash -LiteralPath $active).Hash.ToLowerInvariant()
         [IO.File]::Move($active,"$dir\retired-$old")
