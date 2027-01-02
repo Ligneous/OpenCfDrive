@@ -93,6 +93,14 @@ jobs:
             go build -mod=readonly -trimpath -tags writelab,managed33,source35 -o "$env:RUNNER_TEMP/source35.exe" ./cmd/writegate
             go build -mod=readonly -trimpath -tags writelab,managed33,recovery35 -o "$env:RUNNER_TEMP/paired35.exe" ./cmd/writegate
             go test -mod=readonly -tags writelab,managed33,hosted33,recovery35 -count=1 -run '^Test(FencedTransfer35|BoundPair35)$' -v ./cmd/writegate
+            $read = Join-Path $env:RUNNER_TEMP 'read-only.exe'
+            go build -mod=readonly -trimpath -tags writelab,managed33,recovery35,follow35 -o $read ./cmd/writegate
+            $readSymbols = go tool nm $read
+            if (!($readSymbols -match 'writeprobe\.Recovery\.ObservePair$') -or
+                ($readSymbols -match 'writeprobe\..*(\.send|\.Send|\.Create|ConditionalRemove)$|main\..*(debitSource35|\.challenge|\.compete|\.transmit)$')) {
+              throw 'Unexpected observation surface'
+            }
+            go test -mod=readonly -tags writelab,managed33,hosted33,recovery35,follow35 -count=1 -run '^Test(Observation35|ReceiptIsolation35)$' -v ./cmd/writegate
           }
           go build -mod=readonly -trimpath -tags $tags -o $exe ./cmd/writegate
           $symbols = go tool nm $exe

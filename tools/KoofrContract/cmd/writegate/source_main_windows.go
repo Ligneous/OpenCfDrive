@@ -3,16 +3,20 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"golang.org/x/sys/windows"
 	"os"
 	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
+
+func (a service33) entry(context.Context) uint32 { return 1 }
 
 // Separate offline executable, no service dispatcher. A reviewed build pins
 // one manifest. The preflight has no ability to authorize a subsequent cut.

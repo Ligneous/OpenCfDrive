@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -150,4 +151,70 @@ func (a Recovery) Create(ctx context.Context, expected Catalog, held Member, r L
 
 func (w *Workspace) ListTop(ctx context.Context, expected Catalog) (Catalog, error) {
 	return w.subtree(ctx, expected, "", false)
+}
+
+// ObservePair takes a fresh look at an unresolved pair. No retry, creation,
+// historical inference or alternate name lookup. The list must agree with
+// the original immediate members plus exactly one known candidate.
+func (a Recovery) ObservePair(ctx context.Context, expected Catalog, held Member, pair [2]LibraryRequest) (int, error) {
+	for _, r := range pair {
+		if r.Kind != "create" || r.Prior != nil || !r.Validate(expected, true) || strings.Contains(r.Path, "/") ||
+			len(r.Data) != 36 || Hash(r.Data) != r.SHA256 || r.Path != pair[0].Path {
+			return -1, invalid
+		}
+	}
+	if held.Dir || held.Path == "" || expected[held.Path] != held || pair[0].Target().MD5 == pair[1].Target().MD5 {
+		return -1, invalid
+	}
+	w, e := a.open(ctx)
+	if e != nil {
+		return -1, e
+	}
+	defer w.Close()
+	o, err := w.p.read(ctx, "library-list", w.base+"list?path="+url.QueryEscape(w.rootPath))
+	rows := value[[]object](o["files"])
+	top := Catalog{}
+	for k, m := range expected {
+		if !strings.Contains(k, "/") {
+			top[k] = m
+		}
+	}
+	if err != nil || len(o) != 1 || len(rows) != len(top)+1 || len(rows) > 100 {
+		return -1, invalid
+	}
+	var target Member
+	lane := -1
+	for _, f := range rows {
+		k := value[string](f["name"])
+		if k == pair[0].Path {
+			if lane != -1 {
+				return -1, invalid
+			}
+			for i, r := range pair {
+				if m, e := w.row(f, r.Target()); e == nil {
+					target, lane = m, i
+				}
+			}
+			if lane < 0 {
+				return -1, invalid
+			}
+			continue
+		}
+		m, ok := top[k]
+		if !ok || m.Path != k {
+			return -1, invalid
+		}
+		if _, e := w.row(f, m); e != nil {
+			return -1, invalid
+		}
+		delete(top, k)
+	}
+	if len(top) != 0 || lane < 0 || w.Stat(ctx, held) != nil {
+		return -1, invalid
+	}
+	data, e := w.Read(ctx, target)
+	if e != nil || !slices.Equal(data, pair[lane].Data) {
+		return -1, invalid
+	}
+	return lane, nil
 }

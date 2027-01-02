@@ -50,6 +50,12 @@ Exercise both service identities with non-loopback controls before enrollment.
 Deployment, budget transfer and any live experiment need separate approval.
 The metadata reader cannot activate this path.
 
+An ambiguous paired outcome stays unknown even after a later read. The
+separate observation build checks encrypted receipts in the issuer identity
+and can use a newly approved nine-GET suffix to compare current membership,
+metadata and one known body. It cannot dispatch mutations. Keep the original
+allocation, spent markers and preserved versions through retirement.
+
 The [selected workspace](docs/custom/desktop.md#selected-workspace) journals
 peer revisions across process loss. Test new ordinary files in a separately
 approved empty subtree. Keep excluded files outside that scope. Next extend

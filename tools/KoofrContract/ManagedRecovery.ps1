@@ -7,22 +7,28 @@ param([Parameter(Mandatory,ParameterSetName='Fixture')][string]$Request,
       [Parameter(Mandatory,ParameterSetName='Fixture')][string]$Transfer,
       [Parameter(Mandatory,ParameterSetName='Fixture')][ValidatePattern('^[0-9a-f]{64}$')][string]$TransferHash,
       [Parameter(Mandatory,ParameterSetName='Pair')][ValidatePattern('^[0-9a-f]{64}$')][string]$BundleHash,
+      [Parameter(Mandatory,ParameterSetName='Observation')][ValidatePattern('^[0-9a-f]{64}$')][string]$ObservationHash,
       [Parameter(ParameterSetName='Pair')][switch]$Reserve,
       [Parameter(ParameterSetName='Pair')][switch]$Dispatch)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
-$live=$PSCmdlet.ParameterSetName -eq 'Pair'
+$observe=$PSCmdlet.ParameterSetName -eq 'Observation'
+$live=$PSCmdlet.ParameterSetName -ne 'Fixture'
 if ($live){
+    if($observe){$BundleHash=$ObservationHash}
     if($env:CI -or $env:GITHUB_ACTIONS -or $env:COLLISION33 -or $env:PROBE35 -or ($Reserve.IsPresent -ne $Dispatch.IsPresent)){throw 'Invalid paired deployment'}
     if([Environment]::GetFolderPath('ProgramFiles') -cne $env:ProgramFiles){throw 'Untrusted program directory'}
     $manifest="$PSScriptRoot\bundle.json"
     if((Get-FileHash -LiteralPath $manifest).Hash -ne $BundleHash){throw 'Manifest not approved'}
     $approved=Get-Content -LiteralPath $manifest -Raw|ConvertFrom-Json -AsHashtable
-    foreach($item in 'ManagedRecovery.ps1','RecoveryRoute.ps1','EnrollRecovery.ps1','source35.exe','recovery35.exe','order.json','template.json'){
+    $components=@('ManagedRecovery.ps1','RecoveryRoute.ps1','EnrollRecovery.ps1','order.json','template.json')
+    if($observe){$components+='observe35.exe'}else{$components+=@('source35.exe','recovery35.exe')}
+    if($approved.Count -ne $components.Count){throw 'Unexpected components'}
+    foreach($item in $components){
         $file=Get-Item -LiteralPath "$PSScriptRoot\$item"
         if($file.LinkType -or ($file.Attributes -band 1024) -or (Get-FileHash -LiteralPath $file.FullName).Hash -ne $approved[$item]){throw 'Unapproved component'}
     }
-    $serviceImage="$PSScriptRoot\recovery35.exe"
+    $serviceImage=if($observe){"$PSScriptRoot\observe35.exe"}else{"$PSScriptRoot\recovery35.exe"}
     $Request="$PSScriptRoot\template.json"
     $RequestHash=$approved['template.json'].ToLowerInvariant()
     $order=Get-Content -LiteralPath "$PSScriptRoot\order.json" -Raw|ConvertFrom-Json
@@ -50,10 +56,26 @@ if ($id -cnotmatch '^[0-9a-f]{32}$' -or $cut.Schema -ne 34 -or $cut.Request -cne
 $challenge=$cut.Head.Disposal.Permit.Challenge
 }
 $spent="$base.spent-$challenge"
+if($observe){
+    if($order.Prior -cnotmatch '^[a-f0-9]{32}$' -or $order.Prior -ceq $id -or
+        $order.HistoryHash -cnotmatch '^[a-f0-9]{64}$' -or $order.Claim -cnotmatch '^[a-f0-9]{64}$' -or
+        !(Test-Path -LiteralPath $spent) -or [IO.File]::ReadAllText("$base.allocated-$challenge") -cne $order.Claim){
+        throw 'No spent predecessor'
+    }
+    $old="$base.retired-$($order.Prior)"
+    if((Get-Item -LiteralPath $old).Attributes -band 1024 -or
+        (Get-FileHash -LiteralPath "$old\Import\handoff.json").Hash -ne $order.HistoryHash -or
+        (Get-FileHash -LiteralPath "$old\Import\order.json").Hash -ne $order.Claim -or
+        (Get-FileHash -LiteralPath "$old\Import\template.json").Hash -ne $order.Request -or
+        (Test-Path -LiteralPath "$old\enabled") -or !(Test-Path -LiteralPath "$old\revoked")){
+        throw 'Retired evidence mismatch'
+    }
+    $spent="$base.observed-$challenge"
+}
 $system=[Security.Principal.SecurityIdentifier]::new('S-1-5-18')
 $admins=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
 $hash=(Get-FileHash -LiteralPath $serviceImage).Hash.ToLowerInvariant()
-if ((Test-Path "$base.allocated-$challenge") -or (Test-Path $spent) -or $hash -cne $cut.Image){throw 'Image not approved'}
+if ((!$observe -and (Test-Path "$base.allocated-$challenge")) -or (Test-Path $spent) -or $hash -cne $cut.Image){throw 'Image not approved'}
 if ((Get-FileHash -LiteralPath $Request).Hash -ne $RequestHash -or
     (Test-Path $base) -or (Test-Path "$base.retired-$id") -or (!$live -and (Test-Path "$base.retired-*")) -or (Get-Service -Name $names -ErrorAction SilentlyContinue) -or
     (Get-NetFirewallRule -Name "OCFD33-*" -ErrorAction SilentlyContinue)) {throw 'Installation or policy conflict'}
@@ -222,15 +244,25 @@ try {
     Set-RoleAccess "$base\Import" @($sids[$issuer]) $null
     if($live){
         if($order.Route -cne $route){throw 'DNS or policy drift'}
-        foreach($part in 'order.json','source35.exe','template.json'){
+        $parts=@('order.json','template.json')
+        if(!$observe){$parts+='source35.exe'}
+        foreach($part in $parts){
             [IO.File]::Copy("$PSScriptRoot\$part","$base\Import\$part",$false)
             if((Get-FileHash -LiteralPath "$base\Import\$part").Hash -ne $approved[$part]){throw 'Import changed'}
         }
-        $exporter="$base\Import\source35.exe"
-        & $exporter check
-        if($LASTEXITCODE){throw 'Offline source verification failed'}
+        if($observe){
+            [IO.File]::Copy("$old\Import\handoff.json","$base\Import\handoff.json",$false)
+            foreach($recordName in 'body-0','body-1','result'){
+                [IO.File]::Copy("$old\Authority\isolate-$challenge.$recordName","$base\Import\$recordName",$false)
+            }
+        }else{
+            $exporter="$base\Import\source35.exe"
+            & $exporter check
+            if($LASTEXITCODE){throw 'Offline source verification failed'}
+        }
         $full="OCFD33-$id-$sender"
         $probe=@{Route=$route;Version=35;ID=$id;Image=$hash;Request=$RequestHash;Until=[DateTimeOffset]::UtcNow.AddMinutes(3).ToUnixTimeSeconds()}
+        if($observe){$probe.Version=36;$probe.Transfer=$order.HistoryHash}
         [IO.File]::Copy($Request,"$base\request.json",$false)
         [IO.File]::WriteAllText("$base\policy.json",($probe|ConvertTo-Json -Compress))
         [IO.File]::WriteAllText("$base\network-proof",(Get-FileHash "$base\policy.json").Hash.ToLowerInvariant())
@@ -244,6 +276,11 @@ try {
             [IO.File]::Move("$base\$item","$base\$item.preflight")
         }
         Write-Output 'Paired preflight passed. No HTTP or source debit yet.'
+        if($observe){
+          $policy=@{Route=$route;Transfer=$order.HistoryHash;Version=36;ID=$id;Image=$hash;Request=$RequestHash;Until=[DateTimeOffset]::UtcNow.AddMinutes(15).ToUnixTimeSeconds()}
+          if($policy.Until -gt $order.Until){throw 'Expired observation'}
+          [IO.File]::Copy($Request,"$base\request.json",$false)
+        }else{
         if(!$Reserve -or !$Dispatch){return}
         Confirm-Route
         & $exporter commit
@@ -255,6 +292,7 @@ try {
         if($cut.ID -cne $id -or $cut.Request -cne $RequestHash -or $cut.Image -cne $hash -or
             $cut.After.Requests-$cut.Before.Requests -ne 32 -or $cut.Head.Disposal.Permit.Challenge -cne $challenge){throw 'Unverified source receipt'}
         $policy=@{Route=$route;Transfer=$TransferHash;Version=35;ID=$id;Image=$hash;Request=$RequestHash;Until=$cut.Until}
+        }
     }else{
         [IO.File]::Copy($Transfer,"$base\Import\handoff.json",$false)
         $policy=@{Route=$route;Transfer=$TransferHash;Version=33;ID=$id;Image=$hash;Request=$RequestHash;Until=[DateTimeOffset]::UtcNow.AddMinutes(8).ToUnixTimeSeconds()}
@@ -274,9 +312,17 @@ try {
             Confirm-Route
         }
     } else {Invoke-Pair provision}
-    [IO.File]::Copy("$base\Authority\verification","$base\public.key",$false)
+    if(!$observe){[IO.File]::Copy("$base\Authority\verification","$base\public.key",$false)}
     Set-RoleAccess "$base\Vault" @($sids[$sender]) $null
-    if($live){
+    if($observe){
+        $summary=Get-Content -LiteralPath "$base\Authority\receipt-summary" -Raw|ConvertFrom-Json
+        foreach($i in 0,1){
+            $description=$summary.Description[$i]
+            if($description -notin 'empty','unrecognized','exists-text','conflict-text','bad-request-text','other-json','metadata-match'){throw 'Unknown classifier'}
+            Write-Output "Receipt lane=$i code=$([int]$summary.Codes[$i]) bytes=$([int]$summary.Lengths[$i]) category=$description"
+        }
+        & "$PSScriptRoot/EnrollRecovery.ps1" -Action Observe35 -Binding $id
+    }elseif($live){
         & "$PSScriptRoot/EnrollRecovery.ps1" -Action Pair35 -Binding $id
     }else{
     & "$PSScriptRoot/EnrollRecovery.ps1" -Action Fixture -Binding $id
@@ -313,6 +359,13 @@ try {
             Invoke-Pair settle
         }finally{Enable-NetFirewallRule -Name $full}
     }else{Invoke-Pair settle}
+    if($observe){
+        $answer=Get-Content -LiteralPath "$base\Authority\read-result" -Raw|ConvertFrom-Json
+        if(!$answer.Observed -or $answer.Lane -notin 0,1 -or $answer.Content -ne 36 -or $answer.Calls -ne 9 -or
+            $answer.Recorded -ne 9 -or @(Get-ChildItem "$base\Authority\slots" -File).Count -ne 18){throw 'Incomplete observation'}
+        Write-Output "Observation lane=$([int]$answer.Lane) calls=9 bytes=$([int]$answer.Received) content=36"
+        return
+    }
     $settled=@(Get-ChildItem "$base\Authority" -File -Filter 'isolate-*.result')
     if ($settled.Count -ne 1) {throw 'Missing settlement'}
     $v=Get-Content -LiteralPath $settled[0].FullName -Raw | ConvertFrom-Json
@@ -364,6 +417,18 @@ try {
     Move-Item -LiteralPath $base -Destination "$base.retired-$id"
     if(($owned.Count -and (Get-Service -Name $owned -ErrorAction SilentlyContinue)) -or (Get-NetFirewallRule -Name "OCFD33-$id-*" -ErrorAction SilentlyContinue)){throw 'Cleanup incomplete'}
     if($live){
+        if($observe){
+            $released=[IO.File]::Exists($spent)
+            $paid=[IO.File]::Exists("$base.retired-$id\Authority\read-debit")
+            Write-Output "Observation released=$released charged=$paid"
+            $audit="$base.retired-$id\Authority\read-result"
+            if(Test-Path -LiteralPath $audit){
+                $observed=Get-Content -LiteralPath $audit -Raw|ConvertFrom-Json
+                Write-Output ("Observation reserved={0} returned={1} bytes={2} content={3} verified={4}" -f
+                    [int]$observed.Calls,[int]$observed.Recorded,[int]$observed.Received,
+                    [int]$observed.Content,[bool]$observed.Observed)
+            }
+        }
         $summary="$base.retired-$id\Authority\isolate-$challenge.result"
         if(Test-Path -LiteralPath $summary){
             $receipt=Get-Content -LiteralPath $summary -Raw|ConvertFrom-Json

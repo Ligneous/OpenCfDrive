@@ -67,7 +67,7 @@ func (a service33) Execute(args []string, events <-chan svc.ChangeRequest, statu
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	done := make(chan uint32, 1)
-	go func() { done <- a.run(ctx) }()
+	go func() { done <- a.entry(ctx) }()
 	for {
 		select {
 		case code := <-done:

@@ -2,7 +2,7 @@
 #Requires -RunAsAdministrator
 # A separate service build is required for interactive enrollment.
 param(
-    [Parameter(Mandatory)][ValidateSet('Fixture','RotateFixture','Pair35','Revoke')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Fixture','RotateFixture','Pair35','Observe35','Revoke')][string]$Action,
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{32}$')][string]$Binding
 )
 $ErrorActionPreference='Stop'
@@ -44,7 +44,7 @@ public static class RecoveryInput34 {
     $form=[Windows.Forms.Form]::new()
     $inputBox=[Windows.Forms.TextBox]::new()
     try {
-        $form.Text='Recovery sender / dedicated test account only'
+        $form.Text=if($Action -eq 'Observe35'){'Read-only verification / dedicated test account only'}else{'Recovery sender / dedicated test account only'}
         $form.StartPosition='CenterScreen'
         $form.ClientSize=[Drawing.Size]::new(520,130)
         $label=[Windows.Forms.Label]::new()
@@ -82,15 +82,15 @@ foreach ($name in $base,$dir,"$base\ownership.json","$base\policy.json"){
 }
 $owner=Get-Content -LiteralPath "$base\ownership.json" -Raw|ConvertFrom-Json
 $policy=Get-Content -LiteralPath "$base\policy.json" -Raw|ConvertFrom-Json
-if($owner.ID -cne $Binding -or $policy.ID -cne $Binding -or $policy.Version -notin 33,35){ throw 'Deployment mismatch' }
+if($owner.ID -cne $Binding -or $policy.ID -cne $Binding -or $policy.Version -notin 33,35,36){ throw 'Deployment mismatch' }
 $revoked="$dir\revoked"
 $active="$dir\enrollment.active"
 if($Action -eq 'Revoke'){
     if(!(Test-Path -LiteralPath $revoked)){Write-VaultRecord34 $revoked ([Text.Encoding]::ASCII.GetBytes($Binding))}
     return
 }
-$live=$Action -eq 'Pair35'
-if ($live -ne ($policy.Version -eq 35) -or ($live -and ($env:CI -or $env:GITHUB_ACTIONS -or
+$live=$Action -in 'Pair35','Observe35'
+if (($Action -eq 'Observe35') -ne ($policy.Version -eq 36) -or $live -ne ($policy.Version -in 35,36) -or ($live -and ($env:CI -or $env:GITHUB_ACTIONS -or
     $policy.Request -cne (Get-FileHash -LiteralPath "$base\request.json").Hash.ToLowerInvariant() -or
     $policy.Transfer -cne (Get-FileHash -LiteralPath "$base\Import\handoff.json").Hash.ToLowerInvariant()))) {throw 'Wrong enrollment purpose'}
 $service=Get-CimInstance Win32_Service -Filter "Name='$sender'"
@@ -138,7 +138,7 @@ try {
     $key.ImportSubjectPublicKeyInfo($der,[ref]$read)
     if($read -ne $der.Length -or $key.KeySize -ne 3072){throw 'Invalid sender key'}
     $fingerprint=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($der)).ToLowerInvariant()
-    $purpose=if($live){'restricted-pair-v1'}else{'create-fixture-v1'}
+    $purpose=if($Action -eq 'Observe35'){'observe-pair-v1'}elseif($live){'restricted-pair-v1'}else{'create-fixture-v1'}
     $context="OpenCfDrive/SCM/$purpose|$($sid.Value)|$base|$stamp|$fingerprint"
     $pin=[Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($context))
     if($live){

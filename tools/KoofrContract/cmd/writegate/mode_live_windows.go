@@ -1,4 +1,4 @@
-//go:build windows && writelab && managed33 && (recovery35 || source35) && !routeprobe35 && !metadata28 && !delegate29 && !held28
+//go:build windows && writelab && managed33 && (recovery35 || source35) && !routeprobe35 && !metadata28 && !delegate29 && !held28 && !follow35
 
 package main
 
